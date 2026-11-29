@@ -58,6 +58,7 @@ struct llama_mmap {
     int fd() const;
 
     void unmap_fragment(size_t first, size_t last);
+    size_t release_host_range(size_t first, size_t last);
 
     // pin the pages backing [first, last) with a backend allocator for faster H2D copies,
     // unpinned in the destructor before the pages are unmapped

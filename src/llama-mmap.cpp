@@ -832,6 +832,39 @@ struct llama_mmap::impl {
         mapped_fragments = std::move(new_mapped_fragments);
     }
 
+    size_t release_host_range(size_t first, size_t last) {
+        const size_t page_size = sysconf(_SC_PAGESIZE);
+        align_range(&first, &last, page_size);
+        size_t len = last - first;
+        if (len == 0) {
+            return 0;
+        }
+        // Only advise ranges still within mapped_fragments (skip already-unmapped regions).
+        size_t released = 0;
+        for (const auto & frag : mapped_fragments) {
+            const size_t sub_beg = std::max(first, frag.first);
+            const size_t sub_end = std::min(last, frag.second);
+            if (sub_end <= sub_beg) {
+                continue;
+            }
+            const size_t sub_len = sub_end - sub_beg;
+            void * range_start = (uint8_t *) addr + sub_beg;
+#ifdef MADV_DONTNEED
+            if (madvise(range_start, sub_len, MADV_DONTNEED) != 0) {
+                LLAMA_LOG_WARN("warning: madvise(.., MADV_DONTNEED) failed: %s\n", strerror(errno));
+                continue;
+            }
+#endif
+#ifdef __linux__
+            if (fd >= 0) {
+                posix_fadvise(fd, (off_t) sub_beg, (off_t) sub_len, POSIX_FADV_DONTNEED);
+            }
+#endif
+            released += sub_len;
+        }
+        return released;
+    }
+
     ~impl() {
         if (fd >= 0) {
             close(fd);
@@ -901,6 +934,12 @@ struct llama_mmap::impl {
         GGML_UNUSED(last);
     }
 
+    size_t release_host_range(size_t first, size_t last) {
+        GGML_UNUSED(first);
+        GGML_UNUSED(last);
+        return 0;
+    }
+
     ~impl() {
         if (hMapping) {
             if (addr) {
@@ -958,6 +997,7 @@ int    llama_mmap::fd()   const {
 }
 
 void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
+size_t llama_mmap::release_host_range(size_t first, size_t last) { return pimpl->release_host_range(first, last); }
 
 size_t llama_mmap::register_host(size_t first, size_t last, bool (*reg_fn)(void *, size_t), void (*unreg_fn)(void *)) {
 #ifdef _POSIX_MAPPED_FILES

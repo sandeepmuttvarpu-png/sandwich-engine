@@ -1747,6 +1747,12 @@ bool llama_model_loader::load_all_data(
     GGML_ASSERT(size_data != 0 && "call init_mappings() first");
 
     std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;
+    size_t gpu_host_released_bytes = 0;
+    size_t gpu_host_released_count = 0;
+    const char * env_drop_gpu = std::getenv("SANDWICH_DROP_GPU_HOST_PAGES");
+    const bool drop_gpu_host_pages = (env_drop_gpu == nullptr || std::strcmp(env_drop_gpu, "0") != 0);
+    const bool print_dropped_ranges = (std::getenv("SANDWICH_PRINT_DROPPED_RANGES") != nullptr);
+    std::vector<std::pair<size_t, size_t>> dropped_ranges;
 
     // 4 staging buffers for async uploads, each sized 1MB seems to be a good default for single NVMe drives.
     // NVMe raid configurations might require more / larger buffers.
@@ -1991,6 +1997,16 @@ bool llama_model_loader::load_all_data(
                     }
                 } else {
                     ggml_backend_tensor_set(cur, data, 0, n_size);
+                    if (drop_gpu_host_pages && cur->buffer != nullptr && !ggml_backend_buffer_is_host(cur->buffer)) {
+                        size_t rel = mapping->release_host_range(weight->offs, weight->offs + n_size);
+                        if (rel > 0) {
+                            gpu_host_released_bytes += rel;
+                            gpu_host_released_count++;
+                            if (print_dropped_ranges) {
+                                dropped_ranges.emplace_back(weight->offs, weight->offs + n_size);
+                            }
+                        }
+                    }
                 }
             }
         } else {
@@ -2139,6 +2155,27 @@ bool llama_model_loader::load_all_data(
             fclose(f_out);
             LLAMA_LOG_INFO("%s: Transcoded CPU arena persisted to sidecar %s (%u tensors)\n",
                 __func__, sidecar_cache_path.c_str(), n_saved_tensors);
+        }
+    }
+
+    if (gpu_host_released_bytes > 0) {
+        LLAMA_LOG_INFO("%s: released %.2f MiB (%zu bytes) of host mmap pages across %zu GPU-resident tensors\n",
+                __func__, gpu_host_released_bytes / (1024.0 * 1024.0), gpu_host_released_bytes, gpu_host_released_count);
+        if (print_dropped_ranges && !dropped_ranges.empty()) {
+            std::sort(dropped_ranges.begin(), dropped_ranges.end());
+            std::vector<std::pair<size_t, size_t>> merged;
+            for (const auto & r : dropped_ranges) {
+                if (merged.empty() || r.first > merged.back().second + 4096) {
+                    merged.push_back(r);
+                } else {
+                    merged.back().second = std::max(merged.back().second, r.second);
+                }
+            }
+            for (size_t i = 0; i < merged.size(); ++i) {
+                LLAMA_LOG_INFO("%s:   dropped range[%zu]: [%zu, %zu) (%.2f MiB)\n",
+                        __func__, i, merged[i].first, merged[i].second,
+                        (merged[i].second - merged[i].first) / (1024.0 * 1024.0));
+            }
         }
     }
 
