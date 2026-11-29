@@ -1073,6 +1073,55 @@ static void test_drafter_vocab_mismatch_rejected() {
     printf("  [PASS] test_drafter_vocab_mismatch_rejected\n");
 }
 
+static void test_auto_dispatch_sets_mask_valid() {
+    printf("Testing sandwich_auto_dispatch sets mask_valid=true on both cpu_params...\n");
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir = fs::temp_directory_path() / ("sandwich_mask_valid_" + std::to_string((int) getpid()));
+    fs::remove_all(tmp_dir);
+    fs::create_directories(tmp_dir);
+    const fs::path model_path = tmp_dir / "dense_mask.gguf";
+    struct gguf_context * g = gguf_init_empty();
+    gguf_set_val_str(g, "general.architecture", "llama");
+    gguf_set_val_u32(g, "llama.block_count", 8);
+    gguf_set_val_u32(g, "llama.attention.head_count", 16);
+    gguf_set_val_u32(g, "llama.attention.head_count_kv", 4);
+    gguf_set_val_u32(g, "llama.embedding_length", 2048);
+    gguf_set_val_str(g, "tokenizer.ggml.model", "llama");
+    const char * toks[2] = { "<unk>", "<s>" };
+    gguf_set_arr_str(g, "tokenizer.ggml.tokens", toks, 2);
+    SANDWICH_TEST_CHECK(gguf_write_to_file(g, model_path.c_str(), true));
+    gguf_free(g);
+    fs::resize_file(model_path, 512ULL * 1024ULL * 1024ULL);
+
+    common_params params;
+    params.sandwich_auto = true;
+    params.model.path = model_path.string();
+    params.n_ctx = 4096;
+    params.speculative.types = { COMMON_SPECULATIVE_TYPE_NONE };
+
+    sandwich_auto_dispatch(params);
+    SANDWICH_TEST_CHECK(params.sandwich_dispatched);
+
+    auto count_bits = [](const bool * mask) {
+        int c = 0;
+        for (int i = 0; i < GGML_MAX_N_THREADS; ++i) {
+            if (mask[i]) ++c;
+        }
+        return c;
+    };
+    if (params.cpuparams.n_threads > 0) {
+        SANDWICH_TEST_CHECK(params.cpuparams.mask_valid);
+        SANDWICH_TEST_CHECK(params.cpuparams_batch.mask_valid);
+        SANDWICH_TEST_CHECK(params.cpuparams.strict_cpu);
+        SANDWICH_TEST_CHECK(params.cpuparams_batch.strict_cpu);
+        SANDWICH_TEST_CHECK(count_bits(params.cpuparams.cpumask) == params.cpuparams.n_threads);
+        SANDWICH_TEST_CHECK(count_bits(params.cpuparams_batch.cpumask) == params.cpuparams_batch.n_threads);
+    }
+
+    fs::remove_all(tmp_dir);
+    printf("  [PASS] test_auto_dispatch_sets_mask_valid\n");
+}
+
 int main() {
     printf("=== Running sandwich.cpp Dispatch Subsystem Unit Tests ===\n");
     test_ram_estimator();
@@ -1091,6 +1140,7 @@ int main() {
     test_all_vram_paths_agree();
     test_low_host_memory_budget();
     test_drafter_vocab_mismatch_rejected();
+    test_auto_dispatch_sets_mask_valid();
     printf("=== All Sandwich Dispatch Tests Passed Successfully! ===\n");
     return 0;
 }

@@ -1419,10 +1419,12 @@ void sandwich_auto_dispatch(common_params & params) {
 
     // Apply P-core thread affinity
     if (!plan.p_core_ids.empty()) {
-        params.cpuparams.n_threads       = plan.threads;
-        params.cpuparams_batch.n_threads = plan.threads;
+        params.cpuparams.n_threads        = plan.threads;
+        params.cpuparams_batch.n_threads  = plan.threads;
         params.cpuparams.strict_cpu       = true;
         params.cpuparams_batch.strict_cpu = true;
+        params.cpuparams.mask_valid       = true;
+        params.cpuparams_batch.mask_valid = true;
         std::fill(std::begin(params.cpuparams.cpumask), std::end(params.cpuparams.cpumask), false);
         std::fill(std::begin(params.cpuparams_batch.cpumask), std::end(params.cpuparams_batch.cpumask), false);
         for (int c : plan.p_core_ids) {
