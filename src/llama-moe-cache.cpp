@@ -580,6 +580,10 @@ struct llama_moe_cache::impl {
 
             int64_t t0_us = llama_time_us();
             size_t total_prepopulated = 0;
+            size_t total_fadvise_dropped = 0;
+            const char * env_drop_host = std::getenv("SANDWICH_DROP_GPU_HOST_PAGES");
+            const bool drop_page_cache = (env_drop_host == nullptr || std::strcmp(env_drop_host, "0") != 0);
+            const size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
             int32_t current_slot = 0;
 
             for (size_t il = 0; il < layers.size(); ++il) {
@@ -625,6 +629,14 @@ struct llama_moe_cache::impl {
                             ssize_t n = pread(fd, dst_ptr, tensor_len, file_offset);
                             if (n != (ssize_t)tensor_len) {
                                 std::memcpy(dst_ptr, src_ptr, tensor_len);
+                            } else if (drop_page_cache) {
+                                // Tier 2 pool_mem now holds the warm copy; drop the duplicate page-cache pages.
+                                const size_t adv_beg = (file_offset + page_size - 1) & ~(page_size - 1);
+                                const size_t adv_end = (file_offset + tensor_len) & ~(page_size - 1);
+                                if (adv_end > adv_beg) {
+                                    posix_fadvise(fd, (off_t)adv_beg, (off_t)(adv_end - adv_beg), POSIX_FADV_DONTNEED);
+                                    total_fadvise_dropped += (adv_end - adv_beg);
+                                }
                             }
                         } else {
                             std::memcpy(dst_ptr, src_ptr, tensor_len);
@@ -635,10 +647,11 @@ struct llama_moe_cache::impl {
             }
             warm_slots_used = current_slot;
             int64_t t1_us = llama_time_us();
-            LLAMA_LOG_INFO("%s: [Phase 12] Squeezed %zu warm micro-experts (%.2f GiB) into DDR5 RAM in %.2f s (Zero Disk Trimming!)\n",
+            LLAMA_LOG_INFO("%s: [Phase 12] Squeezed %zu warm micro-experts (%.2f GiB) into DDR5 RAM in %.2f s (dropped %.2f GiB duplicate page cache)\n",
                 __func__, total_prepopulated,
                 ((double)total_prepopulated * (double)slot_stride) / (1024.0 * 1024.0 * 1024.0),
-                (t1_us - t0_us) * 1e-6);
+                (t1_us - t0_us) * 1e-6,
+                (double)total_fadvise_dropped / (1024.0 * 1024.0 * 1024.0));
         }
     } tier_engine;
     FILE * trace = nullptr;
