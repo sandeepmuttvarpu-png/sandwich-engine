@@ -102,3 +102,17 @@ Measured across `n=3` runs per model (`60 s` cooldown, chat template active, `--
   - Rep 1: `pp = 15.4 t/s`, `tg = 5.2 t/s`, `VRAM = 6,746.0 MiB`, `VmHWM = 15,770.4 MiB`
   - Rep 2: `pp = 7.2 t/s`, `tg = 4.5 t/s`, `VRAM = 6,746.0 MiB`, `VmHWM = 19,017.5 MiB`
   - Rep 3: `pp = 11.0 t/s`, `tg = 5.6 t/s`, `VRAM = 6,746.0 MiB`, `VmHWM = 19,211.3 MiB`
+
+---
+
+## 6. Host Memory: Sequential Readahead + GPU-Resident Host-Page Release (`8b2c3c3ac`, `95de024e4`)
+
+- **Phase 1 (`8b2c3c3ac`):** `madvise(addr, file->size(), MADV_SEQUENTIAL)` in `src/llama-mmap.cpp` gated by `SANDWICH_MMAP_SEQUENTIAL` (enabled by default unless `"0"`). Phase 1 alone on `GLM-4.7-Flash-UD-IQ3_XXS`: `SANDWICH_MMAP_SEQUENTIAL=0` rep1 `11.7 / 5.1 t/s`, `majflt=1,254,378` vs `SANDWICH_MMAP_SEQUENTIAL=1` `14.0–14.3 / 5.9 t/s`, `majflt=1,285 / 899`.
+- **Phase 2 (`95de024e4`):** `llama_mmap::release_host_range` (`MADV_DONTNEED` + `POSIX_FADV_DONTNEED`) called in `src/llama-model-loader.cpp` after uploading genuinely GPU-resident tensors (`!ggml_backend_buffer_is_host(cur->buffer)`). On `GLM-4.7-Flash-UD-IQ3_XXS`, releases **1,332.30 MiB (1,397,014,528 bytes)** across **565 GPU-resident tensors**.
+- **Phase 3 (Deferred per 3b):** CPU-side `w->data` already wraps `mmap` zero-copy via `buffer_from_host_ptr` (`src/llama-model.cpp:2030-2046`). On GPU, `ggml-cuda` sets `buffer_from_host_ptr = false` (`ggml/src/ggml-cuda/ggml-cuda.cu:5942`) and `llama_moe_cache` binds `bank` tensors to VRAM buffers (`src/llama-moe-cache.cpp:865,902`), so GPU-side zero-copy compute from `mmap` requires restructuring `ggml`'s CUDA buffer abstraction.
+
+| Model ($n=3$) | Prefill ($\mu \pm \sigma$) | Decode ($\mu \pm \sigma$) | Peak VRAM | Peak VmHWM | `smaps_rollup` at peak (Anon / PrivClean / PrivDirty MiB) | `majflt` per rep | Output / SHA |
+|---|---|---|---|---|---|---|---|
+| **GLM-4.7-Flash-UD-IQ3_XXS** | **14.73 ± 0.06 t/s** (`14.7, 14.7, 14.8`, CV 0.39%) | **5.83 ± 0.12 t/s** (`5.9, 5.7, 5.9`) | **6,746.0 MiB** | `16,293.4 / 17,438.3 / 17,122.7 MiB` | `12370.9/3677.3/12518.6`, `6339.4/10767.1/6468.2`, `6073.2/10714.5/6202.0` | `90, 53, 56` | Coherent 3/3 ✓ |
+| **Flint-UD-IQ3_XXS** | `18.30 ± 5.20 t/s` (`21.1, 12.3, 21.5`) | `29.50 ± 9.01 t/s` (`34.8, 19.1, 34.6`) | **7,272.0 MiB** | `17,331.5 / 17,406.0 / 18,377.8 MiB` | `12785.7/4208.5/12921.7`, `5186.6/11781.9/5315.4`, `6112.6/11878.0/6241.4` | `1264, 1136723, 1544` | Coherent 3/3 ✓ |
+| **Qwen3.6-35B-A3B (Certified)** | `446.70 ± 5.27 t/s` (`452.4, 442.0, 445.7`) | `31.37 ± 0.21 t/s` (`31.2, 31.6, 31.3`) | **6,488.0 MiB** | `13,953.0 / 13,921.5 / 13,948.0 MiB` | `267.2/12081.2/330.0`, `267.2/12546.1/330.0`, `267.2/12489.9/330.0` | `58, 805, 839` | **3/3 SHA `481b2a7aea...` ✓** |
