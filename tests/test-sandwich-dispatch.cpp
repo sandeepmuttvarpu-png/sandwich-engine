@@ -1122,6 +1122,34 @@ static void test_auto_dispatch_sets_mask_valid() {
     printf("  [PASS] test_auto_dispatch_sets_mask_valid\n");
 }
 
+static void test_pin_cores_uses_physical_pcores() {
+    printf("Testing --pin-cores uses physical P-cores, not adjacent HT siblings...\n");
+    std::vector<int> pcores;
+    sandwich::dispatch::detect_pcore_ids(pcores);
+
+    common_params params;
+    const char * argv[] = { "test", "-t", "6", "--pin-cores" };
+    SANDWICH_TEST_CHECK(common_params_parse(4, (char **) argv, params, LLAMA_EXAMPLE_COMMON));
+    SANDWICH_TEST_CHECK(params.cpuparams.mask_valid);
+    SANDWICH_TEST_CHECK(params.cpuparams_batch.mask_valid);
+    SANDWICH_TEST_CHECK(params.cpuparams.strict_cpu);
+    SANDWICH_TEST_CHECK(params.cpuparams_batch.strict_cpu);
+
+    if (!pcores.empty()) {
+        for (size_t i = 0; i < std::min<size_t>(6, pcores.size()); ++i) {
+            SANDWICH_TEST_CHECK(params.cpuparams.cpumask[pcores[i]]);
+            SANDWICH_TEST_CHECK(params.cpuparams_batch.cpumask[pcores[i]]);
+        }
+        // On hosts with adjacent HT sibling numbering (e.g. 0,2,4,6,8,10), odd siblings 1,3,5 must NOT be set
+        if (pcores.size() >= 6 && pcores[0] == 0 && pcores[1] == 2) {
+            SANDWICH_TEST_CHECK(!params.cpuparams.cpumask[1]);
+            SANDWICH_TEST_CHECK(!params.cpuparams.cpumask[3]);
+            SANDWICH_TEST_CHECK(!params.cpuparams.cpumask[5]);
+        }
+    }
+    printf("  [PASS] test_pin_cores_uses_physical_pcores\n");
+}
+
 int main() {
     printf("=== Running sandwich.cpp Dispatch Subsystem Unit Tests ===\n");
     test_ram_estimator();
@@ -1141,6 +1169,7 @@ int main() {
     test_low_host_memory_budget();
     test_drafter_vocab_mismatch_rejected();
     test_auto_dispatch_sets_mask_valid();
+    test_pin_cores_uses_physical_pcores();
     printf("=== All Sandwich Dispatch Tests Passed Successfully! ===\n");
     return 0;
 }

@@ -46,6 +46,9 @@ struct DispatchRequest {
     int64_t     override_avail_ram_mb    = -1;
 };
 
+// Detect physical P-core logical CPU IDs on Linux via cpuinfo_max_freq + thread_siblings_list
+void detect_pcore_ids(std::vector<int> & out_pcores);
+
 // Single authoritative auto-dispatch planner used by both `llama-cli --sandwich-auto`
 // and `sandwich` CLI (`Router`). Always computes `plan.total_model_bytes` across all shards.
 TieringPlan plan_auto_dispatch(const DispatchRequest & req);

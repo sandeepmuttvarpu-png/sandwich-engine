@@ -12,6 +12,7 @@
 #include "sampling.h"
 #include "speculative.h"
 #include "preset.h"
+#include "unified_planner.hpp"
 
 #include <algorithm>
 #include <cinttypes>
@@ -1572,14 +1573,29 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--pin-cores"},
         "pin computation worker threads to P-cores for deterministic latency",
         [](common_params & params) {
+            std::vector<int> pcores;
+            sandwich::dispatch::detect_pcore_ids(pcores);
+            const int n_cores = params.cpuparams.n_threads > 0 ? params.cpuparams.n_threads : 6;
             params.cpuparams.mask_valid = true;
             params.cpuparams.strict_cpu = 1;
-            int n_cores = params.cpuparams.n_threads > 0 ? params.cpuparams.n_threads : 6;
-            std::string range = "0-" + std::to_string(n_cores - 1);
-            parse_cpu_range(range, params.cpuparams.cpumask);
             params.cpuparams_batch.mask_valid = true;
             params.cpuparams_batch.strict_cpu = 1;
-            parse_cpu_range(range, params.cpuparams_batch.cpumask);
+            if (!pcores.empty()) {
+                std::fill(std::begin(params.cpuparams.cpumask), std::end(params.cpuparams.cpumask), false);
+                std::fill(std::begin(params.cpuparams_batch.cpumask), std::end(params.cpuparams_batch.cpumask), false);
+                const int limit = std::min<int>(n_cores, (int) pcores.size());
+                for (int i = 0; i < limit; ++i) {
+                    const int c = pcores[i];
+                    if (c >= 0 && c < GGML_MAX_N_THREADS) {
+                        params.cpuparams.cpumask[c]       = true;
+                        params.cpuparams_batch.cpumask[c] = true;
+                    }
+                }
+            } else {
+                std::string range = "0-" + std::to_string(n_cores - 1);
+                parse_cpu_range(range, params.cpuparams.cpumask);
+                parse_cpu_range(range, params.cpuparams_batch.cpumask);
+            }
         }
     ).set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_PIN_CORES"));
     add_opt(common_arg(

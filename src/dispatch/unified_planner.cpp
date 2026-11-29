@@ -46,6 +46,8 @@ int64_t get_kv_i64(const struct gguf_context * ctx, int64_t key_id) {
     }
 }
 
+} // anonymous namespace
+
 void detect_pcore_ids(std::vector<int> & out_pcores) {
     out_pcores.clear();
 #if defined(__linux__)
@@ -93,6 +95,8 @@ void detect_pcore_ids(std::vector<int> & out_pcores) {
     }
 #endif
 }
+
+namespace {
 
 static uint64_t compute_gguf_vocab_hash(gguf_context * ctx, int64_t tok_id) {
     if (!ctx || tok_id < 0 || gguf_get_kv_type(ctx, tok_id) != GGUF_TYPE_ARRAY) {

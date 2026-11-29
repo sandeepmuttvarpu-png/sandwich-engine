@@ -234,9 +234,9 @@
       "hazard_veto": false,
       "t1_cite": "src/dispatch/hardware_profiler.cpp:276",
       "t2_cite": "tests/benchmarks/batch1/bench_pcore_13.py (PASS, exit 0)",
-      "t3_telemetry": "+0.751 t/s (+9.41% throughput gain, 2.23x 2-sigma threshold)",
+      "t3_telemetry": "+0.751 t/s (+9.41% throughput gain, 2.23x 2-sigma threshold) from -t 6 thread-count sizing; explicit P-core placement (0,2,4,6,8,10 vs 0-15) is neutral (+0.18 +/- 0.50 t/s, t = 0.81)",
       "reachability_class": "REACHABLE-ON-THIS-STACK",
-      "notes": "Promoted to PROVEN in Batch 1 n=5 ablation."
+      "notes": "Re-attributed (2026-11-29): Batch 1 n=5 ablation (flag -t 6) measured thread-count sizing (avoiding E-cores at -t 12/16), not cpumask placement. Unpolled n=5 interleaved A/B on physical P-cores [0,2,4,6,8,10] vs unpinned 0-15 showed placement is neutral (+0.18 +/- 0.50 t/s, t = 0.81, p ~ 0.46)."
     },
     {
       "id": 14,
