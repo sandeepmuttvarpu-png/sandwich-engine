@@ -253,8 +253,8 @@ DynamicDispatchRecommendation RAMEstimator::compute_realtime_dispatch(
                                                 ? (footprint.total_weights_mb - vram_for_weights)
                                                 : 0;
 
-            // Apply live 70% available host RAM rule (Technique #42)
-            uint64_t max_safe_host_ram = static_cast<uint64_t>(ram.available_mb * 0.70);
+            // Dynamic host budget: min(HOST_RAM_CEILING_MB, MemAvailable - HOST_RAM_RESERVE_MB)
+            uint64_t max_safe_host_ram = effective_host_budget_mb(HOST_RAM_CEILING_MB, ram.available_mb);
             rec.warm_ddr5_pool_mb = std::min(unoffloaded_weights_mb, max_safe_host_ram);
 
             rec.status_reason = "3-Tier Hybrid: Offloaded " + std::to_string(rec.recommended_gpu_layers) +

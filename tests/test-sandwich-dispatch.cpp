@@ -961,6 +961,57 @@ static void test_all_vram_paths_agree() {
     printf("  [PASS] test_all_vram_paths_agree\n");
 }
 
+static void test_low_host_memory_budget() {
+    printf("Testing dynamic host RAM budget under low MemAvailable...\n");
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir = fs::temp_directory_path() / ("sandwich_low_host_" + std::to_string((int) getpid()));
+    fs::remove_all(tmp_dir);
+    fs::create_directories(tmp_dir);
+    const fs::path model_path = tmp_dir / "moe_large.gguf";
+    struct gguf_context * g = gguf_init_empty();
+    gguf_set_val_str(g, "general.architecture", "qwen3moe");
+    gguf_set_val_u32(g, "qwen3moe.block_count", 32);
+    gguf_set_val_u32(g, "qwen3moe.expert_count", 128);
+    gguf_set_val_u32(g, "qwen3moe.attention.head_count", 32);
+    gguf_set_val_u32(g, "qwen3moe.attention.head_count_kv", 4);
+    gguf_set_val_u32(g, "qwen3moe.embedding_length", 2048);
+    gguf_set_val_str(g, "tokenizer.ggml.model", "gpt2");
+    const char * toks[2] = { "<unk>", "<s>" };
+    gguf_set_arr_str(g, "tokenizer.ggml.tokens", toks, 2);
+    SANDWICH_TEST_CHECK(gguf_write_to_file(g, model_path.c_str(), true));
+    gguf_free(g);
+    fs::resize_file(model_path, 14ULL * 1024 * 1024 * 1024);
+
+    // 1. Helper unit check
+    SANDWICH_TEST_CHECK(sandwich::dispatch::effective_host_budget_mb(14336, 6000) == 6000 - sandwich::dispatch::HOST_RAM_RESERVE_MB);
+    SANDWICH_TEST_CHECK(sandwich::dispatch::effective_host_budget_mb(14336, 20000) == 14336);
+
+    // 2. Low available host RAM (6,000 MiB) -> planner must shrink warm pool to 3,952 MiB
+    sandwich::dispatch::DispatchRequest low_req;
+    low_req.model.path             = model_path.string();
+    low_req.n_ctx                  = 4096;
+    low_req.explicit_non_model_spec = true;
+    low_req.override_total_vram_mb = 7767;
+    low_req.override_free_vram_mb  = 7765;
+    low_req.override_avail_ram_mb  = 6000;
+    sandwich::dispatch::TieringPlan low_plan = sandwich::dispatch::plan_auto_dispatch(low_req);
+    SANDWICH_TEST_CHECK(low_plan.valid);
+    SANDWICH_TEST_CHECK(low_plan.moe_3tier);
+    SANDWICH_TEST_CHECK(low_plan.moe_warm_ram_mb == (int32_t)(6000 - sandwich::dispatch::HOST_RAM_RESERVE_MB));
+
+    // 3. Ample available host RAM (20,000 MiB) -> keeps 14,336 MiB warm pool
+    sandwich::dispatch::DispatchRequest high_req = low_req;
+    high_req.override_avail_ram_mb = 20000;
+    sandwich::dispatch::TieringPlan high_plan = sandwich::dispatch::plan_auto_dispatch(high_req);
+    SANDWICH_TEST_CHECK(high_plan.valid);
+    SANDWICH_TEST_CHECK(high_plan.moe_warm_ram_mb == 14336);
+
+    fs::remove_all(tmp_dir);
+    printf("  Low-RAM pool: %d MiB, Ample-RAM pool: %d MiB\n",
+           low_plan.moe_warm_ram_mb, high_plan.moe_warm_ram_mb);
+    printf("  [PASS] test_low_host_memory_budget\n");
+}
+
 int main() {
     printf("=== Running sandwich.cpp Dispatch Subsystem Unit Tests ===\n");
     test_ram_estimator();
@@ -977,6 +1028,7 @@ int main() {
     test_dynamic_vram_ceiling_occupied();
     test_moe_full_fit_disables_tiering();
     test_all_vram_paths_agree();
+    test_low_host_memory_budget();
     printf("=== All Sandwich Dispatch Tests Passed Successfully! ===\n");
     return 0;
 }

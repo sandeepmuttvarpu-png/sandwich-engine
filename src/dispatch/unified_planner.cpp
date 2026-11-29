@@ -516,6 +516,24 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
             if (plan.moe_warm_ram_mb > 16552) {
                 plan.moe_warm_ram_mb = 16384;
             }
+            // Dynamic host budget: min(configured_guard, MemAvailable - HOST_RAM_RESERVE_MB)
+            uint64_t avail_ram_mb = 0;
+            if (req.override_avail_ram_mb >= 0) {
+                avail_ram_mb = (uint64_t) req.override_avail_ram_mb;
+            } else if (FILE * fmem = std::fopen("/proc/meminfo", "r")) {
+                char line[256];
+                while (std::fgets(line, sizeof(line), fmem)) {
+                    uint64_t kb = 0;
+                    if (std::sscanf(line, "MemAvailable: %llu kB", (unsigned long long *) &kb) == 1) {
+                        avail_ram_mb = kb / 1024ULL;
+                        break;
+                    }
+                }
+                std::fclose(fmem);
+            }
+            if (avail_ram_mb > 0 && plan.moe_warm_ram_mb > 0) {
+                plan.moe_warm_ram_mb = (int32_t) effective_host_budget_mb((uint64_t) plan.moe_warm_ram_mb, avail_ram_mb);
+            }
 #endif
             plan.gpu_layers       = 99;
             plan.moe_cpu_override = true;

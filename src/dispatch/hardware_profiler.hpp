@@ -13,6 +13,17 @@ constexpr uint64_t DGPU_VRAM_CEILING_MB  = 7800; // Single dGPU VRAM ceiling (35
 constexpr uint64_t VRAM_RESERVE_MB       = 351;  // Runtime reserve subtracted from cudaMemGetInfo free VRAM
 constexpr double   RAM_RULE_42_RATIO     = 0.70; // Hard invariant: Technique #42 (70% Max Host RAM = 16,552 MB)
 constexpr uint64_t HOST_RAM_CEILING_MB   = 16552;
+constexpr uint64_t HOST_RAM_RESERVE_MB   = 2048; // OS/desktop reserve subtracted from /proc/meminfo MemAvailable
+
+inline uint64_t effective_host_budget_mb(uint64_t configured_guard_mb, uint64_t mem_available_mb) {
+    if (mem_available_mb == 0) {
+        return configured_guard_mb;
+    }
+    const uint64_t runtime_cap = (mem_available_mb > HOST_RAM_RESERVE_MB)
+        ? (mem_available_mb - HOST_RAM_RESERVE_MB)
+        : (mem_available_mb / 2);
+    return std::min<uint64_t>(configured_guard_mb, runtime_cap);
+}
 constexpr int      FALLBACK_THREADS      = 6;    // Optimal physical P-cores on i7-13620H
 constexpr uint64_t FALLBACK_VRAM_MB      = 7800;
 constexpr uint64_t FALLBACK_RAM_MB       = 16552;
