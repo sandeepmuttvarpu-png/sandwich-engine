@@ -158,3 +158,18 @@ Measured across `n=3` runs per model (`60 s` cooldown, chat template active, `--
 - **Artifact & Harness Caveat:** Numbers in Sections 5–7 captured via `run_phase3_ceiling.py`, `bench_host_mem.py`, and `bench_speculation.py` used 150 ms `/proc/<pid>/smaps_rollup` + `nvidia-smi` polling, which depresses decode by **~1.15 t/s** via `mmap_read_lock` page-table walks and NVML serialization (`GLM 5.87`, `Flint 35.57`, `Gemma 2.47 / 3.40`, `Muse-Glimmer 3.20 / 6.33`, and certified `31.03 / 31.37 / 32.45`). **Relative A/Bs within the same polling regime stand; cross-session absolutes do not.** Polling is now opt-in (`SANDWICH_BENCH_POLL_MEM=1`) for memory investigations only.
 - **Unpolled Certified `n=5` (`task-24801`, `llama-cli` direct):** `pp = 468.50 ± 4.09 t/s` (`460.1, 467.9, 464.5, 474.2, 467.4`), **`tg = 32.18 ± 0.26 t/s`** (`32.2, 32.2, 32.3, 32.4, 31.8` warm-4), **5/5 SHA `481b2a7aea...` ✓** (single runs `task-24793`, `task-24797`: `33.0 t/s`).
 - **Residual `-0.97 t/s` vs `33.15 ± 0.39` (`z = 2.07`):** Borderline and consistent with progressive boost-clock decay (`56 -> 61 °C`, rep 5 `31.8 t/s`). Explicit `-t 6` runs all 30 threads unpinned (`Cpus_allowed_list: 0-15`), which is a standing condition present in the `33.15` reference too, not the cause of any delta.
+
+---
+
+## 9. `mask_valid` Fix (`0b22f9c33`) & Unpolled P-Core Pinning A/B (`n=5` Interleaved)
+
+- **Fix (`0b22f9c33`):** Added `params.cpuparams.mask_valid = true` and `params.cpuparams_batch.mask_valid = true` in `common/common.cpp:1426-1427` + `test_auto_dispatch_sets_mask_valid()` in `tests/test-sandwich-dispatch.cpp` (`80/80` CTest, `0` compiler warnings, `37/37` ledger).
+- **Precheck (`--pin-cores`):** `--pin-cores` (`common/arg.cpp:1571-1583`) pinned the 6 `ggml` worker threads to `0, 1, 2, 3, 4, 5` (3 P-cores × 2 HT siblings), while `CUDA` helper threads remained `0-15`.
+- **Unpolled `n=5` Interleaved Pairwise A/B (`SANDWICH_BENCH_POLL_MEM` unset, Certified Qwen3.6-35B-A3B):**
+  - **Arm A (`--pin-cores` `0-5` vs Unpinned `0-15`, `task-24896`):**
+    - Unpinned (`0-15`): `pp = 470.56 ± 6.41`, **`tg = 32.22 ± 0.95 t/s`** (`30.6, 32.3, 32.6, 33.1, 32.5`; warm-4 `32.63 ± 0.34`), `5/5 SHA ✓`.
+    - `--pin-cores` (`0-5`): `pp = 467.46 ± 2.04`, **`tg = 24.28 ± 0.28 t/s`** (`24.2, 24.1, 24.7, 24.4, 24.0`), `5/5 SHA ✓` (**`-7.94 t/s` / `-24.6%`** due to 3×2 HT sibling contention).
+  - **Arm B (Physical P-cores `--cpu-mask 0x555 --cpu-strict 1` -> `0,2,4,6,8,10` vs Unpinned `0-15`, `task-24900`):**
+    - Unpinned (`0-15`): `pp = 474.40 ± 4.44`, **`tg = 31.72 ± 0.22 t/s`** (`31.8, 31.4, 31.9, 31.9, 31.6`), `5/5 SHA ✓`.
+    - Physical P-cores (`0,2,4,6,8,10`): `pp = 472.98 ± 2.09`, **`tg = 31.90 ± 0.70 t/s`** (`32.2, 30.9, 32.2, 32.7, 31.5`), `5/5 SHA ✓`.
+    - Paired $\Delta$ decode: **`+0.18 ± 0.50 t/s` (`t = 0.81`, not significant)**. The `+12.4%` (`~36 t/s`) audit gain did **not** transfer to this workload/config.

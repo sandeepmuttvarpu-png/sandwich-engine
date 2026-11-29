@@ -71,3 +71,9 @@ This document collects ongoing observational notes, future refinement tasks, and
   - *150 ms polled (`bench_host_mem.py` / `bench_speculation.py` / `run_phase3_ceiling.py`)* — relative A/Bs within the same polling regime are valid; cross-session absolutes are understated by ~1.15 t/s: `GLM 5.87`, `Flint 35.57`, `Gemma 2.47 / 3.40`, `Muse-Glimmer 3.20 / 6.33`, and certified `31.03 / 31.37 / 32.45`.
   - *Unpolled `llama-cli` (`task-24793`, `task-24797`, `task-24801`)* — `468.50 ± 4.09` prefill / `32.18 ± 0.26` decode (warm-4), `33.0` single runs.
   - Default polling has been removed from `bench_host_mem.py` and `bench_speculation.py` (opt-in via `SANDWICH_BENCH_POLL_MEM=1` for memory investigations only).
+
+## 13. `mask_valid` Fix (`0b22f9c33`) & Unpolled P-Core Pinning A/B
+- Fixed `common/common.cpp:1426-1427` (`params.cpuparams.mask_valid = true; params.cpuparams_batch.mask_valid = true;`) and added `test_auto_dispatch_sets_mask_valid()` in `tests/test-sandwich-dispatch.cpp`. All other `common_cpu_params.cpumask` write sites (`common/arg.cpp`) already set `mask_valid = true`.
+- Unpolled `n=5` interleaved A/B on Certified Qwen3.6-35B-A3B:
+  - `--pin-cores` (`0-5`, 3 cores × 2 HT siblings) regressed `-7.94 t/s` (`32.22 ± 0.95 -> 24.28 ± 0.28 t/s`, `5/5 SHA ✓`).
+  - Physical P-cores (`--cpu-mask 0x555 --cpu-strict 1` -> `0,2,4,6,8,10`) gave **`+0.18 ± 0.50 t/s`** (`31.72 ± 0.22 -> 31.90 ± 0.70 t/s`, `t = 0.81`, null, `5/5 SHA ✓`). The `+12.4%` audit gain did not transfer.
