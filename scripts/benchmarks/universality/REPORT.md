@@ -150,3 +150,11 @@ Measured across `n=3` runs per model (`60 s` cooldown, chat template active, `--
 | **Muse-Glimmer-30B + DFlash2** | `-ngl 22` / `155.03` / `3.20` / `7,090.0 MiB` | `-ngl 15` / `-ngld 99` / `134.57` / `6.33` (`7.8, 7.7, 3.5`) / `7,728.0 MiB` *(>7,414)* | `51 / 51` (**`100.0%`**) | `+3.13 t/s` *(VRAM oversubscribed rep 3)* |
 | **GLM-4.7-Flash + `ngram-simple`** | `-ngl 99` / `4.50` / `1.97` / `6,724.0 MiB` *(battery)* | `-ngl 99` / `ngram-simple` / `4.53` / `2.00` / `6,724.0 MiB` *(battery)* | `0 / 0` (**`0.0%`**; `size_n=12` had 0 hits) | `+0.03 t/s` (`t=1.0`, never fired) |
 | **Qwen3.6-35B-A3B (Certified)** | — | `-ngl 14 -ngld 99` / `273.83` / `6.97` / `6,488.0 MiB` *(battery 35 W)* | `50 / 46` (**`92.0%`**) | **3/3 SHA `481b2a7aea...` ✓** |
+
+---
+
+## 8. Harness Observer Effect & Unpolled Certified `n=5` Verification
+
+- **Artifact & Harness Caveat:** Numbers in Sections 5–7 captured via `run_phase3_ceiling.py`, `bench_host_mem.py`, and `bench_speculation.py` used 150 ms `/proc/<pid>/smaps_rollup` + `nvidia-smi` polling, which depresses decode by **~1.15 t/s** via `mmap_read_lock` page-table walks and NVML serialization (`GLM 5.87`, `Flint 35.57`, `Gemma 2.47 / 3.40`, `Muse-Glimmer 3.20 / 6.33`, and certified `31.03 / 31.37 / 32.45`). **Relative A/Bs within the same polling regime stand; cross-session absolutes do not.** Polling is now opt-in (`SANDWICH_BENCH_POLL_MEM=1`) for memory investigations only.
+- **Unpolled Certified `n=5` (`task-24801`, `llama-cli` direct):** `pp = 468.50 ± 4.09 t/s` (`460.1, 467.9, 464.5, 474.2, 467.4`), **`tg = 32.18 ± 0.26 t/s`** (`32.2, 32.2, 32.3, 32.4, 31.8` warm-4), **5/5 SHA `481b2a7aea...` ✓** (single runs `task-24793`, `task-24797`: `33.0 t/s`).
+- **Residual `-0.97 t/s` vs `33.15 ± 0.39` (`z = 2.07`):** Borderline and consistent with progressive boost-clock decay (`56 -> 61 °C`, rep 5 `31.8 t/s`). Explicit `-t 6` runs all 30 threads unpinned (`Cpus_allowed_list: 0-15`), which is a standing condition present in the `33.15` reference too, not the cause of any delta.

@@ -111,15 +111,17 @@ def run_one(spec: dict, rep: int) -> dict:
     peak_temp = 0.0
     timed_out = False
 
+    poll_mem = os.environ.get("SANDWICH_BENCH_POLL_MEM", "0") == "1"
     with tempfile.TemporaryFile(mode="w+b") as out_f, tempfile.TemporaryFile(mode="w+b") as err_f:
         proc = subprocess.Popen(cmd, stdout=out_f, stderr=err_f, env=env)
         while True:
             rc = proc.poll()
-            vram, temp = query_gpu()
-            vmhwm = read_vmhwm_mib(proc.pid)
-            peak_vram = max(peak_vram, vram)
-            peak_vmhwm = max(peak_vmhwm, vmhwm)
-            peak_temp = max(peak_temp, temp)
+            if poll_mem:
+                vram, temp = query_gpu()
+                vmhwm = read_vmhwm_mib(proc.pid)
+                peak_vram = max(peak_vram, vram)
+                peak_vmhwm = max(peak_vmhwm, vmhwm)
+                peak_temp = max(peak_temp, temp)
             if rc is not None:
                 break
             if time.monotonic() - t0 > spec["timeout_s"]:
