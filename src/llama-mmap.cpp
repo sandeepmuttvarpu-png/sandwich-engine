@@ -742,6 +742,14 @@ struct llama_mmap::impl {
 #ifdef MADV_HUGEPAGE
         madvise(addr, aligned_size, MADV_HUGEPAGE);
 #endif
+#ifdef MADV_SEQUENTIAL
+        const char * env_seq = std::getenv("SANDWICH_MMAP_SEQUENTIAL");
+        if (!numa && (env_seq == nullptr || std::strcmp(env_seq, "0") != 0)) {
+            if (madvise(addr, file->size(), MADV_SEQUENTIAL) != 0) {
+                LLAMA_LOG_WARN("warning: madvise(.., MADV_SEQUENTIAL) failed: %s\n", strerror(errno));
+            }
+        }
+#endif
 #endif
         ggml_moe_prefetch_register_mapping(addr, aligned_size);
 
