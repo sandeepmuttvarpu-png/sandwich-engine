@@ -125,3 +125,28 @@ Measured across `n=3` runs per model (`60 s` cooldown, chat template active, `--
 | **GLM-4.7-Flash-UD-IQ3_XXS** | **14.40 ± 0.10 t/s** (`14.5, 14.4, 14.3`, CV 0.69%) | **5.87 ± 0.35 t/s** (`6.2, 5.9, 5.5`) | **6,746.0 MiB** | **13,870.2 / 13,626.0 / 13,538.5 MiB** ✓ | `11775.8/1769.1/11922.5`, `2753.4/10522.4/2881.4`, `12142.0/1128.0/12288.8` | `49, 66, 67` | Coherent 3/3 ✓ |
 | **Flint-UD-IQ3_XXS (Dynamic Host Budget)** | **21.93 ± 2.37 t/s** (`19.4, 24.1, 22.3`) | **35.57 ± 2.58 t/s** (`32.6, 37.3, 36.8`) | **7,272.0 MiB** | `17,306.4 / 16,846.0 / 17,033.0 MiB` *(policy obs.)* | `7694.5/9276.4/7822.4`, `12823.3/3503.8/12958.6`, `4638.5/12056.7/4766.5` | `691, 229, 227` | Coherent 3/3 ✓ |
 | **Qwen3.6-35B-A3B (Certified)** | `449.20 ± 6.08 t/s` (`442.2, 453.2, 452.2`) | `31.07 ± 0.81 t/s` (`30.6, 32.0, 30.6`) | **6,488.0 MiB** | `13,952.3 / 13,953.6 / 13,953.9 MiB` ✓ | `267.2/13428.5/329.2`, `267.2/13436.0/329.1`, `267.2/13041.5/329.1` | `894, 816, 812` | **3/3 SHA `481b2a7aea...` ✓** |
+
+---
+
+## 7. Drafter Attachment, Metadata Matching & Pairwise Speculation (`2e5d081de`)
+
+- **Surviving Matcher:** `unified_planner.cpp:find_compatible_drafter` (`src/dispatch/unified_planner.cpp:97-272`) survived unification (metadata-based). Enhanced with FNV-1a tokenizer vocabulary hash (`compute_gguf_vocab_hash`) + `test_drafter_vocab_mismatch_rejected` fixture. `model_scanner.cpp` filename heuristics remain catalog-only (`--scan-models`).
+- **GGUF Metadata Compatibility Table (Drafters <-> Targets on Disk):**
+
+| File | Role | `general.architecture` | `n_vocab` | `tok_model` / `tok_pre` | `tok_hash16` | Compatible Target |
+|---|---|---|---|---|---|---|
+| `Qwen3.6-35B-A3B-DFlash2-Q4_K_M.gguf` | Drafter | `dflash` | `248320` | `gpt2` / `qwen35` | `0234b93676cfab01` | `Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf` (`qwen35moe`) |
+| `mtp-Qwen3.8-Flash-Next-Q4_0.gguf` | Drafter | `qwen4exp` | `248320` | `gpt2` / `qwen35` | `0234b93676cfab01` | Qwen3.5/3.6/3.8 vocab (out of scope) |
+| `gemma-4-31b-qat-it-assistant-Q4_0-Q6emb.gguf` | Drafter | `gemma4-assistant` | `262144` | `gemma4` / `None` | `f45671f32019c0e3` | `gemma-4-31B-it-QAT-Q4_0.gguf` (`gemma4`) |
+| `Muse-Glimmer-30B-DFlash2-Q4_K_M.gguf` | Drafter | `dflash` | `202048` | `gpt2` / `llama4` | `9006ee2d12718d0b` | `Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf` (`muse-glimmer`) |
+| `GLM-4.7-Flash-UD-IQ3_XXS.gguf` | Target | `deepseek2` | `154880` | `gpt2` / `glm4` | `8dc2c4c240eb6961` | *None on disk* (`ngram-simple` fallback) |
+
+- **Pairwise Interleaved Speculation Results (`n=3`):**
+  - *Environment note:* Host was on battery (`Discharging`, GPU capped at `35 W`, CPU `0.4–1.5 GHz`) during GLM-4.7-Flash and Certified Qwen runs, reducing absolute rates while preserving interleaved pairs and bit-exact SHA.
+
+| Model ($n=3$ interleaved) | Base (`-ngl` / `pp` / `tg` / `VRAM`) | Spec (`-ngl` / `-ngld` / `pp` / `tg` / `VRAM`) | `drafts_offered` / `accepted` (`rate`) | Paired $\Delta$ Decode |
+|---|---|---|---|---|
+| **Gemma-4-31B + MTP Assistant** | `-ngl 21` / `101.83` / `2.40` / `6,858.0 MiB` | `-ngl 18` / `-ngld 99` / `96.70` / **`3.40`** / `6,552.0 MiB` | `70 / 45` (**`64.3%`**) | **`+1.00 t/s` (+41.7%)** |
+| **Muse-Glimmer-30B + DFlash2** | `-ngl 22` / `155.03` / `3.20` / `7,090.0 MiB` | `-ngl 15` / `-ngld 99` / `134.57` / `6.33` (`7.8, 7.7, 3.5`) / `7,728.0 MiB` *(>7,414)* | `51 / 51` (**`100.0%`**) | `+3.13 t/s` *(VRAM oversubscribed rep 3)* |
+| **GLM-4.7-Flash + `ngram-simple`** | `-ngl 99` / `4.50` / `1.97` / `6,724.0 MiB` *(battery)* | `-ngl 99` / `ngram-simple` / `4.53` / `2.00` / `6,724.0 MiB` *(battery)* | `0 / 0` (**`0.0%`**; `size_n=12` had 0 hits) | `+0.03 t/s` (`t=1.0`, never fired) |
+| **Qwen3.6-35B-A3B (Certified)** | — | `-ngl 14 -ngld 99` / `273.83` / `6.97` / `6,488.0 MiB` *(battery 35 W)* | `50 / 46` (**`92.0%`**) | **3/3 SHA `481b2a7aea...` ✓** |
