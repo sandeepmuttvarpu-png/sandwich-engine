@@ -1012,6 +1012,67 @@ static void test_low_host_memory_budget() {
     printf("  [PASS] test_low_host_memory_budget\n");
 }
 
+static void test_drafter_vocab_mismatch_rejected() {
+    printf("Testing GGUF metadata drafter matching rejects vocab/tokenizer mismatch...\n");
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir = fs::temp_directory_path() / ("sandwich_drafter_vocab_" + std::to_string((int) getpid()));
+    fs::remove_all(tmp_dir);
+    fs::create_directories(tmp_dir);
+
+    auto write_dummy = [&](const fs::path & p, const char * arch, uint32_t embd, uint32_t n_toks, const char * tok_prefix, size_t sparse_bytes) {
+        struct gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", arch);
+        gguf_set_val_u32(g, (std::string(arch) + ".block_count").c_str(), 16);
+        gguf_set_val_u32(g, (std::string(arch) + ".attention.head_count").c_str(), 16);
+        gguf_set_val_u32(g, (std::string(arch) + ".attention.head_count_kv").c_str(), 4);
+        gguf_set_val_u32(g, (std::string(arch) + ".embedding_length").c_str(), embd);
+        gguf_set_val_str(g, "tokenizer.ggml.model", "gpt2");
+        std::vector<std::string> owned(n_toks);
+        std::vector<const char *> ptrs(n_toks);
+        for (uint32_t i = 0; i < n_toks; ++i) {
+            owned[i] = std::string(tok_prefix) + "_" + std::to_string(i);
+            ptrs[i] = owned[i].c_str();
+        }
+        gguf_set_arr_str(g, "tokenizer.ggml.tokens", ptrs.data(), n_toks);
+        SANDWICH_TEST_CHECK(gguf_write_to_file(g, p.c_str(), true));
+        gguf_free(g);
+        fs::resize_file(p, sparse_bytes);
+    };
+
+    const fs::path target_path = tmp_dir / "target_dense.gguf";
+    write_dummy(target_path, "llama", 2048, 256, "tokA", 2ULL * 1024 * 1024 * 1024);
+
+    // 1. Wrong vocab size (128 != 256) -> must be REJECTED
+    const fs::path bad_len_draft = tmp_dir / "draft_bad_len.gguf";
+    write_dummy(bad_len_draft, "dflash", 2048, 128, "tokA", 100ULL * 1024 * 1024);
+
+    // 2. Same vocab size (256 == 256) but different token strings -> must be REJECTED by vocab hash
+    const fs::path bad_hash_draft = tmp_dir / "draft_bad_hash.gguf";
+    write_dummy(bad_hash_draft, "dflash", 2048, 256, "tokB", 100ULL * 1024 * 1024);
+
+    sandwich::dispatch::DispatchRequest req;
+    req.model.path = target_path.string();
+    req.n_ctx = 4096;
+    req.explicit_non_model_spec = false;
+    req.override_total_vram_mb = 7767;
+    req.override_free_vram_mb  = 7765;
+    // Note: find_compatible_drafter also scans /home/sandeep/ai-models/drafters, none have vocab=256
+    sandwich::dispatch::TieringPlan rejected_plan = sandwich::dispatch::plan_auto_dispatch(req);
+    SANDWICH_TEST_CHECK(rejected_plan.valid);
+    SANDWICH_TEST_CHECK(rejected_plan.drafter_path.empty());
+
+    // 3. Matching vocab size AND token strings -> must be ACCEPTED
+    const fs::path good_draft = tmp_dir / "draft_good.gguf";
+    write_dummy(good_draft, "dflash", 2048, 256, "tokA", 100ULL * 1024 * 1024);
+    sandwich::dispatch::TieringPlan accepted_plan = sandwich::dispatch::plan_auto_dispatch(req);
+    SANDWICH_TEST_CHECK(accepted_plan.valid);
+    SANDWICH_TEST_CHECK(accepted_plan.drafter_path == good_draft.string());
+
+    fs::remove_all(tmp_dir);
+    printf("  Vocab-mismatched drafters rejected; matched drafter accepted: %s\n", accepted_plan.drafter_path.c_str());
+    printf("  [PASS] test_drafter_vocab_mismatch_rejected\n");
+}
+
 int main() {
     printf("=== Running sandwich.cpp Dispatch Subsystem Unit Tests ===\n");
     test_ram_estimator();
@@ -1029,6 +1090,7 @@ int main() {
     test_moe_full_fit_disables_tiering();
     test_all_vram_paths_agree();
     test_low_host_memory_budget();
+    test_drafter_vocab_mismatch_rejected();
     printf("=== All Sandwich Dispatch Tests Passed Successfully! ===\n");
     return 0;
 }

@@ -94,12 +94,44 @@ void detect_pcore_ids(std::vector<int> & out_pcores) {
 #endif
 }
 
+static uint64_t compute_gguf_vocab_hash(gguf_context * ctx, int64_t tok_id) {
+    if (!ctx || tok_id < 0 || gguf_get_kv_type(ctx, tok_id) != GGUF_TYPE_ARRAY) {
+        return 0;
+    }
+    const size_t n = gguf_get_arr_n(ctx, tok_id);
+    if (n == 0 || gguf_get_arr_type(ctx, tok_id) != GGUF_TYPE_STRING) {
+        return 0;
+    }
+    uint64_t h = 14695981039346656037ULL ^ (uint64_t) n;
+    auto mix = [&](const char * s) {
+        if (!s) return;
+        for (const unsigned char * p = (const unsigned char *) s; *p; ++p) {
+            h ^= *p;
+            h *= 1099511628211ULL;
+        }
+        h ^= 0xff;
+        h *= 1099511628211ULL;
+    };
+    const size_t head_n = std::min<size_t>(n, 512);
+    for (size_t i = 0; i < head_n; ++i) {
+        mix(gguf_get_arr_str(ctx, tok_id, i));
+    }
+    if (n > 512) {
+        const size_t tail_beg = std::max<size_t>(512, n - 64);
+        for (size_t i = tail_beg; i < n; ++i) {
+            mix(gguf_get_arr_str(ctx, tok_id, i));
+        }
+    }
+    return h;
+}
+
 std::string find_compatible_drafter(
     const std::string & model_path,
     const std::string & target_arch,
     size_t target_vocab_size,
     size_t target_embd,
-    const std::string & target_tok_model) {
+    const std::string & target_tok_model,
+    uint64_t target_tok_hash = 0) {
 
     namespace fs = std::filesystem;
     std::error_code ec;
@@ -215,6 +247,12 @@ std::string find_compatible_drafter(
             if (cand_vocab != target_vocab_size || cand_vocab == 0) {
                 continue;
             }
+            if (target_tok_hash != 0) {
+                const uint64_t cand_tok_hash = compute_gguf_vocab_hash(cand_ctx.get(), cand_tok_id);
+                if (cand_tok_hash != 0 && cand_tok_hash != target_tok_hash) {
+                    continue;
+                }
+            }
 
             if (!target_tok_model.empty()) {
                 int64_t cand_tmod_id = gguf_find_key(cand_ctx.get(), "tokenizer.ggml.model");
@@ -329,9 +367,11 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
         }
     }
 
+    uint64_t target_tok_hash = 0;
     int64_t tokens_id = gguf_find_key(gguf_ctx.get(), "tokenizer.ggml.tokens");
     if (tokens_id >= 0) {
         plan.vocab_size = gguf_get_arr_n(gguf_ctx.get(), tokens_id);
+        target_tok_hash = compute_gguf_vocab_hash(gguf_ctx.get(), tokens_id);
     }
 
     if (!plan.model_arch.empty() && plan.model_arch != "unknown") {
@@ -592,7 +632,7 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
         }
 
         if (plan.drafter_path.empty() && !req.explicit_non_model_spec) {
-            plan.drafter_path = find_compatible_drafter(req.model.path, plan.model_arch, plan.vocab_size, plan.embedding_length, tok_model);
+            plan.drafter_path = find_compatible_drafter(req.model.path, plan.model_arch, plan.vocab_size, plan.embedding_length, tok_model, target_tok_hash);
         }
         if (!plan.drafter_path.empty()) {
             std::string dl = plan.drafter_path;
@@ -612,7 +652,7 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
         plan.moe_prefetch_threads = 0;
 
         if (plan.drafter_path.empty() && !req.explicit_non_model_spec) {
-            plan.drafter_path = find_compatible_drafter(req.model.path, plan.model_arch, plan.vocab_size, plan.embedding_length, tok_model);
+            plan.drafter_path = find_compatible_drafter(req.model.path, plan.model_arch, plan.vocab_size, plan.embedding_length, tok_model, target_tok_hash);
         }
 
         if (!plan.drafter_path.empty()) {
@@ -645,10 +685,7 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
 
             bool route_kv_to_host = false;
             std::string kv_t = "turbo4";
-            if (is_assistant) {
-                kv_t = "f16";
-                route_kv_to_host = false;
-            } else if (req.sandwich_predict) {
+            if (req.sandwich_predict) {
                 if (plan.n_ctx_eval >= 48000) {
                     route_kv_to_host = true;
                     kv_t = "turbo2";
@@ -666,7 +703,9 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
             plan.no_kv_offload      = route_kv_to_host;
             plan.kv_type_k          = kv_t;
             plan.kv_type_v          = kv_t;
-            plan.drafter_gpu_layers = (total_vram_proj_mb <= safe_vram_cap_mb) ? 99 : 0;
+            if (plan.drafter_gpu_layers < 0) {
+                plan.drafter_gpu_layers = (total_vram_proj_mb <= safe_vram_cap_mb) ? 99 : 0;
+            }
             plan.spec_type          = "draft";
             plan.spec_n_max         = 5;
             plan.spec_p_min         = 0.75f;
@@ -680,16 +719,6 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
                 : 0;
             const int32_t target_gpu_layers = resolve_dense_offload(opt_layers);
             const bool push_to_ram = (target_gpu_layers == 0);
-
-            int64_t offloaded_blocks = (total_blocks > 0) ? std::min<int64_t>(target_gpu_layers, total_blocks) : target_gpu_layers;
-            int64_t target_gpu_weight_mb = 0;
-            if (offloaded_blocks > 0 && approx_layer_bytes > 0) {
-                target_gpu_weight_mb = (int64_t) ((offloaded_blocks * approx_layer_bytes) / (1024ULL * 1024ULL));
-                if (plan.vocab_size > 0 && plan.embedding_length > 0) {
-                    target_gpu_weight_mb += (int64_t) ((plan.vocab_size * plan.embedding_length * 6ULL) / (10ULL * 1024ULL * 1024ULL));
-                }
-            }
-            const int64_t total_vram_proj_mb = target_gpu_weight_mb + 400 + kv_turbo4_mb;
 
             bool route_kv_to_host = false;
             std::string kv_t = "turbo4";

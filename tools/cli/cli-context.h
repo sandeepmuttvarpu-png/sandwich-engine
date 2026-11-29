@@ -20,6 +20,8 @@ struct cli_timings {
     double predicted_ms         = 0.0;
     double teardown_ms          = 0.0;
     double total_ms             = 0.0;
+    int32_t draft_n             = 0;
+    int32_t draft_n_accepted    = 0;
 };
 
 struct cli_context_impl;

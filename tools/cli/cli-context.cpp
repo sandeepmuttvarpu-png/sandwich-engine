@@ -382,6 +382,8 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
             timings.predicted_per_second = t.value("predicted_per_second", 0.0);
             timings.prompt_ms            = t.value("prompt_ms",            0.0);
             timings.predicted_ms         = t.value("predicted_ms",         0.0);
+            timings.draft_n              = t.value("draft_n",              0);
+            timings.draft_n_accepted     = t.value("draft_n_accepted",     0);
         }
         if (!chunk.contains("choices") || !chunk.at("choices").is_array() || chunk.at("choices").empty()) {
             return;
@@ -676,6 +678,16 @@ int cli_context::run() {
                 timings.teardown_ms / 1000.0,
                 timings.total_ms / 1000.0
             ));
+            if (timings.draft_n > 0 || !params.speculative.draft.mparams.path.empty() ||
+                (params.speculative.types.size() > 1 && params.speculative.types.back() != COMMON_SPECULATIVE_TYPE_NONE)) {
+                const double accept_rate = timings.draft_n > 0
+                    ? (100.0 * (double) timings.draft_n_accepted / (double) timings.draft_n)
+                    : 0.0;
+                ui::show_info(string_format(
+                    "[ Speculation: drafts_offered=%d | drafts_accepted=%d | accept_rate=%.1f%% ]",
+                    timings.draft_n, timings.draft_n_accepted, accept_rate
+                ));
+            }
             sandwich_telemetry_print();
         }
 
