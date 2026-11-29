@@ -510,7 +510,12 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
         } else {
 #if defined(_SC_PHYS_PAGES) && defined(_SC_PAGE_SIZE)
             int64_t total_host_ram_mb = ((int64_t) sysconf(_SC_PHYS_PAGES) * (int64_t) sysconf(_SC_PAGE_SIZE)) / (1024 * 1024);
-            if (total_host_ram_mb >= 22000 && plan.moe_warm_ram_mb <= 14336) {
+            if (total_host_ram_mb < 30000) {
+                // On 24 GiB hosts, cap Tier-2 warm pool at 8000 MiB to keep VmHWM <= 16,552 MiB
+                if (plan.moe_warm_ram_mb > 8000 || plan.moe_warm_ram_mb <= 0) {
+                    plan.moe_warm_ram_mb = 8000;
+                }
+            } else if (plan.moe_warm_ram_mb <= 14336) {
                 plan.moe_warm_ram_mb = 14336;
             }
             if (plan.moe_warm_ram_mb > 16552) {
