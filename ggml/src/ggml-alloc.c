@@ -867,10 +867,7 @@ static bool ggml_gallocr_reserve_n_impl(
             struct hash_node * hn = ggml_gallocr_hash_get(galloc, node);
             node_alloc->dst.buffer_id = hn->buffer_id;
             node_alloc->dst.addr = hn->addr;
-            size_t cur_sz = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], node);
-            if (cur_sz > node_alloc->dst.size_max) {
-                node_alloc->dst.size_max = cur_sz;
-            }
+            node_alloc->dst.size_max = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], node);
         }
         for (int j = 0; j < GGML_MAX_SRC; j++) {
             struct ggml_tensor * src = node->src[j];
@@ -882,10 +879,7 @@ static bool ggml_gallocr_reserve_n_impl(
                 struct hash_node * hn = ggml_gallocr_hash_get(galloc, src);
                 node_alloc->src[j].buffer_id = hn->buffer_id;
                 node_alloc->src[j].addr = hn->addr;
-                size_t cur_sz = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], src);
-                if (cur_sz > node_alloc->src[j].size_max) {
-                    node_alloc->src[j].size_max = cur_sz;
-                }
+                node_alloc->src[j].size_max = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], src);
             }
         }
     }
@@ -905,10 +899,7 @@ static bool ggml_gallocr_reserve_n_impl(
         } else {
             galloc->leaf_allocs[i].leaf.buffer_id = hn->buffer_id;
             galloc->leaf_allocs[i].leaf.addr = hn->addr;
-            size_t cur_sz = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], leaf);
-            if (cur_sz > galloc->leaf_allocs[i].leaf.size_max) {
-                galloc->leaf_allocs[i].leaf.size_max = cur_sz;
-            }
+            galloc->leaf_allocs[i].leaf.size_max = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], leaf);
         }
     }
 
