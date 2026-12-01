@@ -8,6 +8,7 @@
 #include "gpudirect_storage.hpp"
 #include "sandwich_tui_backend.h"
 #include "common.h"
+#include "arg.h"
 #include "unified_planner.hpp"
 #include "sandwich-peer.hpp"
 
@@ -1128,8 +1129,9 @@ static void test_pin_cores_uses_physical_pcores() {
     sandwich::dispatch::detect_pcore_ids(pcores);
 
     common_params params;
-    const char * argv[] = { "test", "-t", "6", "--pin-cores" };
-    SANDWICH_TEST_CHECK(common_params_parse(4, (char **) argv, params, LLAMA_EXAMPLE_COMMON));
+    char arg0[] = "test", arg1[] = "-t", arg2[] = "6", arg3[] = "--pin-cores";
+    char * argv[] = { arg0, arg1, arg2, arg3 };
+    SANDWICH_TEST_CHECK(common_params_parse(4, argv, params, LLAMA_EXAMPLE_SERVER));
     SANDWICH_TEST_CHECK(params.cpuparams.mask_valid);
     SANDWICH_TEST_CHECK(params.cpuparams_batch.mask_valid);
     SANDWICH_TEST_CHECK(params.cpuparams.strict_cpu);
