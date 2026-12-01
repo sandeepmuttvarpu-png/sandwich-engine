@@ -381,11 +381,9 @@ bool server_http_context::init_listener(const common_params & params) {
             const std::vector<std::string> search_dirs = {
                 "public",
                 "../public",
-                "/home/sandeep/dev/sandwich/sandwich-engine/public",
                 "build/tools/ui/dist",
                 "tools/ui/dist",
-                "../build/tools/ui/dist",
-                "/home/sandeep/dev/sandwich/sandwich-engine/build/tools/ui/dist"
+                "../build/tools/ui/dist"
             };
             for (const auto & dir : search_dirs) {
                 std::error_code ec;

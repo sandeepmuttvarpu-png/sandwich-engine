@@ -10,6 +10,7 @@
 #include <chrono>
 #include <thread>
 #include <cstring>
+#include <cstdlib>
 #include <algorithm>
 #include <unistd.h>
 #include <fcntl.h>
@@ -133,14 +134,16 @@ void strata_reset_telemetry() {
 
 std::vector<std::string> strata_discover_models() {
     std::vector<std::string> models;
-    const std::vector<std::string> search_dirs = {
-        "/home/sandeep/ai-models/moe",
-        "/home/sandeep/ai-models/dense",
-        "/home/sandeep/ai-models",
-        "/home/sandeep/models",
-        "./models",
-        "."
-    };
+    std::vector<std::string> search_dirs;
+    if (const char * home = std::getenv("HOME")) {
+        const fs::path h(home);
+        search_dirs.push_back((h / "ai-models" / "moe").string());
+        search_dirs.push_back((h / "ai-models" / "dense").string());
+        search_dirs.push_back((h / "ai-models").string());
+        search_dirs.push_back((h / "models").string());
+    }
+    search_dirs.push_back("./models");
+    search_dirs.push_back(".");
 
     std::string preferred_model;
 
@@ -168,21 +171,19 @@ std::vector<std::string> strata_discover_models() {
         models.insert(models.begin(), preferred_model);
     }
 
-    if (models.empty()) {
-        models.push_back("/home/sandeep/ai-models/moe/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf");
-    }
-
     return models;
 }
 
 std::vector<std::string> strata_discover_drafters() {
     std::vector<std::string> drafters;
-    const std::vector<std::string> search_dirs = {
-        "/home/sandeep/ai-models/drafters",
-        "/home/sandeep/ai-models",
-        "./models",
-        "."
-    };
+    std::vector<std::string> search_dirs;
+    if (const char * home = std::getenv("HOME")) {
+        const fs::path h(home);
+        search_dirs.push_back((h / "ai-models" / "drafters").string());
+        search_dirs.push_back((h / "ai-models").string());
+    }
+    search_dirs.push_back("./models");
+    search_dirs.push_back(".");
 
     std::string preferred_drafter;
 
@@ -211,10 +212,6 @@ std::vector<std::string> strata_discover_drafters() {
 
     if (!preferred_drafter.empty()) {
         drafters.insert(drafters.begin(), preferred_drafter);
-    }
-
-    if (drafters.empty()) {
-        drafters.push_back("/home/sandeep/ai-models/drafters/Qwen3.6-35B-A3B-DFlash2-GGUF/Qwen3.6-35B-A3B-DFlash2-Q4_K_M.gguf");
     }
 
     return drafters;
@@ -290,12 +287,22 @@ bool strata_server_is_healthy(const std::string & host, int port) {
 
 pid_t strata_server_spawn(const StrataInferenceConfig & config, int port) {
     std::string bin_path = "llama-server";
-    const std::vector<std::string> candidate_bins = {
+    std::vector<std::string> candidate_bins = {
         "./build/bin/llama-server",
-        "/home/sandeep/dev/sandwich/sandwich-engine/build/bin/llama-server",
+        "./bin/llama-server",
         "./build/bin/sandwich-server",
-        "/home/sandeep/dev/sandwich/sandwich-engine/build/bin/sandwich-server"
+        "./bin/sandwich-server"
     };
+    {
+        char exe_buf[4096];
+        const ssize_t len = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+        if (len > 0) {
+            exe_buf[len] = '\0';
+            const fs::path exe_dir = fs::path(exe_buf).parent_path();
+            candidate_bins.insert(candidate_bins.begin(), (exe_dir / "llama-server").string());
+            candidate_bins.insert(candidate_bins.begin() + 1, (exe_dir / "sandwich-server").string());
+        }
+    }
     for (const auto & c : candidate_bins) {
         std::error_code ec;
         if (fs::exists(c, ec)) {

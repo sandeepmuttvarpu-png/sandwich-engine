@@ -166,13 +166,16 @@ std::string find_compatible_drafter(
         }
     }
 
-    const char * explicit_roots[] = {
-        "/home/sandeep/ai-models/drafters",
-        "/home/sandeep/ai-models/draft"
-    };
-    for (const char * r : explicit_roots) {
-        if (fs::exists(r, ec) && fs::is_directory(r, ec)) {
-            search_roots.push_back(fs::path(r));
+    if (const char * home = std::getenv("HOME")) {
+        const fs::path home_p(home);
+        const fs::path explicit_roots[] = {
+            home_p / "ai-models" / "drafters",
+            home_p / "ai-models" / "draft"
+        };
+        for (const auto & r : explicit_roots) {
+            if (fs::exists(r, ec) && fs::is_directory(r, ec)) {
+                search_roots.push_back(r);
+            }
         }
     }
 

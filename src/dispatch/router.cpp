@@ -362,15 +362,22 @@ int Router::run_standalone_autotune(int argc, char ** argv) {
         }
     }
     if (opts.model_path.empty()) {
-        const std::string canonical_qwen = "/home/sandeep/ai-models/moe/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf";
+        ModelCatalog cat = ModelScanner::load_or_scan();
         std::error_code ec;
-        if (std::filesystem::exists(canonical_qwen, ec)) {
-            opts.model_path = canonical_qwen;
-        } else {
-            ModelCatalog cat = ModelScanner::load_or_scan();
-            if (!cat.models.empty()) {
-                opts.model_path = cat.models.front().file_path;
+        for (const auto & m : cat.models) {
+            if (!m.file_path.empty() && std::filesystem::exists(m.file_path, ec)) {
+                if (m.filename.find("Qwen") != std::string::npos && m.is_moe) {
+                    opts.model_path = m.file_path;
+                    break;
+                }
+                if (opts.model_path.empty()) {
+                    opts.model_path = m.file_path;
+                }
             }
+        }
+        if (opts.model_path.empty()) {
+            std::cerr << "Error: no model specified (-m <path>) and ModelScanner found no local GGUF models.\n";
+            return 1;
         }
     }
     sandwich::autotune::run_autotune(opts);
