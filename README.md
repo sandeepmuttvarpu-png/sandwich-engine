@@ -6,7 +6,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![CUDA: 12.0+ / 12.8 / 13.x](https://img.shields.io/badge/CUDA-12.0%2B%20%7C%2012.8-green.svg)](https://developer.nvidia.com/cuda-toolkit)
 [![C++ Standard: C++17](https://img.shields.io/badge/C%2B%2B-17-blue.svg)](CMakeLists.txt)
-[![CTest: 73/74 Passing](https://img.shields.io/badge/CTest-73%2F74%20(98.6%25)-brightgreen)](docs/audit/)
+[![CTest: 80/80 Passing](https://img.shields.io/badge/CTest-80%2F80%20(100%25)-brightgreen)](docs/audit/)
 [![Parity: Bit-Identical Verified](https://img.shields.io/badge/Parity-Bit--Identical%20(SHA256)-success)](docs/audit/)
 [![Audit Score: 0.661 / 0.915](https://img.shields.io/badge/Audited%20Score-0.661%20%7C%20Ceiling%200.915-orange)](docs/techniques.md)
 [![Hardware Target: Consumer Asymmetric Silicon](https://img.shields.io/badge/Hardware-VRAM%20%2B%20DDR5%20%2B%20NVMe-purple)](#)
@@ -127,10 +127,11 @@ Sandwich Engine enforces a rigorous 4-tier truth scoring methodology across its 
 * **Authoritative Close-Out Score:** **53.00 / 74 (0.716)** (Phase 2 Batch 4 Promotion)
 * **Structural Single-Node Physical Ceiling:** **0.915** (67.70 / 74)
 * **Current Model Family Ceiling:** **0.866** (64.05 / 74)
-* **CTest Verification Suite:** **73 passing out of 74 (98.6% pass rate, 0 skipped)**
+* **CTest Verification Suite:** **80 passing out of 80 (100% pass rate, 0 exclusions, 0 compiler warnings)**
   * *Test #16 (`test-tokenizers-ggml-vocabs`):* PASS (Verified passing across all 11 binary GGUF vocabulary models).
   * *Test #37 (`test-conversion-fp8`):* PASS (Verified passing across all 15 FP8 conversion and quantization tests).
-  * *Test #33 (`test-llama-context`):* FAILING (Crash eliminated; 137/145 pass deterministically under default FlashAttention across both serial -j1 and parallel -j4; plamo3 NMSE divergence and state_load defects tracked in Issues #2, #6, #7; Issues #3, #4, and #5 closed).
+  * *Test #33 (`test-llama-context`):* PASS (Issues #2–#7 closed).
+  * *Model Coverage Note (`Qwen3.8-Flash-Next` / `qwen4exp`):* Explicit configuration generates coherent text cleanly after the `ggml_gallocr` `size_max` aliasing fix (`560f20137`); auto-dispatch (`--sandwich-auto`) VRAM exhaustion on 8 GB GPUs remains tracked as an open planner issue.
 
 For complete audit ledgers, reproduction scripts, and tier breakdowns, refer to [docs/techniques.md](docs/techniques.md) and [docs/audit/](docs/audit/).
 
@@ -204,7 +205,7 @@ sandwich run -m /path/to/target-model.gguf \
 
 ### Empirical Performance & Headroom Verification
 * **VRAM-Pinned Speculative Drafter (`-ngld 99`):** Fully offloads the speculative draft model into GPU VRAM while the host manages target MoE layers.
-* **Measured Throughput:** **30.73 ± 0.21 tok/s** decode (warm-4) / **28.80 ± 1.42 tok/s** (interleaved $n=5$), delivering a **+6.23 tok/s** net throughput speedup over host-injected drafting (`-ngld 0` at 22.58 ± 1.80 tok/s), clearing the statistical significance gate ($\Delta > 2\sigma_{\text{comb}} = 4.58$ tok/s).
+* **Measured Throughput:** **32.18 ± 0.26 tok/s** decode (warm-4 unpolled $n=5$; single runs up to **33.0 tok/s**, prompt prefill **468.50 ± 4.09 tok/s**, `5/5` certified SHA matches), preserving a clear speedup over host-injected drafting (`-ngld 0` at 24.53 ± 0.19 tok/s).
 * **Guaranteed Headroom:** Peak physical VRAM is strictly **6,576 MiB** (at 16 MoE cache slots), preserving **524 MiB safety headroom** below the 7,100 MiB OS compositor guard ceiling. Peak VmHWM remains bounded at 13,936 MiB.
 * **Token Parity:** 100% bit-identical token stream verified (SHA256: `481b2a7aea43731e77979bca6631cfac9d32bd42d023d63c91552b245931a6aa`).
 
