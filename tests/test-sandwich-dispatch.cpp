@@ -11,6 +11,7 @@
 #include "arg.h"
 #include "unified_planner.hpp"
 #include "sandwich-peer.hpp"
+#include "router.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -1152,6 +1153,95 @@ static void test_pin_cores_uses_physical_pcores() {
     printf("  [PASS] test_pin_cores_uses_physical_pcores\n");
 }
 
+static void test_router_numeric_flag_validation() {
+    printf("Testing Router::validate_numeric_flags (from_chars + physical bounds)...\n");
+
+    const sandwich::dispatch::NumericBounds bounds{
+        /* total_vram_mb = */ 8192,
+        /* total_ram_mb  = */ 32768,
+        /* hw_threads    = */ 16,
+    };
+
+    auto check_case = [&](std::vector<std::string> raw_args, bool expect_ok,
+                          const char * expect_flag = nullptr, const char * expect_val = nullptr) {
+        std::vector<char *> argv;
+        argv.reserve(raw_args.size());
+        for (auto & s : raw_args) {
+            argv.push_back(s.data());
+        }
+        std::string err;
+        const bool ok = sandwich::dispatch::Router::validate_numeric_flags(
+            static_cast<int>(argv.size()), argv.data(), &bounds, &err);
+        SANDWICH_TEST_CHECK(ok == expect_ok);
+        if (!expect_ok) {
+            SANDWICH_TEST_CHECK(!err.empty());
+            SANDWICH_TEST_CHECK(err.find("range:") != std::string::npos);
+            if (expect_flag) {
+                SANDWICH_TEST_CHECK(err.find(expect_flag) != std::string::npos);
+            }
+            if (expect_val) {
+                SANDWICH_TEST_CHECK(err.find(expect_val) != std::string::npos);
+            }
+        }
+    };
+
+    // Malformed strings (including trailing garbage and empty value after '=')
+    check_case({"sandwich", "--vram-mb", "abc"},      false, "--vram-mb", "abc");
+    check_case({"sandwich", "-c", "12x"},             false, "-c",        "12x");
+    check_case({"sandwich", "-t", "six"},             false, "-t",        "six");
+    check_case({"sandwich", "--ctx-size="},           false, "--ctx-size", "");
+    check_case({"sandwich", "-fitt", "512,notanint"}, false, "-fitt",     "notanint");
+    check_case({"sandwich", "--vram-mb"},             false, "--vram-mb", nullptr);
+
+    // Out-of-range high
+    check_case({"sandwich", "--vram-mb", "999999"},       false, "--vram-mb",       "999999");
+    check_case({"sandwich", "-t", "999999"},              false, "-t",              "999999");
+    check_case({"sandwich", "--moe-cache-slots", "9999"}, false, "--moe-cache-slots","9999");
+    check_case({"sandwich", "--ram-cache-mb", "999999"},  false, "--ram-cache-mb",  "999999");
+
+    // Out-of-range low (negative)
+    check_case({"sandwich", "--vram-mb", "-1"},         false, "--vram-mb",         "-1");
+    check_case({"sandwich", "-c", "-5"},                false, "-c",                "-5");
+    check_case({"sandwich", "-t", "-1"},                false, "-t",                "-1");
+    check_case({"sandwich", "--moe-cache-slots", "-1"}, false, "--moe-cache-slots", "-1");
+
+    // Zero checks
+    check_case({"sandwich", "--vram-mb", "0"},         false, "--vram-mb", "0");
+    check_case({"sandwich", "-c", "0"},                false, "-c",        "0");
+    check_case({"sandwich", "-t", "0"},                false, "-t",        "0");
+    check_case({"sandwich", "-b", "0"},                false, "-b",        "0");
+    check_case({"sandwich", "--moe-cache-slots", "0"}, true);
+    check_case({"sandwich", "--ram-cache-mb", "0"},    true);
+    check_case({"sandwich", "-fitt", "0"},             true);
+
+    // Exact boundary values & '=' syntax & non-numeric prompt guard
+    check_case({"sandwich", "--vram-mb", "1"},                   true);
+    check_case({"sandwich", "--vram-mb", "8192"},                true);
+    check_case({"sandwich", "-t", "1", "-tb", "16"},             true);
+    check_case({"sandwich", "-c", "1", "-b", "1", "-ub", "1"},   true);
+    check_case({"sandwich", "--ctx-size=4096", "--vram-mb=8192"}, true);
+    check_case({"sandwich", "--moe-cache-slots", "4096"},        true);
+    check_case({"sandwich", "--ram-cache-mb", "32768"},          true);
+    check_case({"sandwich", "-fitt", "512,8192"},                true);
+    check_case({"sandwich", "-p", "-c"},                         true);
+
+    // Live route entrypoint returns non-zero on invalid flag without launching engine
+    {
+        char arg0[] = "sandwich", arg1[] = "--vram-mb", arg2[] = "abc";
+        char * argv[] = { arg0, arg1, arg2 };
+        SANDWICH_TEST_CHECK(sandwich::dispatch::Router::route(3, argv) != 0);
+    }
+
+    // Physical hardware bounds sanity check
+    {
+        const auto live = sandwich::dispatch::Router::detect_physical_bounds();
+        SANDWICH_TEST_CHECK(live.hw_threads >= 1);
+        SANDWICH_TEST_CHECK(live.total_ram_mb > 0);
+    }
+
+    printf("  [PASS] test_router_numeric_flag_validation\n");
+}
+
 int main() {
     printf("=== Running sandwich.cpp Dispatch Subsystem Unit Tests ===\n");
     test_ram_estimator();
@@ -1172,6 +1262,7 @@ int main() {
     test_drafter_vocab_mismatch_rejected();
     test_auto_dispatch_sets_mask_valid();
     test_pin_cores_uses_physical_pcores();
+    test_router_numeric_flag_validation();
     printf("=== All Sandwich Dispatch Tests Passed Successfully! ===\n");
     return 0;
 }

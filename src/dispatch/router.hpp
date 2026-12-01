@@ -1,13 +1,32 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
 namespace sandwich {
 namespace dispatch {
 
+struct NumericBounds {
+    int64_t total_vram_mb = -1; // < 0 means query live device total
+    int64_t total_ram_mb  = -1; // < 0 means query live host RAM total
+    int64_t hw_threads    = -1; // < 0 means query std::thread::hardware_concurrency()
+};
+
 class Router {
 public:
+    // Queries physical hardware bounds (VRAM total, host RAM total, hardware concurrency).
+    static NumericBounds detect_physical_bounds();
+
+    // Validates numeric CLI flags using std::from_chars and physical bounds.
+    // On failure, writes a clear diagnostic (flag, received value, valid range) to err_out
+    // (or std::cerr if err_out is null) and returns false.
+    static bool validate_numeric_flags(
+        int argc,
+        char ** argv,
+        const NumericBounds * bounds_override = nullptr,
+        std::string * err_out = nullptr);
+
     // Main routing entry point for sandwich binary
     static int route(int argc, char ** argv);
 

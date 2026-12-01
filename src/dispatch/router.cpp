@@ -1,6 +1,7 @@
 #include "router.hpp"
 #include "hardware_profiler.hpp"
 #include "model_scanner.hpp"
+#include "ram_estimator.hpp"
 #include "autotune.hpp"
 #include "common.h"
 #include "../../ggml/src/ggml-cuda/sandwich-kernel-cache.cuh"
@@ -13,13 +14,245 @@
 #include <unistd.h>
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <filesystem>
+#include <string_view>
+#include <thread>
 
 // Forward declaration of engine execution entry point
 int llama_cli(int argc, char ** argv);
 
 namespace sandwich {
 namespace dispatch {
+
+namespace {
+
+bool parse_int64_strict(std::string_view sv, int64_t & out) {
+    if (sv.empty()) {
+        return false;
+    }
+    const char * begin = sv.data();
+    const char * end   = begin + sv.size();
+    const auto res     = std::from_chars(begin, end, out);
+    return res.ec == std::errc() && res.ptr == end;
+}
+
+bool validate_int64_range(
+    std::string_view flag,
+    std::string_view val,
+    int64_t min_v,
+    int64_t max_v,
+    int64_t & out,
+    std::string & err) {
+    if (!parse_int64_strict(val, out)) {
+        err = "Error: invalid numeric value '" + std::string(val) + "' for " + std::string(flag) +
+              " (valid integer range: [" + std::to_string(min_v) + ", " + std::to_string(max_v) + "])";
+        return false;
+    }
+    if (out < min_v || out > max_v) {
+        err = "Error: out-of-range value '" + std::string(val) + "' for " + std::string(flag) +
+              " (valid range: [" + std::to_string(min_v) + ", " + std::to_string(max_v) + "])";
+        return false;
+    }
+    return true;
+}
+
+enum class BoundKind {
+    FIXED,
+    VRAM_MB,
+    HOST_RAM_MB,
+    THREADS,
+    VRAM_CSV,
+};
+
+struct NumericFlagSpec {
+    const char * flag;
+    BoundKind    kind;
+    int64_t      min_val;
+    int64_t      max_val;
+};
+
+constexpr NumericFlagSpec kNumericFlagSpecs[] = {
+    { "-c",               BoundKind::FIXED,       1, 16777216 },
+    { "--ctx-size",       BoundKind::FIXED,       1, 16777216 },
+    { "-b",               BoundKind::FIXED,       1,  1048576 },
+    { "--batch-size",     BoundKind::FIXED,       1,  1048576 },
+    { "-ub",              BoundKind::FIXED,       1,  1048576 },
+    { "--ubatch-size",    BoundKind::FIXED,       1,  1048576 },
+    { "-t",               BoundKind::THREADS,     1,        0 },
+    { "--threads",        BoundKind::THREADS,     1,        0 },
+    { "-tb",              BoundKind::THREADS,     1,        0 },
+    { "--threads-batch",  BoundKind::THREADS,     1,        0 },
+    { "--vram-mb",        BoundKind::VRAM_MB,     1,        0 },
+    { "-fitt",            BoundKind::VRAM_CSV,    0,        0 },
+    { "--fit-target",     BoundKind::VRAM_CSV,    0,        0 },
+    { "--moe-cache-slots",BoundKind::FIXED,       0,     4096 },
+    { "--moe-cache-mib",  BoundKind::VRAM_MB,     0,        0 },
+    { "--moe-warm-ram-mb",BoundKind::HOST_RAM_MB, 0,        0 },
+    { "--ram-cache",      BoundKind::HOST_RAM_MB, 0,        0 },
+    { "--ram-cache-mb",   BoundKind::HOST_RAM_MB, 0,        0 },
+};
+
+const NumericFlagSpec * find_numeric_flag_spec(std::string_view flag) {
+    for (const auto & spec : kNumericFlagSpecs) {
+        if (flag == spec.flag) {
+            return &spec;
+        }
+    }
+    return nullptr;
+}
+
+bool is_non_numeric_value_flag(std::string_view flag) {
+    return flag == "-m" || flag == "--model" ||
+           flag == "-md" || flag == "--model-draft" ||
+           flag == "-p" || flag == "--prompt" ||
+           flag == "-f" || flag == "--file" ||
+           flag == "--moe-cache-profile" || flag == "--moe-tiers" ||
+           flag == "--vram-guard" || flag == "--vram-slab" ||
+           flag == "--cache-type-k" || flag == "-ctk" ||
+           flag == "--cache-type-v" || flag == "-ctv";
+}
+
+int64_t resolve_max_bound(const NumericFlagSpec & spec, const NumericBounds & bounds) {
+    switch (spec.kind) {
+        case BoundKind::FIXED:       return spec.max_val;
+        case BoundKind::VRAM_MB:
+        case BoundKind::VRAM_CSV:    return bounds.total_vram_mb;
+        case BoundKind::HOST_RAM_MB: return bounds.total_ram_mb;
+        case BoundKind::THREADS:     return bounds.hw_threads;
+    }
+    return spec.max_val;
+}
+
+bool validate_csv_int64_range(
+    std::string_view flag,
+    std::string_view val,
+    int64_t min_v,
+    int64_t max_v,
+    std::string & err) {
+    if (val.empty()) {
+        err = "Error: invalid numeric value '' for " + std::string(flag) +
+              " (valid integer range: [" + std::to_string(min_v) + ", " + std::to_string(max_v) + "])";
+        return false;
+    }
+    size_t pos = 0;
+    while (pos <= val.size()) {
+        const size_t sep = val.find_first_of(",/", pos);
+        const std::string_view token = (sep == std::string_view::npos)
+            ? val.substr(pos)
+            : val.substr(pos, sep - pos);
+        int64_t parsed = 0;
+        if (!validate_int64_range(flag, token, min_v, max_v, parsed, err)) {
+            return false;
+        }
+        if (sep == std::string_view::npos) {
+            break;
+        }
+        pos = sep + 1;
+    }
+    return true;
+}
+
+} // namespace
+
+NumericBounds Router::detect_physical_bounds() {
+    NumericBounds b;
+    const unsigned int hc = std::thread::hardware_concurrency();
+    b.hw_threads = hc > 0 ? static_cast<int64_t>(hc) : 1;
+
+    const RealtimeVRAMStats vram = RAMEstimator::sample_realtime_vram();
+    b.total_vram_mb = static_cast<int64_t>(vram.total_mb);
+
+    const RealtimeRAMStats ram = RAMEstimator::sample_realtime_ram();
+    b.total_ram_mb = static_cast<int64_t>(ram.total_mb);
+    return b;
+}
+
+bool Router::validate_numeric_flags(
+    int argc,
+    char ** argv,
+    const NumericBounds * bounds_override,
+    std::string * err_out) {
+    bool bounds_loaded = false;
+    NumericBounds bounds;
+    if (bounds_override != nullptr &&
+        bounds_override->total_vram_mb >= 0 &&
+        bounds_override->total_ram_mb >= 0 &&
+        bounds_override->hw_threads >= 0) {
+        bounds = *bounds_override;
+        bounds_loaded = true;
+    }
+
+    auto get_bounds = [&]() -> const NumericBounds & {
+        if (!bounds_loaded) {
+            bounds = detect_physical_bounds();
+            if (bounds_override != nullptr) {
+                if (bounds_override->total_vram_mb >= 0) bounds.total_vram_mb = bounds_override->total_vram_mb;
+                if (bounds_override->total_ram_mb >= 0)  bounds.total_ram_mb  = bounds_override->total_ram_mb;
+                if (bounds_override->hw_threads >= 0)    bounds.hw_threads    = bounds_override->hw_threads;
+            }
+            bounds_loaded = true;
+        }
+        return bounds;
+    };
+
+    auto report_err = [&](const std::string & msg) {
+        if (err_out != nullptr) {
+            *err_out = msg;
+        } else {
+            std::cerr << msg << "\n";
+        }
+    };
+
+    for (int i = 1; i < argc; ++i) {
+        if (argv[i] == nullptr) {
+            continue;
+        }
+        const std::string_view arg(argv[i]);
+        if (arg == "--") {
+            break;
+        }
+
+        const size_t eq = arg.find('=');
+        const std::string_view flag = (eq != std::string_view::npos) ? arg.substr(0, eq) : arg;
+
+        const NumericFlagSpec * spec = find_numeric_flag_spec(flag);
+        if (spec == nullptr) {
+            if (eq == std::string_view::npos && is_non_numeric_value_flag(flag) && i + 1 < argc) {
+                ++i;
+            }
+            continue;
+        }
+
+        const NumericBounds & b = get_bounds();
+        const int64_t min_v = spec->min_val;
+        const int64_t max_v = resolve_max_bound(*spec, b);
+
+        std::string_view val;
+        if (eq != std::string_view::npos) {
+            val = arg.substr(eq + 1);
+        } else {
+            if (i + 1 >= argc || argv[i + 1] == nullptr) {
+                report_err("Error: missing numeric value for " + std::string(flag) +
+                           " (valid range: [" + std::to_string(min_v) + ", " + std::to_string(max_v) + "])");
+                return false;
+            }
+            val = std::string_view(argv[++i]);
+        }
+
+        std::string err;
+        int64_t parsed = 0;
+        const bool ok = (spec->kind == BoundKind::VRAM_CSV)
+            ? validate_csv_int64_range(flag, val, min_v, max_v, err)
+            : validate_int64_range(flag, val, min_v, max_v, parsed, err);
+        if (!ok) {
+            report_err(err);
+            return false;
+        }
+    }
+
+    return true;
+}
 
 bool Router::is_manual_cli_invocation(int argc, char ** argv) {
     if (argc <= 1) return false;
@@ -103,15 +336,27 @@ int Router::run_standalone_scan(const std::vector<std::string> & paths) {
 }
 
 int Router::run_standalone_autotune(int argc, char ** argv) {
+    if (!validate_numeric_flags(argc, argv)) {
+        return 1;
+    }
+
     sandwich::autotune::TuneOptions opts;
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if ((a == "-m" || a == "--model") && i + 1 < argc) {
             opts.model_path = argv[++i];
         } else if ((a == "-c" || a == "--ctx-size") && i + 1 < argc) {
-            opts.ctx_size = std::atoi(argv[++i]);
+            int64_t val = 0;
+            if (!parse_int64_strict(argv[++i], val)) {
+                return 1;
+            }
+            opts.ctx_size = static_cast<int>(val);
         } else if ((a == "-b" || a == "--batch-size") && i + 1 < argc) {
-            opts.batch_size = std::atoi(argv[++i]);
+            int64_t val = 0;
+            if (!parse_int64_strict(argv[++i], val)) {
+                return 1;
+            }
+            opts.batch_size = static_cast<int>(val);
         } else if (a == "--autotune-invalidate") {
             opts.force = true;
         }
@@ -182,6 +427,10 @@ int Router::auto_calibrate_and_dispatch(int argc, char ** argv) {
 }
 
 int Router::route(int argc, char ** argv) {
+    if (!validate_numeric_flags(argc, argv)) {
+        return 1;
+    }
+
     sandwich_set_autotune_fn(&sandwich::autotune::ensure_autotuned);
 
     // Process autotuning control flags globally across any subcommand
