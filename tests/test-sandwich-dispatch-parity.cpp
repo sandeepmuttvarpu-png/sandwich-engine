@@ -118,7 +118,11 @@ static ParsedPlan parse_plan_from_stderr(const std::string & err_text) {
     return p;
 }
 
-static bool run_capture_stderr(const std::vector<std::string> & argv, std::string & out_stderr) {
+static bool run_capture_stderr(
+    const std::vector<std::string> & argv,
+    uint32_t override_vram_mb,
+    uint32_t override_avail_ram_mb,
+    std::string & out_stderr) {
     int pipefd[2];
     if (pipe(pipefd) != 0) {
         return false;
@@ -143,6 +147,8 @@ static bool run_capture_stderr(const std::vector<std::string> & argv, std::strin
         }
         setenv("SANDWICH_DISPATCH_PRINT", "1", 1);
         setenv("SANDWICH_AUTOTUNE_DISABLE", "1", 1);
+        setenv("SANDWICH_OVERRIDE_VRAM_MB", std::to_string(override_vram_mb).c_str(), 1);
+        setenv("SANDWICH_OVERRIDE_AVAIL_RAM_MB", std::to_string(override_avail_ram_mb).c_str(), 1);
 
         std::vector<char *> c_args;
         c_args.reserve(argv.size() + 1);
@@ -278,8 +284,8 @@ int main() {
             "--spec-type", f.spec_type,
         };
 
-        const bool ok_s = run_capture_stderr(argv_sandwich, err_sandwich);
-        const bool ok_c = run_capture_stderr(argv_cli, err_cli);
+        const bool ok_s = run_capture_stderr(argv_sandwich, f.vram_mb, f.host_mb, err_sandwich);
+        const bool ok_c = run_capture_stderr(argv_cli, f.vram_mb, f.host_mb, err_cli);
 
         const ParsedPlan p_s = parse_plan_from_stderr(err_sandwich);
         const ParsedPlan p_c = parse_plan_from_stderr(err_cli);

@@ -18,6 +18,7 @@
 #include "unicode.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cinttypes>
 #include <climits>
 #include <cmath>
@@ -1411,6 +1412,26 @@ void sandwich_auto_dispatch(common_params & params) {
     req.native_mtp              = params.native_mtp;
     req.load_mtp                = params.load_mtp;
     req.jit_down_quant          = params.jit_down_quant;
+
+    if (const char * _sp = std::getenv("SANDWICH_DISPATCH_PRINT"); _sp != nullptr && _sp[0] != '\0') {
+        auto parse_env_i64 = [](const char * name, int64_t & dst) {
+            if (const char * v = std::getenv(name); v != nullptr && v[0] != '\0') {
+                int64_t parsed = -1;
+                const size_t len = std::strlen(v);
+                const auto res = std::from_chars(v, v + len, parsed);
+                if (res.ec == std::errc() && res.ptr == v + len && parsed >= 0) {
+                    dst = parsed;
+                }
+            }
+        };
+        parse_env_i64("SANDWICH_OVERRIDE_AVAIL_RAM_MB", req.override_avail_ram_mb);
+        int64_t vram_mb = -1;
+        parse_env_i64("SANDWICH_OVERRIDE_VRAM_MB", vram_mb);
+        if (vram_mb >= 0) {
+            req.override_total_vram_mb = vram_mb;
+            req.override_free_vram_mb  = vram_mb;
+        }
+    }
 
     const sandwich::dispatch::TieringPlan plan = sandwich::dispatch::plan_auto_dispatch(req);
     if (!plan.valid) {
