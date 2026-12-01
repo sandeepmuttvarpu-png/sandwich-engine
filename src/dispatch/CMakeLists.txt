@@ -30,8 +30,7 @@ target_include_directories(${TARGET} PUBLIC
 )
 
 if (GGML_CUDA)
-    target_include_directories(${TARGET} PUBLIC /opt/cuda/include)
-    target_link_libraries(${TARGET} PUBLIC /opt/cuda/lib64/libcudart.so)
+    target_link_libraries(${TARGET} PUBLIC CUDA::cudart)
 endif()
 
 target_link_libraries(${TARGET} PUBLIC

@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.14...3.28) # for add_link_options and implicit target directories.
+cmake_minimum_required(VERSION 3.17...3.28) # CUDAToolkit requires >= 3.17; add_link_options and implicit target directories.
 
 # ==============================================================================
 # Sandwich.cpp: Next-Generation Independent LLM Inference Engine
@@ -235,6 +235,11 @@ if (NOT TARGET ggml AND NOT LLAMA_USE_SYSTEM_GGML)
     set(GGML_BUILD_COMMIT ${LLAMA_BUILD_COMMIT})
     add_subdirectory(ggml)
     # ... otherwise assume ggml is added by a parent CMakeLists.txt
+endif()
+
+if (GGML_CUDA)
+    find_package(CUDAToolkit REQUIRED)
+    message(STATUS "Resolved CUDAToolkit: ${CUDAToolkit_INCLUDE_DIRS} (cudart: ${CUDAToolkit_LIBRARY_DIR}, version: ${CUDAToolkit_VERSION})")
 endif()
 
 #

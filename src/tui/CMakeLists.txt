@@ -26,9 +26,8 @@ target_link_libraries(${TARGET} PRIVATE
     ${CMAKE_THREAD_LIBS_INIT}
 )
 
-if (GGML_USE_CUDA)
-    target_include_directories(${TARGET} PRIVATE /opt/cuda/include /opt/cuda/targets/x86_64-linux/include)
-    target_link_libraries(${TARGET} PRIVATE ggml-cuda)
+if (GGML_CUDA OR GGML_USE_CUDA)
+    target_link_libraries(${TARGET} PRIVATE CUDA::cudart ggml-cuda)
 endif()
 
 target_compile_features(${TARGET} PRIVATE cxx_std_17)
