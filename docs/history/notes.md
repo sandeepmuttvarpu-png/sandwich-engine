@@ -77,3 +77,8 @@ This document collects ongoing observational notes, future refinement tasks, and
 - Unpolled `n=5` interleaved A/B on Certified Qwen3.6-35B-A3B:
   - `--pin-cores` (`0-5`, 3 cores × 2 HT siblings) regressed `-7.94 t/s` (`32.22 ± 0.95 -> 24.28 ± 0.28 t/s`, `5/5 SHA ✓`).
   - Physical P-cores (`--cpu-mask 0x555 --cpu-strict 1` -> `0,2,4,6,8,10`) gave **`+0.18 ± 0.50 t/s`** (`31.72 ± 0.22 -> 31.90 ± 0.70 t/s`, `t = 0.81`, null, `5/5 SHA ✓`). The `+12.4%` audit gain did not transfer.
+
+## 14. Defect: `--sandwich-auto` Overrides Explicit `--no-moe-3tier`
+- **Symptom:** Passing `--no-moe-3tier` alongside `--sandwich-auto` on `Qwen3.8-Flash-Next` (`qwen4exp`) did not disable Tier-3 NVMe paging; the run still executed 742 Tier-3 `io_uring` fetches.
+- **Root Cause:** `common/common.cpp` (`sandwich_auto_dispatch` / `--io-uring` CLI injection) unconditionally re-enables `--io-uring` / Tier-3 paging without checking whether the user explicitly passed `--no-moe-3tier` (or `--no-io-uring`).
+- **Status:** Filed for follow-up; no code fix applied in the Flash Next diagnostic pass.
