@@ -10,8 +10,15 @@
 #include "common.h"
 #include "arg.h"
 #include "unified_planner.hpp"
+#include "model_descriptor.hpp"
 #include "sandwich-peer.hpp"
 #include "router.hpp"
+#include "../src/llama-ext.h"
+#include "llama-cpp.h"
+#include "ggml-cpp.h"
+#include "ggml-backend.h"
+
+#include <cinttypes>
 
 #include <cstdio>
 #include <cstdlib>
@@ -1242,6 +1249,619 @@ static void test_router_numeric_flag_validation() {
     printf("  [PASS] test_router_numeric_flag_validation\n");
 }
 
+static void add_dummy_tensor(
+    struct gguf_context * g,
+    struct ggml_context * ctx,
+    const std::string & name,
+    enum ggml_type ttype,
+    std::initializer_list<int64_t> dims) {
+    struct ggml_tensor * t = nullptr;
+    auto it = dims.begin();
+    if (dims.size() == 1) {
+        t = ggml_new_tensor_1d(ctx, ttype, *it);
+    } else if (dims.size() == 2) {
+        int64_t a = *it++;
+        int64_t b = *it++;
+        t = ggml_new_tensor_2d(ctx, ttype, a, b);
+    } else if (dims.size() == 3) {
+        int64_t a = *it++;
+        int64_t b = *it++;
+        int64_t c = *it++;
+        t = ggml_new_tensor_3d(ctx, ttype, a, b, c);
+    }
+    SANDWICH_TEST_CHECK(t != nullptr);
+    ggml_set_name(t, name.c_str());
+    gguf_add_tensor(g, t);
+}
+
+static void noop_set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
+    GGML_UNUSED(tensor);
+    GGML_UNUSED(userdata);
+}
+
+static uint64_t measure_llama_context_kv_bytes(
+    const struct gguf_context * g_const,
+    uint32_t n_ctx,
+    enum ggml_type type_k,
+    enum ggml_type type_v,
+    uint32_t n_ubatch = 512,
+    bool flash_attn = true,
+    bool swa_full = false) {
+    struct gguf_context * g = const_cast<struct gguf_context *>(g_const);
+    llama_model_params mparams = llama_model_default_params();
+    mparams.no_alloc     = true;
+    mparams.n_gpu_layers = 0;
+    mparams.load_mtp     = true;
+
+    llama_model_ptr model(llama_model_init_from_user(g, noop_set_tensor_data, nullptr, mparams));
+    SANDWICH_TEST_CHECK(model != nullptr);
+
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx           = n_ctx;
+    cparams.n_batch         = std::min<uint32_t>(n_ctx, 2048);
+    cparams.n_ubatch        = n_ubatch;
+    cparams.n_seq_max       = 1;
+    cparams.n_rs_seq        = 0;
+    cparams.type_k          = type_k;
+    cparams.type_v          = type_v;
+    cparams.flash_attn_type = flash_attn ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    cparams.swa_full        = swa_full;
+    cparams.kv_unified      = false;
+
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+    SANDWICH_TEST_CHECK(ctx != nullptr);
+
+    const auto breakdown = llama_get_memory_breakdown(ctx.get());
+    uint64_t total_ctx_bytes = 0;
+    for (const auto & kv : breakdown) {
+        total_ctx_bytes += static_cast<uint64_t>(kv.second.context);
+    }
+    return total_ctx_bytes;
+}
+
+static void test_model_capability_descriptor_and_kv_parity() {
+    namespace fs = std::filesystem;
+    printf("Testing ModelCapabilityDescriptor + Phase 4a/4b KV budget vs llama_context...\n");
+
+    const fs::path tmp_dir = fs::temp_directory_path() / ("sandwich_desc_test_" + std::to_string((int) getpid()));
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir);
+
+    auto make_ggml_ctx = []() -> ggml_context_ptr {
+        struct ggml_init_params gp = {
+            /* .mem_size   = */ size_t(2048) * ggml_tensor_overhead(),
+            /* .mem_buffer = */ nullptr,
+            /* .no_alloc   = */ true,
+        };
+        return ggml_context_ptr(ggml_init(gp));
+    };
+
+    auto finalize_gguf = [&](struct gguf_context * g, const std::string & name) -> fs::path {
+        const fs::path p = tmp_dir / name;
+        SANDWICH_TEST_CHECK(gguf_write_to_file(g, p.c_str(), /*only_meta=*/true));
+        return p;
+    };
+
+    struct KvCheckPoint {
+        uint32_t       n_ctx;
+        enum ggml_type tk;
+        enum ggml_type tv;
+    };
+
+    auto assert_kv_points = [&](
+        const char * label,
+        const sandwich::dispatch::ModelCapabilityDescriptor & desc,
+        const fs::path & path,
+        const KvCheckPoint & p0,
+        const KvCheckPoint & p1) {
+        struct gguf_init_params gip = { /*no_alloc=*/true, /*ctx=*/nullptr };
+        std::unique_ptr<struct gguf_context, decltype(&gguf_free)> g(gguf_init_from_file(path.c_str(), gip), &gguf_free);
+        SANDWICH_TEST_CHECK(g != nullptr);
+
+        for (const auto & pt : { p0, p1 }) {
+            const uint64_t est = desc.kv_budget_bytes(pt.n_ctx, pt.tk, pt.tv, 512, 1, 0, false, true, false, true);
+            const uint64_t act = measure_llama_context_kv_bytes(g.get(), pt.n_ctx, pt.tk, pt.tv, 512, true, false);
+            printf("  [%s] n_ctx=%u kv=(%s,%s): desc=%" PRIu64 " B vs llama_context=%" PRIu64 " B\n",
+                   label, pt.n_ctx, ggml_type_name(pt.tk), ggml_type_name(pt.tv), est, act);
+            SANDWICH_TEST_CHECK(est == act);
+        }
+    };
+
+    // 1. Dense Llama fixture (4 full-KV layers, dense FFN)
+    {
+        std::unique_ptr<struct gguf_context, decltype(&gguf_free)> g(gguf_init_empty(), &gguf_free);
+        ggml_context_ptr gc = make_ggml_ctx();
+        gguf_set_val_str(g.get(), "general.architecture", "llama");
+        gguf_set_val_u32(g.get(), "llama.block_count", 4);
+        gguf_set_val_u32(g.get(), "llama.context_length", 32768);
+        gguf_set_val_u32(g.get(), "llama.embedding_length", 256);
+        gguf_set_val_u32(g.get(), "llama.feed_forward_length", 512);
+        gguf_set_val_u32(g.get(), "llama.attention.head_count", 8);
+        gguf_set_val_u32(g.get(), "llama.attention.head_count_kv", 2);
+        gguf_set_val_f32(g.get(), "llama.attention.layer_norm_rms_epsilon", 1e-5f);
+        gguf_set_val_str(g.get(), "tokenizer.ggml.model", "llama");
+        const char * toks[2] = { "<unk>", "<s>" };
+        gguf_set_arr_str(g.get(), "tokenizer.ggml.tokens", toks, 2);
+
+        add_dummy_tensor(g.get(), gc.get(), "token_embd.weight", GGML_TYPE_Q4_K, {256, 2});
+        add_dummy_tensor(g.get(), gc.get(), "output_norm.weight", GGML_TYPE_F32, {256});
+        add_dummy_tensor(g.get(), gc.get(), "output.weight", GGML_TYPE_Q6_K, {256, 2});
+        for (int i = 0; i < 4; ++i) {
+            const std::string b = "blk." + std::to_string(i) + ".";
+            add_dummy_tensor(g.get(), gc.get(), b + "attn_norm.weight", GGML_TYPE_F32, {256});
+            add_dummy_tensor(g.get(), gc.get(), b + "attn_q.weight", GGML_TYPE_Q4_K, {256, 256});
+            add_dummy_tensor(g.get(), gc.get(), b + "attn_k.weight", GGML_TYPE_Q4_K, {256, 64});
+            add_dummy_tensor(g.get(), gc.get(), b + "attn_v.weight", GGML_TYPE_Q4_K, {256, 64});
+            add_dummy_tensor(g.get(), gc.get(), b + "attn_output.weight", GGML_TYPE_Q4_K, {256, 256});
+            add_dummy_tensor(g.get(), gc.get(), b + "ffn_norm.weight", GGML_TYPE_F32, {256});
+            add_dummy_tensor(g.get(), gc.get(), b + "ffn_gate.weight", GGML_TYPE_Q4_K, {256, 512});
+            add_dummy_tensor(g.get(), gc.get(), b + "ffn_up.weight", GGML_TYPE_Q4_K, {256, 512});
+            add_dummy_tensor(g.get(), gc.get(), b + "ffn_down.weight", GGML_TYPE_Q4_K, {512, 256});
+        }
+
+        const fs::path p = finalize_gguf(g.get(), "fixture_llama_dense.gguf");
+        const auto desc = sandwich::dispatch::ModelCapabilityDescriptor::from_gguf(p.string());
+        SANDWICH_TEST_CHECK(desc.valid && !desc.unknown_architecture && desc.has_tensor_inventory);
+        SANDWICH_TEST_CHECK(desc.architecture == "llama");
+        SANDWICH_TEST_CHECK(desc.count_layers(sandwich::dispatch::LayerAttentionKind::FULL_KV) == 4);
+        SANDWICH_TEST_CHECK(desc.count_layers(sandwich::dispatch::LayerAttentionKind::SLIDING_WINDOW) == 0);
+        SANDWICH_TEST_CHECK(desc.count_layers(sandwich::dispatch::LayerAttentionKind::RECURRENT_STATE) == 0);
+        SANDWICH_TEST_CHECK(!desc.is_moe && !desc.is_mla && !desc.has_swa);
+        SANDWICH_TEST_CHECK(desc.quant.attention == "Q4_K");
+        SANDWICH_TEST_CHECK(desc.quant.embeddings == "Q4_K");
+        SANDWICH_TEST_CHECK(desc.quant.output == "Q6_K");
+
+        const auto rt = sandwich::dispatch::ModelCapabilityDescriptor::from_json(desc.to_json());
+        SANDWICH_TEST_CHECK(rt.layers.size() == 4 && rt.quant.output == "Q6_K");
+
+        assert_kv_points("Llama-Dense", desc, p,
+            {4096, GGML_TYPE_F16, GGML_TYPE_F16},
+            {8192, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0});
+    }
+
+    // 2. Flint sliding-window MoE fixture (513-token SWA on 3 of 4 layers, 1 leading dense + 3 MoE)
+    {
+        std::unique_ptr<struct gguf_context, decltype(&gguf_free)> g(gguf_init_empty(), &gguf_free);
+        ggml_context_ptr gc = make_ggml_ctx();
+        gguf_set_val_str(g.get(), "general.architecture", "flint");
+        gguf_set_val_u32(g.get(), "flint.block_count", 4);
+        gguf_set_val_u32(g.get(), "flint.context_length", 262144);
+        gguf_set_val_u32(g.get(), "flint.embedding_length", 256);
+        gguf_set_val_u32(g.get(), "flint.feed_forward_length", 512);
+        gguf_set_val_u32(g.get(), "flint.expert_feed_forward_length", 256);
+        gguf_set_val_u32(g.get(), "flint.expert_shared_feed_forward_length", 128);
+        gguf_set_val_u32(g.get(), "flint.expert_count", 8);
+        gguf_set_val_u32(g.get(), "flint.expert_used_count", 2);
+        gguf_set_val_u32(g.get(), "flint.expert_shared_count", 1);
+        gguf_set_val_u32(g.get(), "flint.leading_dense_block_count", 1);
+        gguf_set_val_bool(g.get(), "flint.expert_weights_norm", true);
+        gguf_set_val_u32(g.get(), "flint.expert_gating_func", 1);
+        gguf_set_val_u32(g.get(), "flint.attention.head_count", 8);
+        gguf_set_val_u32(g.get(), "flint.attention.head_count_kv", 2);
+        gguf_set_val_u32(g.get(), "flint.attention.key_length", 64);
+        gguf_set_val_u32(g.get(), "flint.attention.value_length", 64);
+        gguf_set_val_f32(g.get(), "flint.attention.layer_norm_rms_epsilon", 1e-6f);
+        gguf_set_val_u32(g.get(), "flint.attention.sliding_window", 513);
+        const int8_t swa_pat[4]  = { 1, 1, 1, 0 };
+        const int8_t rope_pat[4] = { 1, 1, 1, 0 };
+        gguf_set_arr_data(g.get(), "flint.attention.sliding_window_pattern", GGUF_TYPE_BOOL, swa_pat, 4);
+        gguf_set_arr_data(g.get(), "flint.attention.rope_pattern", GGUF_TYPE_BOOL, rope_pat, 4);
+        gguf_set_val_str(g.get(), "tokenizer.ggml.model", "llama");
+        const char * toks[2] = { "<unk>", "<s>" };
+        gguf_set_arr_str(g.get(), "tokenizer.ggml.tokens", toks, 2);
+
+        add_dummy_tensor(g.get(), gc.get(), "token_embd.weight", GGML_TYPE_Q4_0, {256, 2});
+        add_dummy_tensor(g.get(), gc.get(), "output_norm.weight", GGML_TYPE_F32, {256});
+        add_dummy_tensor(g.get(), gc.get(), "output.weight", GGML_TYPE_Q6_K, {256, 2});
+        for (int i = 0; i < 4; ++i) {
+            const std::string b = "blk." + std::to_string(i) + ".";
+            add_dummy_tensor(g.get(), gc.get(), b + "attn_norm.weight", GGML_TYPE_F32, {256});
+            add_dummy_tensor(g.get(), gc.get(), b + "attn_q.weight", GGML_TYPE_Q4_K, {256, 512});
+            add_dummy_tensor(g.get(), gc.get(), b + "attn_k.weight", GGML_TYPE_Q4_K, {256, 128});
+            add_dummy_tensor(g.get(), gc.get(), b + "attn_v.weight", GGML_TYPE_Q4_K, {256, 128});
+            add_dummy_tensor(g.get(), gc.get(), b + "attn_output.weight", GGML_TYPE_Q4_K, {512, 256});
+            add_dummy_tensor(g.get(), gc.get(), b + "attn_q_norm.weight", GGML_TYPE_F32, {64});
+            add_dummy_tensor(g.get(), gc.get(), b + "attn_k_norm.weight", GGML_TYPE_F32, {64});
+            add_dummy_tensor(g.get(), gc.get(), b + "attn_sinks.weight", GGML_TYPE_F32, {8});
+            add_dummy_tensor(g.get(), gc.get(), b + "ffn_norm.weight", GGML_TYPE_F32, {256});
+            if (i == 0) {
+                add_dummy_tensor(g.get(), gc.get(), b + "ffn_gate.weight", GGML_TYPE_Q4_K, {256, 512});
+                add_dummy_tensor(g.get(), gc.get(), b + "ffn_up.weight", GGML_TYPE_Q4_K, {256, 512});
+                add_dummy_tensor(g.get(), gc.get(), b + "ffn_down.weight", GGML_TYPE_Q4_K, {512, 256});
+            } else {
+                add_dummy_tensor(g.get(), gc.get(), b + "ffn_gate_inp.weight", GGML_TYPE_F32, {256, 8});
+                add_dummy_tensor(g.get(), gc.get(), b + "ffn_gate_exps.weight", GGML_TYPE_IQ3_XXS, {256, 256, 8});
+                add_dummy_tensor(g.get(), gc.get(), b + "ffn_up_exps.weight", GGML_TYPE_IQ3_XXS, {256, 256, 8});
+                add_dummy_tensor(g.get(), gc.get(), b + "ffn_down_exps.weight", GGML_TYPE_IQ3_XXS, {256, 256, 8});
+                add_dummy_tensor(g.get(), gc.get(), b + "ffn_gate_shexp.weight", GGML_TYPE_Q8_0, {256, 128});
+                add_dummy_tensor(g.get(), gc.get(), b + "ffn_up_shexp.weight", GGML_TYPE_Q8_0, {256, 128});
+                add_dummy_tensor(g.get(), gc.get(), b + "ffn_down_shexp.weight", GGML_TYPE_Q8_0, {128, 256});
+            }
+        }
+
+        const fs::path p = finalize_gguf(g.get(), "fixture_flint_513.gguf");
+        const auto desc = sandwich::dispatch::ModelCapabilityDescriptor::from_gguf(p.string());
+        SANDWICH_TEST_CHECK(desc.valid && !desc.unknown_architecture);
+        SANDWICH_TEST_CHECK(desc.count_layers(sandwich::dispatch::LayerAttentionKind::SLIDING_WINDOW) == 3);
+        SANDWICH_TEST_CHECK(desc.count_layers(sandwich::dispatch::LayerAttentionKind::FULL_KV) == 1);
+        SANDWICH_TEST_CHECK(desc.swa_window == 513);
+        SANDWICH_TEST_CHECK(desc.count_ffn_layers(sandwich::dispatch::LayerFfnKind::DENSE) == 1);
+        SANDWICH_TEST_CHECK(desc.count_ffn_layers(sandwich::dispatch::LayerFfnKind::MOE) == 3);
+        SANDWICH_TEST_CHECK(desc.quant.routed_experts == "IQ3_XXS");
+        SANDWICH_TEST_CHECK(desc.quant.shared_experts == "Q8_0");
+        SANDWICH_TEST_CHECK(desc.quant.router_gates == "F32");
+        SANDWICH_TEST_CHECK(desc.layers[1].expert_byte_size > 0);
+        // SWA budget scales only full layer past window 513
+        SANDWICH_TEST_CHECK(desc.kv_budget_bytes(32768, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0) <
+                            desc.kv_budget_bytes(32768, GGML_TYPE_F16, GGML_TYPE_F16));
+
+        assert_kv_points("Flint-SWA513", desc, p,
+            {4096, GGML_TYPE_F16, GGML_TYPE_F16},
+            {16384, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0});
+    }
+
+    // 3. Gemma-4 interleaved sliding window with per-layer head_count_kv and head_dim_swa != head_dim_full
+    {
+        std::unique_ptr<struct gguf_context, decltype(&gguf_free)> g(gguf_init_empty(), &gguf_free);
+        ggml_context_ptr gc = make_ggml_ctx();
+        gguf_set_val_str(g.get(), "general.architecture", "gemma4");
+        gguf_set_val_u32(g.get(), "gemma4.block_count", 4);
+        gguf_set_val_u32(g.get(), "gemma4.context_length", 262144);
+        gguf_set_val_u32(g.get(), "gemma4.embedding_length", 256);
+        gguf_set_val_u32(g.get(), "gemma4.feed_forward_length", 512);
+        gguf_set_val_u32(g.get(), "gemma4.embedding_length_per_layer_input", 0);
+        gguf_set_val_u32(g.get(), "gemma4.attention.head_count", 8);
+        const uint32_t hkv_arr[4] = { 4, 4, 4, 2 };
+        gguf_set_arr_data(g.get(), "gemma4.attention.head_count_kv", GGUF_TYPE_UINT32, hkv_arr, 4);
+        gguf_set_val_u32(g.get(), "gemma4.attention.key_length", 128);
+        gguf_set_val_u32(g.get(), "gemma4.attention.value_length", 128);
+        gguf_set_val_u32(g.get(), "gemma4.attention.key_length_swa", 64);
+        gguf_set_val_u32(g.get(), "gemma4.attention.value_length_swa", 64);
+        gguf_set_val_u32(g.get(), "gemma4.attention.sliding_window", 1024);
+        gguf_set_val_u32(g.get(), "gemma4.attention.shared_kv_layers", 0);
+        const int8_t swa_pat[4] = { 1, 1, 1, 0 };
+        gguf_set_arr_data(g.get(), "gemma4.attention.sliding_window_pattern", GGUF_TYPE_BOOL, swa_pat, 4);
+        gguf_set_val_f32(g.get(), "gemma4.attention.layer_norm_rms_epsilon", 1e-6f);
+        gguf_set_val_str(g.get(), "tokenizer.ggml.model", "llama");
+        const char * toks[2] = { "<unk>", "<s>" };
+        gguf_set_arr_str(g.get(), "tokenizer.ggml.tokens", toks, 2);
+
+        add_dummy_tensor(g.get(), gc.get(), "token_embd.weight", GGML_TYPE_Q4_0, {256, 2});
+        add_dummy_tensor(g.get(), gc.get(), "output_norm.weight", GGML_TYPE_F32, {256});
+        for (int i = 0; i < 4; ++i) {
+            const std::string b = "blk." + std::to_string(i) + ".";
+            const int64_t hd = (i < 3) ? 64 : 128;
+            const int64_t kv = (i < 3) ? 4 * hd : 2 * hd;
+            add_dummy_tensor(g.get(), gc.get(), b + "attn_norm.weight", GGML_TYPE_F32, {256});
+            add_dummy_tensor(g.get(), gc.get(), b + "attn_q.weight", GGML_TYPE_Q4_0, {256, 8 * hd});
+            add_dummy_tensor(g.get(), gc.get(), b + "attn_k.weight", GGML_TYPE_Q4_0, {256, kv});
+            if (i < 3) {
+                add_dummy_tensor(g.get(), gc.get(), b + "attn_v.weight", GGML_TYPE_Q4_0, {256, kv});
+            }
+            add_dummy_tensor(g.get(), gc.get(), b + "attn_output.weight", GGML_TYPE_Q4_0, {8 * hd, 256});
+            add_dummy_tensor(g.get(), gc.get(), b + "attn_q_norm.weight", GGML_TYPE_F32, {hd});
+            add_dummy_tensor(g.get(), gc.get(), b + "attn_k_norm.weight", GGML_TYPE_F32, {hd});
+            add_dummy_tensor(g.get(), gc.get(), b + "attn_post_norm.weight", GGML_TYPE_F32, {256});
+            if (i == 3) {
+                add_dummy_tensor(g.get(), gc.get(), b + "rope_freqs.weight", GGML_TYPE_F32, {hd / 2});
+            }
+            add_dummy_tensor(g.get(), gc.get(), b + "ffn_norm.weight", GGML_TYPE_F32, {256});
+            add_dummy_tensor(g.get(), gc.get(), b + "ffn_gate.weight", GGML_TYPE_Q4_0, {256, 512});
+            add_dummy_tensor(g.get(), gc.get(), b + "ffn_up.weight", GGML_TYPE_Q4_0, {256, 512});
+            add_dummy_tensor(g.get(), gc.get(), b + "ffn_down.weight", GGML_TYPE_Q4_0, {512, 256});
+            add_dummy_tensor(g.get(), gc.get(), b + "ffn_post_norm.weight", GGML_TYPE_F32, {256});
+        }
+
+        const fs::path p = finalize_gguf(g.get(), "fixture_gemma4_swa.gguf");
+        const auto desc = sandwich::dispatch::ModelCapabilityDescriptor::from_gguf(p.string());
+        SANDWICH_TEST_CHECK(desc.valid && !desc.unknown_architecture);
+        SANDWICH_TEST_CHECK(desc.count_layers(sandwich::dispatch::LayerAttentionKind::SLIDING_WINDOW) == 3);
+        SANDWICH_TEST_CHECK(desc.count_layers(sandwich::dispatch::LayerAttentionKind::FULL_KV) == 1);
+        SANDWICH_TEST_CHECK(desc.layers[0].n_head_kv == 4 && desc.layers[0].head_dim_k == 64);
+        SANDWICH_TEST_CHECK(desc.layers[3].n_head_kv == 2 && desc.layers[3].head_dim_k == 128);
+        SANDWICH_TEST_CHECK(desc.quant.output_tied && desc.quant.output == "Q4_0");
+
+        assert_kv_points("Gemma4-SWA", desc, p,
+            {4096, GGML_TYPE_F16, GGML_TYPE_F16},
+            {16384, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0});
+    }
+
+    // 4. DeepSeek-V2 compressed MLA + MoE fixture
+    {
+        std::unique_ptr<struct gguf_context, decltype(&gguf_free)> g(gguf_init_empty(), &gguf_free);
+        ggml_context_ptr gc = make_ggml_ctx();
+        gguf_set_val_str(g.get(), "general.architecture", "deepseek2");
+        gguf_set_val_u32(g.get(), "deepseek2.block_count", 4);
+        gguf_set_val_u32(g.get(), "deepseek2.context_length", 163840);
+        gguf_set_val_u32(g.get(), "deepseek2.embedding_length", 256);
+        gguf_set_val_u32(g.get(), "deepseek2.feed_forward_length", 512);
+        gguf_set_val_u32(g.get(), "deepseek2.leading_dense_block_count", 1);
+        gguf_set_val_u32(g.get(), "deepseek2.expert_count", 16);
+        gguf_set_val_u32(g.get(), "deepseek2.expert_used_count", 2);
+        gguf_set_val_u32(g.get(), "deepseek2.expert_shared_count", 1);
+        gguf_set_val_u32(g.get(), "deepseek2.expert_feed_forward_length", 256);
+        gguf_set_val_u32(g.get(), "deepseek2.attention.head_count", 8);
+        gguf_set_val_u32(g.get(), "deepseek2.attention.head_count_kv", 1);
+        gguf_set_val_u32(g.get(), "deepseek2.attention.q_lora_rank", 64);
+        gguf_set_val_u32(g.get(), "deepseek2.attention.kv_lora_rank", 128);
+        gguf_set_val_u32(g.get(), "deepseek2.attention.key_length", 192);
+        gguf_set_val_u32(g.get(), "deepseek2.attention.value_length", 128);
+        gguf_set_val_u32(g.get(), "deepseek2.attention.key_length_mla", 128);
+        gguf_set_val_u32(g.get(), "deepseek2.attention.value_length_mla", 64);
+        gguf_set_val_u32(g.get(), "deepseek2.rope.dimension_count", 64);
+        gguf_set_val_f32(g.get(), "deepseek2.attention.layer_norm_rms_epsilon", 1e-6f);
+        gguf_set_val_str(g.get(), "tokenizer.ggml.model", "llama");
+        const char * toks[2] = { "<unk>", "<s>" };
+        gguf_set_arr_str(g.get(), "tokenizer.ggml.tokens", toks, 2);
+
+        add_dummy_tensor(g.get(), gc.get(), "token_embd.weight", GGML_TYPE_Q4_K, {256, 2});
+        add_dummy_tensor(g.get(), gc.get(), "output_norm.weight", GGML_TYPE_F32, {256});
+        add_dummy_tensor(g.get(), gc.get(), "output.weight", GGML_TYPE_Q6_K, {256, 2});
+        for (int i = 0; i < 4; ++i) {
+            const std::string b = "blk." + std::to_string(i) + ".";
+            add_dummy_tensor(g.get(), gc.get(), b + "attn_norm.weight", GGML_TYPE_F32, {256});
+            add_dummy_tensor(g.get(), gc.get(), b + "attn_q_a_norm.weight", GGML_TYPE_F32, {64});
+            add_dummy_tensor(g.get(), gc.get(), b + "attn_kv_a_norm.weight", GGML_TYPE_F32, {128});
+            add_dummy_tensor(g.get(), gc.get(), b + "attn_q_a.weight", GGML_TYPE_Q8_0, {256, 64});
+            add_dummy_tensor(g.get(), gc.get(), b + "attn_q_b.weight", GGML_TYPE_Q8_0, {64, 8 * 128});
+            add_dummy_tensor(g.get(), gc.get(), b + "attn_kv_a_mqa.weight", GGML_TYPE_Q8_0, {256, 128 + 64});
+            add_dummy_tensor(g.get(), gc.get(), b + "attn_k_b.weight", GGML_TYPE_Q8_0, {64, 128, 8});
+            add_dummy_tensor(g.get(), gc.get(), b + "attn_v_b.weight", GGML_TYPE_Q8_0, {128, 64, 8});
+            add_dummy_tensor(g.get(), gc.get(), b + "attn_output.weight", GGML_TYPE_Q4_K, {8 * 64, 256});
+            add_dummy_tensor(g.get(), gc.get(), b + "ffn_norm.weight", GGML_TYPE_F32, {256});
+            if (i == 0) {
+                add_dummy_tensor(g.get(), gc.get(), b + "ffn_gate.weight", GGML_TYPE_Q4_K, {256, 512});
+                add_dummy_tensor(g.get(), gc.get(), b + "ffn_up.weight", GGML_TYPE_Q4_K, {256, 512});
+                add_dummy_tensor(g.get(), gc.get(), b + "ffn_down.weight", GGML_TYPE_Q4_K, {512, 256});
+            } else {
+                add_dummy_tensor(g.get(), gc.get(), b + "ffn_gate_inp.weight", GGML_TYPE_F32, {256, 16});
+                add_dummy_tensor(g.get(), gc.get(), b + "ffn_gate_exps.weight", GGML_TYPE_IQ3_XXS, {256, 256, 16});
+                add_dummy_tensor(g.get(), gc.get(), b + "ffn_up_exps.weight", GGML_TYPE_IQ3_XXS, {256, 256, 16});
+                add_dummy_tensor(g.get(), gc.get(), b + "ffn_down_exps.weight", GGML_TYPE_IQ3_XXS, {256, 256, 16});
+                add_dummy_tensor(g.get(), gc.get(), b + "ffn_gate_shexp.weight", GGML_TYPE_Q8_0, {256, 128});
+                add_dummy_tensor(g.get(), gc.get(), b + "ffn_up_shexp.weight", GGML_TYPE_Q8_0, {256, 128});
+                add_dummy_tensor(g.get(), gc.get(), b + "ffn_down_shexp.weight", GGML_TYPE_Q8_0, {128, 256});
+            }
+        }
+
+        const fs::path p = finalize_gguf(g.get(), "fixture_deepseek2_mla.gguf");
+        const auto desc = sandwich::dispatch::ModelCapabilityDescriptor::from_gguf(p.string());
+        SANDWICH_TEST_CHECK(desc.valid && desc.is_mla && desc.has_mla_projections);
+        SANDWICH_TEST_CHECK(desc.count_layers(sandwich::dispatch::LayerAttentionKind::FULL_KV) == 4);
+        SANDWICH_TEST_CHECK(desc.count_ffn_layers(sandwich::dispatch::LayerFfnKind::DENSE) == 1);
+        SANDWICH_TEST_CHECK(desc.count_ffn_layers(sandwich::dispatch::LayerFfnKind::MOE) == 3);
+
+        assert_kv_points("DeepSeek-V2-MLA", desc, p,
+            {4096, GGML_TYPE_F16, GGML_TYPE_F16},
+            {16384, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0});
+    }
+
+    // 5. Qwen3.6-35B-A3B-style hybrid MoE (3:1 SSM + full-KV, 256 experts + shared expert + NextN MTP)
+    {
+        std::unique_ptr<struct gguf_context, decltype(&gguf_free)> g(gguf_init_empty(), &gguf_free);
+        ggml_context_ptr gc = make_ggml_ctx();
+        gguf_set_val_str(g.get(), "general.architecture", "qwen35moe");
+        gguf_set_val_u32(g.get(), "qwen35moe.block_count", 5); // 4 trunk (3 recr + 1 full) + 1 nextn
+        gguf_set_val_u32(g.get(), "qwen35moe.nextn_predict_layers", 1);
+        gguf_set_val_u32(g.get(), "qwen35moe.context_length", 262144);
+        gguf_set_val_u32(g.get(), "qwen35moe.embedding_length", 256);
+        gguf_set_val_u32(g.get(), "qwen35moe.expert_count", 32);
+        gguf_set_val_u32(g.get(), "qwen35moe.expert_used_count", 4);
+        gguf_set_val_u32(g.get(), "qwen35moe.expert_feed_forward_length", 256);
+        gguf_set_val_u32(g.get(), "qwen35moe.expert_shared_feed_forward_length", 64);
+        gguf_set_val_u32(g.get(), "qwen35moe.attention.head_count", 8);
+        gguf_set_val_u32(g.get(), "qwen35moe.attention.head_count_kv", 2);
+        gguf_set_val_u32(g.get(), "qwen35moe.attention.key_length", 128);
+        gguf_set_val_u32(g.get(), "qwen35moe.attention.value_length", 128);
+        gguf_set_val_u32(g.get(), "qwen35moe.ssm.conv_kernel", 4);
+        gguf_set_val_u32(g.get(), "qwen35moe.ssm.state_size", 32);
+        gguf_set_val_u32(g.get(), "qwen35moe.ssm.group_count", 4);
+        gguf_set_val_u32(g.get(), "qwen35moe.ssm.time_step_rank", 8);
+        gguf_set_val_u32(g.get(), "qwen35moe.ssm.inner_size", 256);
+        gguf_set_val_u32(g.get(), "qwen35moe.full_attention_interval", 4);
+        const int32_t rope_sec[4] = { 8, 8, 8, 0 };
+        gguf_set_arr_data(g.get(), "qwen35moe.rope.dimension_sections", GGUF_TYPE_INT32, rope_sec, 4);
+        gguf_set_val_f32(g.get(), "qwen35moe.attention.layer_norm_rms_epsilon", 1e-6f);
+        gguf_set_val_str(g.get(), "tokenizer.ggml.model", "llama");
+        const char * toks[2] = { "<unk>", "<s>" };
+        gguf_set_arr_str(g.get(), "tokenizer.ggml.tokens", toks, 2);
+
+        add_dummy_tensor(g.get(), gc.get(), "token_embd.weight", GGML_TYPE_Q4_K, {256, 2});
+        add_dummy_tensor(g.get(), gc.get(), "output_norm.weight", GGML_TYPE_F32, {256});
+        add_dummy_tensor(g.get(), gc.get(), "output.weight", GGML_TYPE_Q6_K, {256, 2});
+        for (int i = 0; i < 5; ++i) {
+            const std::string b = "blk." + std::to_string(i) + ".";
+            add_dummy_tensor(g.get(), gc.get(), b + "attn_norm.weight", GGML_TYPE_F32, {256});
+            add_dummy_tensor(g.get(), gc.get(), b + "post_attention_norm.weight", GGML_TYPE_F32, {256});
+            const bool is_recr = (i < 4) && ((i + 1) % 4 != 0);
+            if (!is_recr) {
+                add_dummy_tensor(g.get(), gc.get(), b + "attn_q.weight", GGML_TYPE_Q4_K, {256, 2048});
+                add_dummy_tensor(g.get(), gc.get(), b + "attn_k.weight", GGML_TYPE_Q4_K, {256, 256});
+                add_dummy_tensor(g.get(), gc.get(), b + "attn_v.weight", GGML_TYPE_Q4_K, {256, 256});
+                add_dummy_tensor(g.get(), gc.get(), b + "attn_output.weight", GGML_TYPE_Q4_K, {1024, 256});
+                add_dummy_tensor(g.get(), gc.get(), b + "attn_q_norm.weight", GGML_TYPE_F32, {128});
+                add_dummy_tensor(g.get(), gc.get(), b + "attn_k_norm.weight", GGML_TYPE_F32, {128});
+            } else {
+                const int64_t kd = 32 * 4;
+                const int64_t vd = 32 * 8;
+                const int64_t cd = kd * 2 + vd;
+                add_dummy_tensor(g.get(), gc.get(), b + "attn_qkv.weight", GGML_TYPE_Q4_K, {256, cd});
+                add_dummy_tensor(g.get(), gc.get(), b + "attn_gate.weight", GGML_TYPE_Q4_K, {256, vd});
+                add_dummy_tensor(g.get(), gc.get(), b + "ssm_conv1d.weight", GGML_TYPE_F32, {4, cd});
+                add_dummy_tensor(g.get(), gc.get(), b + "ssm_dt.bias", GGML_TYPE_F32, {8});
+                add_dummy_tensor(g.get(), gc.get(), b + "ssm_a", GGML_TYPE_F32, {8});
+                add_dummy_tensor(g.get(), gc.get(), b + "ssm_beta.weight", GGML_TYPE_F32, {256, 8});
+                add_dummy_tensor(g.get(), gc.get(), b + "ssm_alpha.weight", GGML_TYPE_F32, {256, 8});
+                add_dummy_tensor(g.get(), gc.get(), b + "ssm_norm.weight", GGML_TYPE_F32, {32});
+                add_dummy_tensor(g.get(), gc.get(), b + "ssm_out.weight", GGML_TYPE_Q4_K, {vd, 256});
+            }
+            add_dummy_tensor(g.get(), gc.get(), b + "ffn_gate_inp.weight", GGML_TYPE_F32, {256, 32});
+            add_dummy_tensor(g.get(), gc.get(), b + "ffn_gate_exps.weight", GGML_TYPE_IQ3_XXS, {256, 256, 32});
+            add_dummy_tensor(g.get(), gc.get(), b + "ffn_up_exps.weight", GGML_TYPE_IQ3_XXS, {256, 256, 32});
+            add_dummy_tensor(g.get(), gc.get(), b + "ffn_down_exps.weight", GGML_TYPE_IQ3_XXS, {256, 256, 32});
+            add_dummy_tensor(g.get(), gc.get(), b + "ffn_gate_inp_shexp.weight", GGML_TYPE_F32, {256});
+            add_dummy_tensor(g.get(), gc.get(), b + "ffn_gate_shexp.weight", GGML_TYPE_Q8_0, {256, 64});
+            add_dummy_tensor(g.get(), gc.get(), b + "ffn_up_shexp.weight", GGML_TYPE_Q8_0, {256, 64});
+            add_dummy_tensor(g.get(), gc.get(), b + "ffn_down_shexp.weight", GGML_TYPE_Q8_0, {64, 256});
+            if (i == 4) {
+                add_dummy_tensor(g.get(), gc.get(), b + "nextn.eh_proj.weight", GGML_TYPE_Q4_K, {512, 256});
+                add_dummy_tensor(g.get(), gc.get(), b + "nextn.enorm.weight", GGML_TYPE_F32, {256});
+                add_dummy_tensor(g.get(), gc.get(), b + "nextn.hnorm.weight", GGML_TYPE_F32, {256});
+            }
+        }
+
+        const fs::path p = finalize_gguf(g.get(), "fixture_qwen35moe.gguf");
+        const auto desc = sandwich::dispatch::ModelCapabilityDescriptor::from_gguf(p.string());
+        SANDWICH_TEST_CHECK(desc.valid && desc.is_moe && desc.is_hybrid && desc.has_recurrent);
+        SANDWICH_TEST_CHECK(desc.trunk_layers == 4 && desc.n_layer_nextn == 1);
+        SANDWICH_TEST_CHECK(desc.count_layers(sandwich::dispatch::LayerAttentionKind::RECURRENT_STATE) == 3);
+        SANDWICH_TEST_CHECK(desc.count_layers(sandwich::dispatch::LayerAttentionKind::FULL_KV) == 1);
+
+        assert_kv_points("Qwen3.6-MoE", desc, p,
+            {4096, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0},
+            {16384, GGML_TYPE_F16, GGML_TYPE_F16});
+    }
+
+    // 6. Qwen4Exp Flash Next hybrid (3:1 SSM + PLE + full-KV + QSA indexer + hyper-connections)
+    {
+        std::unique_ptr<struct gguf_context, decltype(&gguf_free)> g(gguf_init_empty(), &gguf_free);
+        ggml_context_ptr gc = make_ggml_ctx();
+        gguf_set_val_str(g.get(), "general.architecture", "qwen4exp");
+        gguf_set_val_u32(g.get(), "qwen4exp.block_count", 4);
+        gguf_set_val_u32(g.get(), "qwen4exp.context_length", 262144);
+        gguf_set_val_u32(g.get(), "qwen4exp.embedding_length", 256);
+        gguf_set_val_u32(g.get(), "qwen4exp.expert_count", 16);
+        gguf_set_val_u32(g.get(), "qwen4exp.expert_used_count", 4);
+        gguf_set_val_u32(g.get(), "qwen4exp.expert_feed_forward_length", 256);
+        gguf_set_val_u32(g.get(), "qwen4exp.expert_shared_feed_forward_length", 64);
+        gguf_set_val_u32(g.get(), "qwen4exp.attention.head_count", 8);
+        gguf_set_val_u32(g.get(), "qwen4exp.attention.head_count_kv", 2);
+        gguf_set_val_u32(g.get(), "qwen4exp.attention.key_length", 128);
+        gguf_set_val_u32(g.get(), "qwen4exp.attention.value_length", 128);
+        gguf_set_val_u32(g.get(), "qwen4exp.ssm.conv_kernel", 4);
+        gguf_set_val_u32(g.get(), "qwen4exp.ssm.state_size", 32);
+        gguf_set_val_u32(g.get(), "qwen4exp.ssm.group_count", 4);
+        gguf_set_val_u32(g.get(), "qwen4exp.ssm.time_step_rank", 8);
+        gguf_set_val_u32(g.get(), "qwen4exp.ssm.inner_size", 256);
+        gguf_set_val_u32(g.get(), "qwen4exp.full_attention_interval", 4);
+        gguf_set_val_u32(g.get(), "qwen4exp.hyper_connection.count", 2);
+        gguf_set_val_u32(g.get(), "qwen4exp.hyper_connection.low_rank", 64);
+        gguf_set_val_u32(g.get(), "qwen4exp.attention.indexer.head_count", 2);
+        gguf_set_val_u32(g.get(), "qwen4exp.attention.indexer.key_length", 64);
+        gguf_set_val_u32(g.get(), "qwen4exp.attention.indexer.top_k", 16);
+        const uint32_t cr[4] = { 0, 0, 0, 4 };
+        gguf_set_arr_data(g.get(), "qwen4exp.attention.compress_ratios", GGUF_TYPE_UINT32, cr, 4);
+        const uint32_t ple_l[1] = { 1 };
+        const uint64_t ple_m[2] = { 11, 23 };
+        const uint64_t ple_o[2] = { 0, 4 };
+        const uint64_t ple_v[2] = { 4, 4 };
+        gguf_set_arr_data(g.get(), "qwen4exp.ple.layers", GGUF_TYPE_UINT32, ple_l, 1);
+        gguf_set_val_u32(g.get(), "qwen4exp.ple.ngram_size", 2);
+        gguf_set_val_u32(g.get(), "qwen4exp.ple.heads_per_ngram", 2);
+        gguf_set_val_u32(g.get(), "qwen4exp.ple.conv_kernel", 4);
+        gguf_set_val_u32(g.get(), "qwen4exp.ple.eos_token_id", 1);
+        gguf_set_val_u32(g.get(), "qwen4exp.embedding_length_per_layer_input", 128);
+        gguf_set_arr_data(g.get(), "qwen4exp.ple.layer_multipliers", GGUF_TYPE_UINT64, ple_m, 2);
+        gguf_set_arr_data(g.get(), "qwen4exp.ple.head_offsets", GGUF_TYPE_UINT64, ple_o, 2);
+        gguf_set_arr_data(g.get(), "qwen4exp.ple.head_vocab_sizes", GGUF_TYPE_UINT64, ple_v, 2);
+        const int32_t rope_sec[4] = { 8, 8, 8, 0 };
+        gguf_set_arr_data(g.get(), "qwen4exp.rope.dimension_sections", GGUF_TYPE_INT32, rope_sec, 4);
+        gguf_set_val_f32(g.get(), "qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+        gguf_set_val_str(g.get(), "tokenizer.ggml.model", "llama");
+        const char * toks[2] = { "<unk>", "<s>" };
+        gguf_set_arr_str(g.get(), "tokenizer.ggml.tokens", toks, 2);
+
+        add_dummy_tensor(g.get(), gc.get(), "token_embd.weight", GGML_TYPE_Q4_K, {256, 2});
+        add_dummy_tensor(g.get(), gc.get(), "output.weight", GGML_TYPE_Q6_K, {256, 2});
+        add_dummy_tensor(g.get(), gc.get(), "output_hc_norm.weight", GGML_TYPE_F32, {256, 2});
+        add_dummy_tensor(g.get(), gc.get(), "output_hc_down.weight", GGML_TYPE_F32, {512, 64});
+        add_dummy_tensor(g.get(), gc.get(), "output_hc_up.weight", GGML_TYPE_F32, {64, 512});
+        add_dummy_tensor(g.get(), gc.get(), "per_layer_token_embd.weight", GGML_TYPE_Q8_0, {128, 8});
+        for (int i = 0; i < 4; ++i) {
+            const std::string b = "blk." + std::to_string(i) + ".";
+            add_dummy_tensor(g.get(), gc.get(), b + "hc_attn_norm.weight", GGML_TYPE_F32, {256, 2});
+            add_dummy_tensor(g.get(), gc.get(), b + "hc_attn_up.weight", GGML_TYPE_F32, {64, 512});
+            add_dummy_tensor(g.get(), gc.get(), b + "hc_attn_down.weight", GGML_TYPE_F32, {512, 64});
+            add_dummy_tensor(g.get(), gc.get(), b + "hc_attn_inject.weight", GGML_TYPE_F32, {512, 2});
+            add_dummy_tensor(g.get(), gc.get(), b + "hc_ffn_norm.weight", GGML_TYPE_F32, {256, 2});
+            add_dummy_tensor(g.get(), gc.get(), b + "hc_ffn_up.weight", GGML_TYPE_F32, {64, 512});
+            add_dummy_tensor(g.get(), gc.get(), b + "hc_ffn_down.weight", GGML_TYPE_F32, {512, 64});
+            add_dummy_tensor(g.get(), gc.get(), b + "hc_ffn_inject.weight", GGML_TYPE_F32, {512, 2});
+            if (i == 3) {
+                add_dummy_tensor(g.get(), gc.get(), b + "attn_q.weight", GGML_TYPE_Q4_K, {256, 2048});
+                add_dummy_tensor(g.get(), gc.get(), b + "attn_k.weight", GGML_TYPE_Q4_K, {256, 256});
+                add_dummy_tensor(g.get(), gc.get(), b + "attn_v.weight", GGML_TYPE_Q4_K, {256, 256});
+                add_dummy_tensor(g.get(), gc.get(), b + "attn_output.weight", GGML_TYPE_Q4_K, {1024, 256});
+                add_dummy_tensor(g.get(), gc.get(), b + "attn_q_norm.weight", GGML_TYPE_F32, {128});
+                add_dummy_tensor(g.get(), gc.get(), b + "attn_k_norm.weight", GGML_TYPE_F32, {128});
+                add_dummy_tensor(g.get(), gc.get(), b + "indexer.q_proj.weight", GGML_TYPE_F32, {256, 128});
+                add_dummy_tensor(g.get(), gc.get(), b + "indexer.k_proj.weight", GGML_TYPE_F32, {256, 64});
+                add_dummy_tensor(g.get(), gc.get(), b + "indexer.q_norm.weight", GGML_TYPE_F32, {64});
+                add_dummy_tensor(g.get(), gc.get(), b + "indexer.k_norm.weight", GGML_TYPE_F32, {64});
+            } else {
+                const int64_t kd = 32 * 4;
+                const int64_t vd = 32 * 8;
+                const int64_t cd = kd * 2 + vd;
+                add_dummy_tensor(g.get(), gc.get(), b + "attn_qkv.weight", GGML_TYPE_Q4_K, {256, cd});
+                add_dummy_tensor(g.get(), gc.get(), b + "attn_gate.weight", GGML_TYPE_Q4_K, {256, vd});
+                add_dummy_tensor(g.get(), gc.get(), b + "ssm_conv1d.weight", GGML_TYPE_F32, {4, cd});
+                add_dummy_tensor(g.get(), gc.get(), b + "ssm_dt.bias", GGML_TYPE_F32, {8});
+                add_dummy_tensor(g.get(), gc.get(), b + "ssm_a", GGML_TYPE_F32, {8});
+                add_dummy_tensor(g.get(), gc.get(), b + "ssm_beta.weight", GGML_TYPE_F32, {256, 8});
+                add_dummy_tensor(g.get(), gc.get(), b + "ssm_alpha.weight", GGML_TYPE_F32, {256, 8});
+                add_dummy_tensor(g.get(), gc.get(), b + "ssm_norm.weight", GGML_TYPE_F32, {32});
+                add_dummy_tensor(g.get(), gc.get(), b + "ssm_out.weight", GGML_TYPE_Q4_K, {vd, 256});
+            }
+            if (i == 1) {
+                add_dummy_tensor(g.get(), gc.get(), b + "ple_key.weight", GGML_TYPE_F32, {256, 512});
+                add_dummy_tensor(g.get(), gc.get(), b + "ple_value.weight", GGML_TYPE_F32, {256, 256});
+                add_dummy_tensor(g.get(), gc.get(), b + "ple_norm_key.weight", GGML_TYPE_F32, {256, 2});
+                add_dummy_tensor(g.get(), gc.get(), b + "ple_norm_query.weight", GGML_TYPE_F32, {256, 2});
+                add_dummy_tensor(g.get(), gc.get(), b + "ple_norm_conv.weight", GGML_TYPE_F32, {256, 2});
+                add_dummy_tensor(g.get(), gc.get(), b + "ple_conv1d.weight", GGML_TYPE_F32, {4, 512});
+            }
+            add_dummy_tensor(g.get(), gc.get(), b + "ffn_gate_inp.weight", GGML_TYPE_F32, {256, 16});
+            add_dummy_tensor(g.get(), gc.get(), b + "ffn_gate_exps.weight", GGML_TYPE_IQ3_XXS, {256, 256, 16});
+            add_dummy_tensor(g.get(), gc.get(), b + "ffn_up_exps.weight", GGML_TYPE_IQ3_XXS, {256, 256, 16});
+            add_dummy_tensor(g.get(), gc.get(), b + "ffn_down_exps.weight", GGML_TYPE_IQ3_XXS, {256, 256, 16});
+            add_dummy_tensor(g.get(), gc.get(), b + "ffn_gate_inp_shexp.weight", GGML_TYPE_F32, {256});
+            add_dummy_tensor(g.get(), gc.get(), b + "ffn_gate_shexp.weight", GGML_TYPE_Q8_0, {256, 64});
+            add_dummy_tensor(g.get(), gc.get(), b + "ffn_up_shexp.weight", GGML_TYPE_Q8_0, {256, 64});
+            add_dummy_tensor(g.get(), gc.get(), b + "ffn_down_shexp.weight", GGML_TYPE_Q8_0, {64, 256});
+        }
+
+        const fs::path p = finalize_gguf(g.get(), "fixture_qwen4exp_flashnext.gguf");
+        const auto desc = sandwich::dispatch::ModelCapabilityDescriptor::from_gguf(p.string());
+        SANDWICH_TEST_CHECK(desc.valid && desc.is_moe && desc.is_hybrid && desc.has_recurrent);
+        SANDWICH_TEST_CHECK(desc.count_layers(sandwich::dispatch::LayerAttentionKind::RECURRENT_STATE) == 3);
+        SANDWICH_TEST_CHECK(desc.count_layers(sandwich::dispatch::LayerAttentionKind::FULL_KV) == 1);
+        SANDWICH_TEST_CHECK(desc.layers[1].is_ple_recurrent && desc.layers[3].has_indexer);
+
+        assert_kv_points("Qwen4Exp-FlashNext", desc, p,
+            {4096, GGML_TYPE_F16, GGML_TYPE_F16},
+            {16384, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0});
+    }
+
+    // 7. Unknown architecture produces explicit UNKNOWN fields (never silent 32 layers)
+    {
+        std::unique_ptr<struct gguf_context, decltype(&gguf_free)> g(gguf_init_empty(), &gguf_free);
+        gguf_set_val_str(g.get(), "general.name", "mysterious-unnamed-weights");
+        const fs::path p = finalize_gguf(g.get(), "fixture_unknown.gguf");
+        const auto desc = sandwich::dispatch::ModelCapabilityDescriptor::from_gguf(p.string());
+        SANDWICH_TEST_CHECK(desc.valid);
+        SANDWICH_TEST_CHECK(desc.unknown_architecture);
+        SANDWICH_TEST_CHECK(desc.architecture == "UNKNOWN");
+        SANDWICH_TEST_CHECK(desc.total_layers == 0);
+        SANDWICH_TEST_CHECK(desc.n_ctx_train == 0);
+        SANDWICH_TEST_CHECK(desc.primary_quant == "UNKNOWN");
+        SANDWICH_TEST_CHECK(desc.kv_budget_bytes(4096, GGML_TYPE_F16, GGML_TYPE_F16) == 0);
+    }
+
+    fs::remove_all(tmp_dir, ec);
+    printf("  [PASS] test_model_capability_descriptor_and_kv_parity\n");
+}
+
 int main() {
     printf("=== Running sandwich.cpp Dispatch Subsystem Unit Tests ===\n");
     test_ram_estimator();
@@ -1263,6 +1883,7 @@ int main() {
     test_auto_dispatch_sets_mask_valid();
     test_pin_cores_uses_physical_pcores();
     test_router_numeric_flag_validation();
+    test_model_capability_descriptor_and_kv_parity();
     printf("=== All Sandwich Dispatch Tests Passed Successfully! ===\n");
     return 0;
 }

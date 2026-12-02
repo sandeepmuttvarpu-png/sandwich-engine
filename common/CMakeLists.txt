@@ -113,6 +113,8 @@ add_library(${TARGET}
     spec-tree.h
     subproc.cpp
     subproc.h
+    ../src/dispatch/model_descriptor.cpp
+    ../src/dispatch/model_descriptor.hpp
     ../src/dispatch/unified_planner.cpp
     ../src/dispatch/unified_planner.hpp
     trie.cpp
