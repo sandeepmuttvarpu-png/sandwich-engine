@@ -560,3 +560,15 @@ Verified exact numerical parity against sequential reference in `tests/test_flas
   - `201827cc8` (2026-11-15 16:32:15): `perf(dispatch): vectorize partial attention reduction using AVX2 and FMA intrinsics`
   - `46c37169f` (2026-11-15 16:15:40): `fix(cuda): resolve Issue #1 kv_rows assertion conflict in FlashAttention kernel dispatch` (routed attention to dense MMA path when `src[5] != NULL`; verified by empirical crossover sweeps as the faster path).
 
+### 8.10 Silent-Zero Defect Class & Phase A Real-Model Verification
+- **Defect Class — Silent-Zero Fallback / Unsignaled Boundary Failures (4 Verified Instances):**
+  1. **`std::atoi` on malformed CLI flags (`src/dispatch/router.cpp`):** Returned `0` silently on non-numeric or out-of-range numeric flags; fixed in `54e8f2407` with `std::from_chars` (`parse_int64_strict`) and physical range bounds.
+  2. **`mask_valid` left `false` (`common/common.cpp:1426-1427`):** `sandwich_auto_dispatch()` populated `cpumask` arrays without setting `mask_valid = true`, causing thread affinity masks to be silently ignored; fixed in `0b22f9c33`.
+  3. **`-1` full-offload sentinel (`common/common.cpp:1809-1823`):** Signed `-1` offload sentinel was not translated into full GPU layer offload in the dense branch (and `--spec-type none` bypassed); fixed in `c23fb46df`.
+  4. **`get_kv_i64` on `GGUF_TYPE_ARRAY`:** Returned `0` on non-integer GGUF types including `GGUF_TYPE_ARRAY` (`unified_planner.cpp:464-471` prior to Phase A `0a3aa8c29`/`c1ea94244`, turning Gemma-4 `attention.head_count_kv` arrays into `0` and falling back to hardcoded `8` heads / `960 MiB` KV instead of `415.56 MiB`). An unfixed sibling remains in `src/dispatch/autotune.cpp:26-40, 91-96` for `<arch>.attention.head_count` and `<arch>.attention.head_count_kv` (report-only sweep recorded in `docs/history/notes.md` Section 17).
+- **Phase A Real-Model Verification (`ModelCapabilityDescriptor`, `n=3` Interleaved Unpolled, `SANDWICH_AUTOTUNE_DISABLE=1`):**
+  - **KV Parity (`n_ctx=4096`, `turbo4`, `no_alloc=true`):** `gemma-4-31B-it-QAT-Q4_0` `435,749,888 B` (`415.56 MiB`, `0 B` diff); `Qwen3.8-27B-UD-IQ3_XXS` `230,687,232 B` (`220.00 MiB`, `0 B` diff).
+  - **Gemma-4 (`-ngl 21 -> 23`):** `105.53 ± 4.87 -> 108.37 ± 2.51 t/s` prefill, `2.53 ± 0.06 -> 2.60 ± 0.00 t/s` decode (`oom=False`); internal allocator `post_load = 7,228.55 MiB`, `peak = 7,238.55 MiB` (`+10.00 MiB` runtime VMM pool scratch), `post_load_cudaMemGetInfo = 7,369.12 MiB` (survives because `llama-cli` runtime `CUDA0 compute = 198.52 MiB` vs `554.01 MiB` at `n_batch=2048`).
+  - **Qwen3.8-27B (`-ngl 42 -> 43`):** `190.97 ± 18.57 -> 202.83 ± 0.55 t/s` prefill, `4.73 ± 0.21 -> 5.03 ± 0.06 t/s` decode (`oom=False`); internal allocator `post_load = 7,353.07 MiB`, `peak = 7,573.07 MiB` (`+220.00 MiB` runtime VMM pool growth during generation via `ggml_cuda_pool_vmm::alloc`), `post_load_cudaMemGetInfo = 7,465.12 MiB` (exceeds `7,414 MiB` ceiling while staying below `7,767 MiB` physical VRAM).
+  *(Note: Ledger aggregate remains pinned at `53.00 / 74 = 0.716` per Rule W.)*
+
