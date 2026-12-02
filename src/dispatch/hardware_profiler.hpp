@@ -13,6 +13,11 @@ struct ModelCapabilityDescriptor;
 // Invariant Constants
 constexpr uint64_t DGPU_VRAM_CEILING_MB  = 7800; // Single dGPU VRAM ceiling (351 MiB reserve below 8,151 MiB physical; compositor runs on iGPU)
 constexpr uint64_t VRAM_RESERVE_MB       = 351;  // Runtime reserve subtracted from cudaMemGetInfo free VRAM
+// Measured Qwen3.8-27B compute + lazy VMM pool commit (221 MiB load + 220 MiB lazy VMM commit across first eval = 441 MiB peak)
+// and CUDA driver context overhead (~112 MiB above internal allocator occupancy measured via single post-load cudaMemGetInfo).
+constexpr int64_t  PROJECTED_COMPUTE_LOAD_MB     = 221;
+constexpr int64_t  PROJECTED_COMPUTE_LAZY_VMM_MB = 220;
+constexpr int64_t  PROJECTED_DRIVER_OVERHEAD_MB  = 112;
 constexpr double   RAM_RULE_42_RATIO     = 0.70; // Hard invariant: Technique #42 (70% Max Host RAM = 16,552 MB)
 constexpr uint64_t HOST_RAM_CEILING_MB   = 16552;
 constexpr uint64_t HOST_RAM_RESERVE_MB   = 2048; // OS/desktop reserve subtracted from /proc/meminfo MemAvailable
@@ -122,6 +127,14 @@ struct TieringPlan {
     int64_t     vram_ceiling_mb          = (int64_t) DGPU_VRAM_CEILING_MB;
     int64_t     vram_runtime_available_mb = 0;
     int64_t     safe_vram_cap_mb         = 0;
+    // Projected peak driver VRAM components bounded against safe_vram_cap_mb:
+    // weights + device_kv + compute_vmm (load + lazy VMM commit) + driver_overhead.
+    int64_t     projected_weights_vram_mb    = 0;
+    int64_t     projected_device_kv_vram_mb  = 0;
+    int64_t     projected_compute_load_mb    = 0;
+    int64_t     projected_compute_vmm_mb     = 0;
+    int64_t     projected_driver_overhead_mb = 0;
+    int64_t     projected_driver_vram_mb     = 0;
     int32_t     threads                  = 0;
     std::vector<int> p_core_ids;
     bool        use_split_kv             = false;

@@ -14,6 +14,7 @@
 #include "model_scanner.hpp"
 #include "sandwich-peer.hpp"
 #include "router.hpp"
+#include "autotune.hpp"
 #include "../src/llama-ext.h"
 #include "llama-cpp.h"
 #include "ggml-cpp.h"
@@ -2041,6 +2042,154 @@ static void test_model_capability_descriptor_and_kv_parity() {
     printf("  [PASS] test_model_capability_descriptor_and_kv_parity\n");
 }
 
+static void test_lazy_vmm_compute_and_driver_ceiling_budget() {
+    printf("[test_lazy_vmm_compute_and_driver_ceiling_budget] Starting...\n");
+    namespace fs = std::filesystem;
+
+    std::error_code ec;
+    const fs::path tmp_dir = fs::temp_directory_path() / ("sandwich_vmm_budget_" + std::to_string((int) getpid()));
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir);
+
+    // Hybrid dense GGUF shaped like a 27B model (65 layers, 64 trunk + 1 nextn, sparse ~10,428 MiB):
+    // Tests that lazy VMM compute commit (+220 MiB across graph transition, 441 MiB peak vs 221 MiB load)
+    // and driver overhead (+112 MiB) are bounded by projected_driver_vram_mb <= safe_vram_cap_mb (7,414 MiB).
+    const fs::path model_path = tmp_dir / "fixture_lazy_vmm_27b.gguf";
+    {
+        struct gguf_context * g = gguf_init_empty();
+        SANDWICH_TEST_CHECK(g != nullptr);
+        gguf_set_val_str(g, "general.architecture", "qwen35");
+        gguf_set_val_u32(g, "qwen35.block_count", 65);
+        gguf_set_val_u32(g, "qwen35.nextn_predict_layers", 1);
+        gguf_set_val_u32(g, "qwen35.context_length", 262144);
+        gguf_set_val_u32(g, "qwen35.embedding_length", 5120);
+        gguf_set_val_u32(g, "qwen35.attention.head_count", 24);
+        gguf_set_val_u32(g, "qwen35.attention.head_count_kv", 4);
+        gguf_set_val_u32(g, "qwen35.attention.key_length", 256);
+        gguf_set_val_u32(g, "qwen35.attention.value_length", 256);
+        gguf_set_val_u32(g, "qwen35.ssm.conv_kernel", 4);
+        gguf_set_val_u32(g, "qwen35.ssm.state_size", 128);
+        gguf_set_val_u32(g, "qwen35.ssm.group_count", 16);
+        gguf_set_val_u32(g, "qwen35.ssm.inner_size", 6144);
+        gguf_set_val_u32(g, "qwen35.full_attention_interval", 4);
+        gguf_set_val_str(g, "tokenizer.ggml.model", "gpt2");
+        const char * toks[2] = { "<unk>", "<s>" };
+        gguf_set_arr_str(g, "tokenizer.ggml.tokens", toks, 2);
+        SANDWICH_TEST_CHECK(gguf_write_to_file(g, model_path.c_str(), true));
+        gguf_free(g);
+        // 65 * 146 MiB = 9,490 MiB: leaves ~25 MiB slack at load_only (48 layers),
+        // so +112 MiB driver drops to 47 layers, and +220 MiB lazy VMM drops to 45 layers.
+        fs::resize_file(model_path, 65ULL * 146ULL * 1024ULL * 1024ULL);
+    }
+
+    sandwich::dispatch::DispatchRequest req_peak;
+    req_peak.model.path = model_path.string();
+    req_peak.n_ctx = 4096;
+    req_peak.explicit_non_model_spec = true;
+    req_peak.override_total_vram_mb = 7767;
+    req_peak.override_free_vram_mb  = 7765; // safe_vram_cap_mb = 7,414 MiB
+
+    // 1. Naive load-only baseline (lazy VMM commit = 0, driver overhead = 0) over-commits layers
+    sandwich::dispatch::DispatchRequest req_load_only = req_peak;
+    req_load_only.override_compute_lazy_vmm_mb = 0;
+    req_load_only.override_driver_overhead_mb  = 0;
+    const auto plan_load_only = sandwich::dispatch::plan_auto_dispatch(req_load_only);
+    SANDWICH_TEST_CHECK(plan_load_only.valid);
+
+    // 2. Load allocator + driver overhead, still missing +220 MiB lazy VMM transition commit
+    sandwich::dispatch::DispatchRequest req_no_lazy = req_peak;
+    req_no_lazy.override_compute_lazy_vmm_mb = 0;
+    const auto plan_no_lazy = sandwich::dispatch::plan_auto_dispatch(req_no_lazy);
+    SANDWICH_TEST_CHECK(plan_no_lazy.valid);
+
+    // 3. Default production budget: 221 MiB load compute + 220 MiB lazy VMM (441 MiB peak) + 112 MiB driver
+    const auto plan_peak = sandwich::dispatch::plan_auto_dispatch(req_peak);
+    SANDWICH_TEST_CHECK(plan_peak.valid);
+    SANDWICH_TEST_CHECK(plan_peak.safe_vram_cap_mb == 7414);
+    SANDWICH_TEST_CHECK(plan_peak.projected_compute_load_mb == sandwich::dispatch::PROJECTED_COMPUTE_LOAD_MB);
+    SANDWICH_TEST_CHECK(plan_peak.projected_compute_vmm_mb ==
+                        sandwich::dispatch::PROJECTED_COMPUTE_LOAD_MB + sandwich::dispatch::PROJECTED_COMPUTE_LAZY_VMM_MB);
+    SANDWICH_TEST_CHECK(plan_peak.projected_driver_overhead_mb == sandwich::dispatch::PROJECTED_DRIVER_OVERHEAD_MB);
+    SANDWICH_TEST_CHECK(plan_peak.projected_driver_vram_mb <= plan_peak.safe_vram_cap_mb);
+    SANDWICH_TEST_CHECK(plan_peak.gpu_layers < plan_no_lazy.gpu_layers);
+    SANDWICH_TEST_CHECK(plan_no_lazy.gpu_layers < plan_load_only.gpu_layers);
+
+    // Adding the 220 MiB lazy VMM + 112 MiB driver to load_only's selected ngl must exceed 7,414 MiB
+    SANDWICH_TEST_CHECK(plan_load_only.projected_weights_vram_mb +
+                        plan_load_only.projected_device_kv_vram_mb +
+                        plan_peak.projected_compute_vmm_mb +
+                        plan_peak.projected_driver_overhead_mb > plan_peak.safe_vram_cap_mb);
+
+    fs::remove_all(tmp_dir, ec);
+    printf("  [PASS] test_lazy_vmm_compute_and_driver_ceiling_budget (load_only ngl=%d, no_lazy ngl=%d, peak ngl=%d, proj=%ld/%ld MiB)\n",
+           plan_load_only.gpu_layers, plan_no_lazy.gpu_layers, plan_peak.gpu_layers,
+           (long) plan_peak.projected_driver_vram_mb, (long) plan_peak.safe_vram_cap_mb);
+}
+
+static void test_autotune_array_heads_across_five_archs() {
+    printf("[test_autotune_array_heads_across_five_archs] Starting...\n");
+    namespace fs = std::filesystem;
+
+    std::error_code ec;
+    const fs::path tmp_dir = fs::temp_directory_path() / ("sandwich_autotune_arr_" + std::to_string((int) getpid()));
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir);
+
+    auto check_arch = [&](const char * arch, bool array_head_count, const uint32_t * hc, const uint32_t * hkv,
+                          uint32_t key_len, uint32_t key_len_swa, int exp_dim, int exp_nh, int exp_gqa) {
+        const fs::path p = tmp_dir / (std::string(arch) + ".gguf");
+        struct gguf_context * g = gguf_init_empty();
+        SANDWICH_TEST_CHECK(g != nullptr);
+        gguf_set_val_str(g, "general.architecture", arch);
+        gguf_set_val_u32(g, (std::string(arch) + ".block_count").c_str(), 4);
+        gguf_set_val_u32(g, (std::string(arch) + ".context_length").c_str(), 8192);
+        gguf_set_val_u32(g, (std::string(arch) + ".embedding_length").c_str(), 2048);
+        if (array_head_count) {
+            gguf_set_arr_data(g, (std::string(arch) + ".attention.head_count").c_str(), GGUF_TYPE_UINT32, hc, 4);
+        } else {
+            gguf_set_val_u32(g, (std::string(arch) + ".attention.head_count").c_str(), hc[0]);
+        }
+        gguf_set_arr_data(g, (std::string(arch) + ".attention.head_count_kv").c_str(), GGUF_TYPE_UINT32, hkv, 4);
+        gguf_set_val_u32(g, (std::string(arch) + ".attention.key_length").c_str(), key_len);
+        if (key_len_swa > 0) {
+            gguf_set_val_u32(g, (std::string(arch) + ".attention.key_length_swa").c_str(), key_len_swa);
+            const uint32_t swa_pat[4] = { 1, 1, 1, 0 };
+            gguf_set_val_u32(g, (std::string(arch) + ".attention.sliding_window").c_str(), 1024);
+            gguf_set_arr_data(g, (std::string(arch) + ".attention.sliding_window_pattern").c_str(), GGUF_TYPE_UINT32, swa_pat, 4);
+        }
+        gguf_set_val_str(g, "tokenizer.ggml.model", "llama");
+        const char * toks[2] = { "<unk>", "<s>" };
+        gguf_set_arr_str(g, "tokenizer.ggml.tokens", toks, 2);
+        SANDWICH_TEST_CHECK(gguf_write_to_file(g, p.c_str(), true));
+        gguf_free(g);
+
+        const auto shape = sandwich::autotune::probe_autotune_attention_shape(p.string());
+        SANDWICH_TEST_CHECK(shape.head_dim == exp_dim);
+        SANDWICH_TEST_CHECK(shape.nh == exp_nh);
+        SANDWICH_TEST_CHECK(shape.gqa_ratio == exp_gqa);
+    };
+
+    const uint32_t gemma_hc[4]   = { 32, 32, 32, 32 };
+    const uint32_t gemma_hkv[4]  = { 16, 16, 16, 4 };
+    check_arch("gemma4", false, gemma_hc, gemma_hkv, 512, 256, 512, 4, 8);
+
+    const uint32_t hyb_hc[4]     = { 32, 32, 32, 32 };
+    const uint32_t hyb_hkv[4]    = { 0, 0, 8, 0 };
+    check_arch("nemotron_h", false, hyb_hc, hyb_hkv, 128, 0, 128, 8, 4);
+    check_arch("nemotron_h_moe", false, hyb_hc, hyb_hkv, 128, 0, 128, 8, 4);
+
+    const uint32_t lfm_hc[4]     = { 24, 24, 24, 24 };
+    const uint32_t lfm_hkv[4]    = { 0, 0, 0, 6 };
+    check_arch("lfm2moe", false, lfm_hc, lfm_hkv, 64, 0, 64, 6, 4);
+
+    const uint32_t ink_hc[4]     = { 0, 48, 0, 48 };
+    const uint32_t ink_hkv[4]    = { 0, 8, 0, 8 };
+    check_arch("inkling2_loop", true, ink_hc, ink_hkv, 128, 0, 128, 8, 6);
+
+    fs::remove_all(tmp_dir, ec);
+    printf("  [PASS] test_autotune_array_heads_across_five_archs\n");
+}
+
 int main() {
     printf("=== Running sandwich.cpp Dispatch Subsystem Unit Tests ===\n");
     test_ram_estimator();
@@ -2063,6 +2212,8 @@ int main() {
     test_pin_cores_uses_physical_pcores();
     test_router_numeric_flag_validation();
     test_model_capability_descriptor_and_kv_parity();
+    test_lazy_vmm_compute_and_driver_ceiling_budget();
+    test_autotune_array_heads_across_five_archs();
     printf("=== All Sandwich Dispatch Tests Passed Successfully! ===\n");
     return 0;
 }

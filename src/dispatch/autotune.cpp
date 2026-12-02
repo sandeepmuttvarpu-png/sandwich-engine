@@ -1,8 +1,8 @@
 #include "autotune.hpp"
 #include "hardware_profiler.hpp"
+#include "model_descriptor.hpp"
 #include "model_scanner.hpp"
 #include "ggml.h"
-#include "gguf.h"
 #include "ggml-backend.h"
 
 #ifdef GGML_USE_CUDA
@@ -23,20 +23,47 @@
 namespace sandwich {
 namespace autotune {
 
-static int64_t get_kv_i64(const struct gguf_context * ctx, int64_t key_id) {
-    if (key_id < 0) return 0;
-    const enum gguf_type type = gguf_get_kv_type(ctx, key_id);
-    switch (type) {
-        case GGUF_TYPE_UINT8:   return gguf_get_val_u8(ctx, key_id);
-        case GGUF_TYPE_INT8:    return gguf_get_val_i8(ctx, key_id);
-        case GGUF_TYPE_UINT16:  return gguf_get_val_u16(ctx, key_id);
-        case GGUF_TYPE_INT16:   return gguf_get_val_i16(ctx, key_id);
-        case GGUF_TYPE_UINT32:  return gguf_get_val_u32(ctx, key_id);
-        case GGUF_TYPE_INT32:   return gguf_get_val_i32(ctx, key_id);
-        case GGUF_TYPE_UINT64:  return (int64_t) gguf_get_val_u64(ctx, key_id);
-        case GGUF_TYPE_INT64:   return gguf_get_val_i64(ctx, key_id);
-        default:                return 0;
+AutotuneAttentionShape resolve_autotune_attention_shape(
+    const sandwich::dispatch::ModelCapabilityDescriptor & desc) {
+    AutotuneAttentionShape shape;
+    if (!desc.valid || desc.unknown_architecture) {
+        return shape;
     }
+    if (desc.max_head_dim_k > 0) {
+        shape.head_dim = static_cast<int>(desc.max_head_dim_k);
+    }
+
+    // Prefer an attention layer whose key head_dim matches head_dim so hybrid/interleaved
+    // models with zero-head recurrent layers or per-layer arrays resolve accurately.
+    const sandwich::dispatch::LayerCapability * chosen = nullptr;
+    for (const auto & L : desc.layers) {
+        if (L.n_head_kv > 0) {
+            if (!chosen) {
+                chosen = &L;
+            }
+            if (static_cast<int>(L.head_dim_k) == shape.head_dim) {
+                chosen = &L;
+                break;
+            }
+        }
+    }
+    if (chosen && chosen->n_head_kv > 0) {
+        shape.nh = static_cast<int>(chosen->n_head_kv);
+        if (chosen->n_head >= chosen->n_head_kv) {
+            shape.gqa_ratio = static_cast<int>(chosen->n_head / chosen->n_head_kv);
+        }
+    }
+    return shape;
+}
+
+AutotuneAttentionShape probe_autotune_attention_shape(const std::string & model_path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (model_path.empty() || !fs::exists(model_path, ec)) {
+        return {};
+    }
+    const auto desc = sandwich::dispatch::ModelCapabilityDescriptor::from_gguf(model_path);
+    return resolve_autotune_attention_shape(desc);
 }
 
 TuneResult run_autotune(const TuneOptions & opts) {
@@ -70,38 +97,12 @@ TuneResult run_autotune(const TuneOptions & opts) {
     const int cc_major = prop.major;
     const int cc_minor = prop.minor;
 
-    int head_dim = 128;
-    int gqa_ratio = 4;
-    int nh = 8;
-    int k_type = GGML_TYPE_F16;
-    int v_type = GGML_TYPE_F16;
-
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    if (!opts.model_path.empty() && fs::exists(opts.model_path, ec)) {
-        struct gguf_init_params gparams = { true, nullptr };
-        struct gguf_context * gctx = gguf_init_from_file(opts.model_path.c_str(), gparams);
-        if (gctx) {
-            std::string arch = "unknown";
-            int64_t aid = gguf_find_key(gctx, "general.architecture");
-            if (aid >= 0 && gguf_get_kv_type(gctx, aid) == GGUF_TYPE_STRING) {
-                arch = gguf_get_val_str(gctx, aid);
-            }
-            if (!arch.empty() && arch != "unknown") {
-                int64_t kid = gguf_find_key(gctx, (arch + ".attention.key_length").c_str());
-                if (kid >= 0) head_dim = (int)get_kv_i64(gctx, kid);
-                int64_t h_id = gguf_find_key(gctx, (arch + ".attention.head_count").c_str());
-                int64_t hkv_id = gguf_find_key(gctx, (arch + ".attention.head_count_kv").c_str());
-                int64_t h = (h_id >= 0) ? get_kv_i64(gctx, h_id) : 32;
-                int64_t hkv = (hkv_id >= 0) ? get_kv_i64(gctx, hkv_id) : 8;
-                if (hkv > 0) {
-                    nh = (int)hkv;
-                    gqa_ratio = (int)(h / hkv);
-                }
-            }
-            gguf_free(gctx);
-        }
-    }
+    const AutotuneAttentionShape attn_shape = probe_autotune_attention_shape(opts.model_path);
+    const int head_dim  = attn_shape.head_dim;
+    const int gqa_ratio = attn_shape.gqa_ratio;
+    const int nh        = attn_shape.nh;
+    const int k_type    = GGML_TYPE_F16;
+    const int v_type    = GGML_TYPE_F16;
 
     struct Shape {
         int n_queries;

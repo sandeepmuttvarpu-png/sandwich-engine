@@ -196,43 +196,207 @@ std::string find_compatible_drafter(
     return best_candidate;
 }
 
+int64_t bytes_to_mib_ceil(uint64_t bytes) noexcept {
+    return static_cast<int64_t>((bytes + (1024ULL * 1024ULL) - 1ULL) / (1024ULL * 1024ULL));
+}
+
+ggml_type ggml_type_from_name_str(const std::string & name) noexcept {
+    if (name.empty() || name == "UNKNOWN") {
+        return GGML_TYPE_COUNT;
+    }
+    std::string lower = name;
+    for (char & c : lower) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
+        const char * tn = ggml_type_name(static_cast<ggml_type>(t));
+        if (!tn) {
+            continue;
+        }
+        std::string tn_lower(tn);
+        for (char & c : tn_lower) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        if (lower == tn_lower) {
+            return static_cast<ggml_type>(t);
+        }
+    }
+    return GGML_TYPE_COUNT;
+}
+
+uint64_t estimate_gpu_output_weight_bytes(
+    const ModelCapabilityDescriptor & desc,
+    uint64_t file_bytes) noexcept {
+
+    if (desc.has_tensor_inventory && desc.total_global_weight_bytes > 0) {
+        if (desc.quant.output_tied) {
+            return desc.total_global_weight_bytes;
+        }
+        const ggml_type out_type = ggml_type_from_name_str(desc.quant.output);
+        if (out_type != GGML_TYPE_COUNT && desc.vocab_size > 0 && desc.embedding_length > 0) {
+            const uint64_t out_bytes =
+                static_cast<uint64_t>(ggml_row_size(out_type, static_cast<int64_t>(desc.embedding_length))) *
+                desc.vocab_size;
+            return std::min<uint64_t>(out_bytes, desc.total_global_weight_bytes);
+        }
+        if (desc.vocab_size > 0 && desc.embedding_length > 0) {
+            const uint64_t approx_out = (desc.vocab_size * desc.embedding_length * 6ULL) / 10ULL;
+            return std::min<uint64_t>(approx_out, desc.total_global_weight_bytes);
+        }
+        return desc.total_global_weight_bytes / 2ULL;
+    }
+
+    // Synthetic GGUF without tensor inventory: approximate output head within file_bytes.
+    if (desc.vocab_size > 0 && desc.embedding_length > 0) {
+        const uint64_t approx_out = (desc.vocab_size * desc.embedding_length * 6ULL) / 10ULL;
+        return std::min<uint64_t>(approx_out, file_bytes / 4ULL);
+    }
+    return 0;
+}
+
+uint64_t project_device_weights_bytes(
+    const ModelCapabilityDescriptor & desc,
+    uint64_t file_bytes,
+    int32_t gpu_layers) noexcept {
+
+    if (gpu_layers <= 0 || desc.total_layers == 0 || file_bytes == 0) {
+        return 0;
+    }
+    if (static_cast<uint32_t>(gpu_layers) > desc.total_layers) {
+        // 100% offload (`total_layers + 1` or `-1` sentinel -> 99)
+        if (desc.has_tensor_inventory && !desc.layers.empty()) {
+            uint64_t total = estimate_gpu_output_weight_bytes(desc, file_bytes);
+            for (const auto & L : desc.layers) {
+                if (!L.is_nextn) {
+                    total += L.total_weight_bytes();
+                }
+            }
+            return total;
+        }
+        return file_bytes;
+    }
+
+    const uint64_t output_bytes = estimate_gpu_output_weight_bytes(desc, file_bytes);
+    if (desc.has_tensor_inventory && !desc.layers.empty()) {
+        // Matches llama-model.cpp: i_gpu_start = max(n_layer_all + 1 - n_gpu_layers, 0).
+        const int64_t i_gpu_start = std::max<int64_t>(static_cast<int64_t>(desc.total_layers) + 1 - gpu_layers, 0);
+        uint64_t layer_sum = 0;
+        for (const auto & L : desc.layers) {
+            if (!L.is_nextn && static_cast<int64_t>(L.layer_idx) >= i_gpu_start) {
+                layer_sum += L.total_weight_bytes();
+            }
+        }
+        return layer_sum + output_bytes;
+    }
+
+    // Synthetic GGUF without tensor inventory: split remaining bytes across trunk blocks.
+    const uint64_t layer_pool = (file_bytes > output_bytes) ? (file_bytes - output_bytes) : file_bytes;
+    const uint64_t avg_layer_bytes = layer_pool / desc.total_layers;
+    const int64_t i_gpu_start = std::max<int64_t>(static_cast<int64_t>(desc.total_layers) + 1 - gpu_layers, 0);
+    const uint64_t offloaded_blocks = static_cast<uint64_t>(std::max<int64_t>(0, static_cast<int64_t>(desc.total_layers) - i_gpu_start));
+    return std::min<uint64_t>(file_bytes, output_bytes + offloaded_blocks * avg_layer_bytes);
+}
+
+uint64_t project_device_kv_bytes(
+    const ModelCapabilityDescriptor & desc,
+    uint32_t n_ctx_eval,
+    ggml_type kv_type_k,
+    ggml_type kv_type_v,
+    int32_t gpu_layers,
+    bool no_kv_offload) {
+
+    if (no_kv_offload || desc.unknown_architecture || desc.trunk_layers == 0) {
+        return 0;
+    }
+    if (gpu_layers <= 0 || static_cast<uint32_t>(gpu_layers) > desc.total_layers || desc.layers.empty()) {
+        // Wait: gpu_layers == 0 only uses GPU KV under split_kv; caller handles no_kv_offload.
+        return desc.kv_budget_bytes(
+            n_ctx_eval, kv_type_k, kv_type_v,
+            512, 1, 0, false, true, false, true);
+    }
+
+    const int64_t i_gpu_start = std::max<int64_t>(static_cast<int64_t>(desc.total_layers) + 1 - gpu_layers, 0);
+    ModelCapabilityDescriptor gpu_sub = desc;
+    gpu_sub.layers.clear();
+    for (const auto & L : desc.layers) {
+        if (!L.is_nextn && static_cast<int64_t>(L.layer_idx) >= i_gpu_start) {
+            gpu_sub.layers.push_back(L);
+        }
+    }
+    if (gpu_sub.layers.empty()) {
+        return 0;
+    }
+    gpu_sub.total_layers = static_cast<uint32_t>(gpu_sub.layers.size());
+    gpu_sub.trunk_layers = gpu_sub.total_layers;
+    return gpu_sub.kv_budget_bytes(
+        n_ctx_eval, kv_type_k, kv_type_v,
+        512, 1, 0, false, true, false, true);
+}
+
+struct DriverVramBudgetParams {
+    int64_t compute_load_mb     = PROJECTED_COMPUTE_LOAD_MB;
+    int64_t compute_lazy_vmm_mb = PROJECTED_COMPUTE_LAZY_VMM_MB;
+    int64_t driver_overhead_mb  = PROJECTED_DRIVER_OVERHEAD_MB;
+    int64_t extra_reserved_mb   = 0;
+};
+
+struct DriverVramProjection {
+    int64_t weights_mb         = 0;
+    int64_t device_kv_mb       = 0;
+    int64_t compute_load_mb    = 0;
+    int64_t compute_vmm_mb     = 0;
+    int64_t driver_overhead_mb = 0;
+    int64_t total_driver_mb    = 0;
+};
+
+DriverVramProjection project_driver_vram_for_layers(
+    const ModelCapabilityDescriptor & desc,
+    uint64_t file_bytes,
+    uint32_t n_ctx_eval,
+    ggml_type kv_type_k,
+    ggml_type kv_type_v,
+    int32_t gpu_layers,
+    bool no_kv_offload,
+    const DriverVramBudgetParams & budget) {
+
+    DriverVramProjection p;
+    const uint64_t w_bytes = project_device_weights_bytes(desc, file_bytes, gpu_layers);
+    const uint64_t kv_bytes = project_device_kv_bytes(desc, n_ctx_eval, kv_type_k, kv_type_v, gpu_layers, no_kv_offload);
+
+    p.weights_mb         = bytes_to_mib_ceil(w_bytes);
+    p.device_kv_mb       = bytes_to_mib_ceil(kv_bytes);
+    p.compute_load_mb    = budget.compute_load_mb;
+    p.compute_vmm_mb     = budget.compute_load_mb + budget.compute_lazy_vmm_mb;
+    p.driver_overhead_mb = budget.driver_overhead_mb;
+    p.total_driver_mb    = p.weights_mb + p.device_kv_mb + p.compute_vmm_mb +
+                           p.driver_overhead_mb + budget.extra_reserved_mb;
+    return p;
+}
+
 int32_t calculate_optimal_layers(
     const ModelCapabilityDescriptor & desc,
     uint64_t file_bytes,
-    int64_t vram_budget_mb) {
+    uint32_t n_ctx_eval,
+    ggml_type kv_type_k,
+    ggml_type kv_type_v,
+    bool no_kv_offload,
+    int64_t safe_vram_cap_mb,
+    const DriverVramBudgetParams & budget) {
 
     const int64_t total_blocks = static_cast<int64_t>(desc.total_layers);
-    if (desc.unknown_architecture || total_blocks <= 0 || file_bytes == 0) {
+    if (desc.unknown_architecture || total_blocks <= 0 || file_bytes == 0 || safe_vram_cap_mb <= 0) {
         return 0; // Conservative fallback on unknown geometry
     }
 
-    // VRAM_RESERVE_MB (351) and kv_turbo4_mb are already subtracted from vram_budget_mb;
-    // account only for compute scratch (~200 MiB) + GPU-resident output/norm head (capped at 200 MiB).
-    int64_t base_overhead_mb = 200;
-    const int64_t vocab_size = static_cast<int64_t>(desc.vocab_size);
-    const int64_t embedding_length = static_cast<int64_t>(desc.embedding_length);
-
-    if (vocab_size > 0 && embedding_length > 0) {
-        int64_t embd_mb = (vocab_size * embedding_length * 6ULL) / (10ULL * 1024ULL * 1024ULL);
-        base_overhead_mb += std::min<int64_t>(embd_mb / 2, 200);
-    } else {
-        base_overhead_mb += 150;
+    // Check 100% offload (`total_blocks + 1` including output head) first, then step down to 1.
+    for (int32_t k = static_cast<int32_t>(total_blocks + 1); k >= 1; --k) {
+        const DriverVramProjection proj = project_driver_vram_for_layers(
+            desc, file_bytes, n_ctx_eval, kv_type_k, kv_type_v, k, no_kv_offload, budget);
+        if (proj.total_driver_mb <= safe_vram_cap_mb) {
+            return (k > total_blocks) ? -1 : k;
+        }
     }
-
-    int64_t usable_weight_mb = vram_budget_mb - base_overhead_mb;
-    if (usable_weight_mb <= 0) usable_weight_mb = 1000;
-
-    uint64_t approx_layer_bytes = file_bytes / (uint64_t) (total_blocks + 1);
-    if (approx_layer_bytes == 0) return 0;
-
-    int64_t allowed_layers = (int64_t) (((uint64_t) usable_weight_mb * 1024ULL * 1024ULL) / approx_layer_bytes);
-    if (allowed_layers >= total_blocks) {
-        return -1; // 100% GPU offload sentinel
-    }
-    if (allowed_layers <= 0) {
-        return 0;
-    }
-    return (int32_t) allowed_layers;
+    return 0;
 }
 
 } // namespace
@@ -329,15 +493,26 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
     const uint64_t explicit_shard_bytes = sandwich_total_model_file_bytes(req.model, gguf_ctx.get());
     plan.total_model_bytes = (explicit_shard_bytes > desc.total_model_bytes) ? explicit_shard_bytes : desc.total_model_bytes;
     plan.model_total_mb    = plan.total_model_bytes / (1024ULL * 1024ULL);
-    const uint64_t approx_layer_bytes = (total_blocks > 0 && plan.total_model_bytes > 0)
-        ? (plan.total_model_bytes / (uint64_t) (total_blocks + 1))
-        : 0;
 
     plan.n_ctx_eval = (req.n_ctx > 0) ? req.n_ctx : 4096;
     const uint64_t kv_turbo4_bytes = desc.kv_budget_bytes(
         static_cast<uint32_t>(plan.n_ctx_eval), GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0,
         512, 1, 0, false, true, false, true);
-    const int64_t kv_turbo4_mb = static_cast<int64_t>(kv_turbo4_bytes / (1024ULL * 1024ULL));
+    const int64_t kv_turbo4_mb = bytes_to_mib_ceil(kv_turbo4_bytes);
+
+    DriverVramBudgetParams base_budget;
+    base_budget.compute_load_mb     = (req.override_compute_load_mb >= 0) ? req.override_compute_load_mb : PROJECTED_COMPUTE_LOAD_MB;
+    base_budget.compute_lazy_vmm_mb = (req.override_compute_lazy_vmm_mb >= 0) ? req.override_compute_lazy_vmm_mb : PROJECTED_COMPUTE_LAZY_VMM_MB;
+    base_budget.driver_overhead_mb  = (req.override_driver_overhead_mb >= 0) ? req.override_driver_overhead_mb : PROJECTED_DRIVER_OVERHEAD_MB;
+
+    auto assign_projection = [&](const DriverVramProjection & proj) {
+        plan.projected_weights_vram_mb    = proj.weights_mb;
+        plan.projected_device_kv_vram_mb  = proj.device_kv_mb;
+        plan.projected_compute_load_mb    = proj.compute_load_mb;
+        plan.projected_compute_vmm_mb     = proj.compute_vmm_mb;
+        plan.projected_driver_overhead_mb = proj.driver_overhead_mb;
+        plan.projected_driver_vram_mb     = proj.total_driver_mb;
+    };
 
     plan.n_ctx_train = static_cast<int64_t>(desc.n_ctx_train);
 
@@ -378,10 +553,13 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
     bool moe_full_fit = false;
     if (plan.is_moe) {
         const size_t total_free_vram = gpu_free_vram_b;
-        const int64_t model_mb = (int64_t) (plan.total_model_bytes / (1024ULL * 1024ULL));
-        const int64_t moe_compute_buf_mb = 350;
+        const int64_t model_mb = bytes_to_mib_ceil(plan.total_model_bytes);
+        const int64_t compute_vmm_mb = base_budget.compute_load_mb + base_budget.compute_lazy_vmm_mb;
+        const DriverVramProjection full_moe_proj = project_driver_vram_for_layers(
+            desc, plan.total_model_bytes, static_cast<uint32_t>(plan.n_ctx_eval),
+            GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0, static_cast<int32_t>(total_blocks + 1), false, base_budget);
         const bool fits_in_vram = (safe_vram_cap_mb > 0 && plan.total_model_bytes > 0 &&
-                                   (model_mb + kv_turbo4_mb + moe_compute_buf_mb) <= safe_vram_cap_mb);
+                                   full_moe_proj.total_driver_mb <= safe_vram_cap_mb);
 
         if (fits_in_vram && plan.moe_cache_size == 0 && plan.moe_cache_slots <= 0) {
             // MoE Full-Fit: 100% GPU offload; disable Tier 2/3 paging, hot-pack, and warm pool
@@ -397,6 +575,7 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
             plan.sched_async_cpu      = false;
             plan.asym_prefetch        = false;
             plan.moe_prefetch_threads = 0;
+            assign_projection(full_moe_proj);
         } else {
 #if defined(_SC_PHYS_PAGES) && defined(_SC_PAGE_SIZE)
             int64_t total_host_ram_mb = ((int64_t) sysconf(_SC_PHYS_PAGES) * (int64_t) sysconf(_SC_PAGE_SIZE)) / (1024 * 1024);
@@ -429,13 +608,14 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
             plan.moe_cpu_override = true;
 
             const size_t free_vram_mib = total_free_vram / (1024 * 1024);
+            int64_t est_backbone_mb = 0;
             if (plan.moe_3tier) {
                 plan.moe_cache_slots = 0;
                 if (plan.moe_cache_size == 0) {
-                    // Fill Tier-1 MoE expert slab up to the effective VRAM ceiling after backbone + KV + compute scratch
+                    // Fill Tier-1 MoE expert slab up to the effective VRAM ceiling after backbone + KV + peak compute/VMM + driver
                     const double backbone_frac = (plan.expert_count >= 256) ? 0.06 : ((plan.expert_count >= 64) ? 0.16 : 0.22);
-                    const int64_t est_backbone_mb = std::max<int64_t>(600, (int64_t) ((double) model_mb * backbone_frac));
-                    int64_t slab_mb = safe_vram_cap_mb - est_backbone_mb - kv_turbo4_mb - 250;
+                    est_backbone_mb = std::max<int64_t>(600, (int64_t) ((double) model_mb * backbone_frac));
+                    int64_t slab_mb = safe_vram_cap_mb - est_backbone_mb - kv_turbo4_mb - compute_vmm_mb - base_budget.driver_overhead_mb;
                     slab_mb = std::max<int64_t>(1024, std::min<int64_t>(slab_mb, 5600));
                     slab_mb = (slab_mb / 64) * 64;
                     plan.moe_cache_size = (size_t) slab_mb * 1024ULL * 1024ULL;
@@ -457,6 +637,16 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
                 else if (free_vram_mib > 400)  plan.moe_cache_size = (free_vram_mib - 200) * 1024 * 1024;
                 else                           plan.moe_cache_size = 512ULL * 1024 * 1024;
             }
+
+            const int64_t slab_cache_mb = static_cast<int64_t>(plan.moe_cache_size / (1024ULL * 1024ULL));
+            DriverVramProjection tier_proj;
+            tier_proj.weights_mb         = est_backbone_mb + slab_cache_mb;
+            tier_proj.device_kv_mb       = kv_turbo4_mb;
+            tier_proj.compute_load_mb    = base_budget.compute_load_mb;
+            tier_proj.compute_vmm_mb     = compute_vmm_mb;
+            tier_proj.driver_overhead_mb = base_budget.driver_overhead_mb;
+            tier_proj.total_driver_mb    = tier_proj.weights_mb + tier_proj.device_kv_mb + compute_vmm_mb + base_budget.driver_overhead_mb;
+            assign_projection(tier_proj);
 
             plan.moe_2q          = true;
             plan.moe_3tier       = true;
@@ -500,6 +690,19 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
         plan.moe_cache_size = 0;
         plan.moe_prefetch_threads = 0;
 
+        bool route_kv_to_host = false;
+        std::string kv_t = "turbo4";
+        if (req.sandwich_predict) {
+            if (plan.n_ctx_eval >= 48000) {
+                route_kv_to_host = true;
+                kv_t = "turbo2";
+            } else if (plan.n_ctx_eval >= 32768) {
+                route_kv_to_host = true;
+                kv_t = "turbo3";
+            }
+        }
+        const ggml_type kv_ggml_t = kv_type_from_string(kv_t);
+
         if (plan.drafter_path.empty() && !req.explicit_non_model_spec) {
             plan.drafter_path = find_compatible_drafter(req.model.path, desc);
         }
@@ -511,49 +714,34 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
             const bool is_assistant = draft_desc.drafter_shares_kv || (draft_desc.valid && !is_dflash && !is_mtp);
 
             const int64_t drafter_mb = (draft_desc.total_model_bytes > 0)
-                ? static_cast<int64_t>(draft_desc.total_model_bytes / (1024ULL * 1024ULL))
+                ? bytes_to_mib_ceil(draft_desc.total_model_bytes)
                 : 600;
             const int64_t drafter_headroom_mb = drafter_mb + (is_dflash ? 650 : (is_assistant ? 350 : 450));
-            const int64_t main_budget_mb = std::max<int64_t>(0, safe_vram_cap_mb - drafter_headroom_mb - kv_turbo4_mb);
 
-            const int32_t opt_layers = (main_budget_mb > 500)
-                ? calculate_optimal_layers(desc, plan.total_model_bytes, main_budget_mb)
-                : 0;
+            DriverVramBudgetParams draft_budget = base_budget;
+            draft_budget.extra_reserved_mb = drafter_headroom_mb;
+
+            const int32_t opt_layers = calculate_optimal_layers(
+                desc, plan.total_model_bytes, static_cast<uint32_t>(plan.n_ctx_eval),
+                kv_ggml_t, kv_ggml_t, route_kv_to_host, safe_vram_cap_mb, draft_budget);
             const int32_t target_gpu_layers = resolve_dense_offload(opt_layers);
             const bool predict_asymmetric_split = (target_gpu_layers == 0);
 
-            int64_t offloaded_blocks = (total_blocks > 0) ? std::min<int64_t>(target_gpu_layers, total_blocks) : target_gpu_layers;
-            int64_t target_gpu_weight_mb = 0;
-            if (offloaded_blocks > 0 && approx_layer_bytes > 0) {
-                target_gpu_weight_mb = (int64_t) ((offloaded_blocks * approx_layer_bytes) / (1024ULL * 1024ULL));
-                if (plan.vocab_size > 0 && plan.embedding_length > 0) {
-                    target_gpu_weight_mb += (int64_t) ((plan.vocab_size * plan.embedding_length * 6ULL) / (10ULL * 1024ULL * 1024ULL));
-                }
-            }
-            const int64_t total_vram_proj_mb = target_gpu_weight_mb + drafter_headroom_mb + kv_turbo4_mb;
-
-            bool route_kv_to_host = false;
-            std::string kv_t = "turbo4";
-            if (req.sandwich_predict) {
-                if (plan.n_ctx_eval >= 48000) {
-                    route_kv_to_host = true;
-                    kv_t = "turbo2";
-                } else if (plan.n_ctx_eval >= 32768) {
-                    route_kv_to_host = true;
-                    kv_t = "turbo3";
-                }
-            }
             if (predict_asymmetric_split) {
                 route_kv_to_host = false;
                 plan.use_split_kv = true;
             }
+            const DriverVramProjection chosen_proj = project_driver_vram_for_layers(
+                desc, plan.total_model_bytes, static_cast<uint32_t>(plan.n_ctx_eval),
+                kv_ggml_t, kv_ggml_t, target_gpu_layers, route_kv_to_host, draft_budget);
+            assign_projection(chosen_proj);
 
             plan.gpu_layers         = target_gpu_layers;
             plan.no_kv_offload      = route_kv_to_host;
             plan.kv_type_k          = kv_t;
             plan.kv_type_v          = kv_t;
             if (plan.drafter_gpu_layers < 0) {
-                plan.drafter_gpu_layers = (total_vram_proj_mb <= safe_vram_cap_mb) ? 99 : 0;
+                plan.drafter_gpu_layers = (chosen_proj.total_driver_mb <= safe_vram_cap_mb) ? 99 : 0;
             }
             plan.spec_type          = "draft";
             plan.spec_n_max         = 5;
@@ -562,27 +750,20 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
             plan.drafter_kv_type    = is_assistant ? "f16" : "turbo4";
             plan.early_exit_thresh  = predict_asymmetric_split ? 0.0f : 0.92f;
         } else {
-            const int64_t uncapped_budget_mb = std::max<int64_t>(0, safe_vram_cap_mb - kv_turbo4_mb);
-            const int32_t opt_layers = (uncapped_budget_mb > 500)
-                ? calculate_optimal_layers(desc, plan.total_model_bytes, uncapped_budget_mb)
-                : 0;
+            const int32_t opt_layers = calculate_optimal_layers(
+                desc, plan.total_model_bytes, static_cast<uint32_t>(plan.n_ctx_eval),
+                kv_ggml_t, kv_ggml_t, route_kv_to_host, safe_vram_cap_mb, base_budget);
             const int32_t target_gpu_layers = resolve_dense_offload(opt_layers);
             const bool push_to_ram = (target_gpu_layers == 0);
 
-            bool route_kv_to_host = false;
-            std::string kv_t = "turbo4";
             if (push_to_ram) {
                 route_kv_to_host = false;
                 plan.use_split_kv = true;
-            } else if (req.sandwich_predict) {
-                if (plan.n_ctx_eval >= 48000) {
-                    route_kv_to_host = true;
-                    kv_t = "turbo2";
-                } else if (plan.n_ctx_eval >= 32768) {
-                    route_kv_to_host = true;
-                    kv_t = "turbo3";
-                }
             }
+            const DriverVramProjection chosen_proj = project_driver_vram_for_layers(
+                desc, plan.total_model_bytes, static_cast<uint32_t>(plan.n_ctx_eval),
+                kv_ggml_t, kv_ggml_t, target_gpu_layers, route_kv_to_host, base_budget);
+            assign_projection(chosen_proj);
 
             plan.gpu_layers    = target_gpu_layers;
             plan.no_kv_offload = route_kv_to_host;

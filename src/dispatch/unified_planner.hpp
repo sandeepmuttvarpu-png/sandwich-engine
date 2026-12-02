@@ -40,10 +40,13 @@ struct DispatchRequest {
     bool        native_mtp               = false;
     bool        load_mtp                 = false;
     bool        jit_down_quant           = false;
-    // Optional overrides for deterministic unit-test fixtures (-1 = probe live hardware)
-    int64_t     override_total_vram_mb   = -1;
-    int64_t     override_free_vram_mb    = -1;
-    int64_t     override_avail_ram_mb    = -1;
+    // Optional overrides for deterministic unit-test fixtures (-1 = probe live hardware / measured defaults)
+    int64_t     override_total_vram_mb       = -1;
+    int64_t     override_free_vram_mb        = -1;
+    int64_t     override_avail_ram_mb        = -1;
+    int64_t     override_compute_load_mb     = -1;
+    int64_t     override_compute_lazy_vmm_mb = -1;
+    int64_t     override_driver_overhead_mb  = -1;
 };
 
 // Detect physical P-core logical CPU IDs on Linux via cpuinfo_max_freq + thread_siblings_list
