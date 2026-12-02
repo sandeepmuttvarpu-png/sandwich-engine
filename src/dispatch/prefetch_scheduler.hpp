@@ -1,5 +1,7 @@
 #pragma once
 
+#include "model_descriptor.hpp"
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -34,22 +36,19 @@ struct AsymmetricPrefetchConfig {
 
 class PrefetchScheduler {
 public:
-    // Calculates optimal chunked prefill schedule based on model topology and prompt length
+    // Calculates optimal chunked prefill schedule strictly from ModelCapabilityDescriptor
     static ChunkedPrefillSchedule calculate_chunked_schedule(
-        bool is_moe,
-        int total_layers,
-        int expert_count,
-        int active_experts,
+        const ModelCapabilityDescriptor & desc,
         int prompt_tokens,
         uint64_t available_vram_mb,
         double ddr5_bandwidth_gbps = 64.0
     );
 
-    // Determines optimal asymmetric prefetch worker configuration
+    // Determines optimal asymmetric prefetch worker configuration from ModelCapabilityDescriptor
     static AsymmetricPrefetchConfig calculate_prefetch_config(
+        const ModelCapabilityDescriptor & desc,
         int p_cores,
         int e_cores,
-        bool is_moe,
         bool has_nvme_gen4
     );
 

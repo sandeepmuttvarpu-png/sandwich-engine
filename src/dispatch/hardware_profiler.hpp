@@ -8,6 +8,8 @@
 namespace sandwich {
 namespace dispatch {
 
+struct ModelCapabilityDescriptor;
+
 // Invariant Constants
 constexpr uint64_t DGPU_VRAM_CEILING_MB  = 7800; // Single dGPU VRAM ceiling (351 MiB reserve below 8,151 MiB physical; compositor runs on iGPU)
 constexpr uint64_t VRAM_RESERVE_MB       = 351;  // Runtime reserve subtracted from cudaMemGetInfo free VRAM
@@ -104,16 +106,16 @@ struct TieringPlan {
 
     // Unified auto-dispatch plan fields (shared by sandwich_auto_dispatch & Router)
     bool        valid                    = false;
-    std::string model_arch               = "unknown";
+    std::string model_arch               = "UNKNOWN";
     bool        is_moe                   = false;
     bool        is_fine_grained          = false;
     bool        is_mla                   = false;
     int64_t     expert_count             = 0;
     size_t      vocab_size               = 0;
     size_t      embedding_length         = 0;
-    int64_t     head_count_kv            = 8;
-    int64_t     head_dim                 = 128;
-    int32_t     n_ctx_eval               = 4096;
+    int64_t     head_count_kv            = 0;
+    int64_t     head_dim                 = 0;
+    int32_t     n_ctx_eval               = 0;
     int64_t     n_ctx_train              = 0;
     int64_t     gpu_total_vram_mb        = 8192;
     size_t      gpu_free_vram_b          = 0;
@@ -175,15 +177,11 @@ public:
     // Loads cached profile, or runs profiling if missing or corrupted
     static HardwareProfile load_or_profile();
 
-    // Calculates 3-tier memory allocation & throughput simulation for a given model
+    // Calculates 3-tier memory allocation & throughput simulation strictly from ModelCapabilityDescriptor
     static TieringPlan calculate_tiering(
         const HardwareProfile & profile,
-        uint64_t model_bytes,
-        int total_layers,
-        bool is_moe,
-        int expert_count = 0,
-        int active_experts = 0,
-        int context_length = 4096,
+        const ModelCapabilityDescriptor & desc,
+        int context_length = 0,
         const std::string & kv_quant = "turbo4"
     );
 

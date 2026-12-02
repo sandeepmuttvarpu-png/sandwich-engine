@@ -1,6 +1,7 @@
 #pragma once
 
 #include "hardware_profiler.hpp"
+#include "model_descriptor.hpp"
 #include <string>
 #include <cstdint>
 #include <vector>
@@ -39,7 +40,7 @@ struct ModelMemoryFootprint {
     uint64_t kv_cache_mb          = 0;
     uint64_t scratchpad_vram_mb   = 0;
     uint64_t estimated_total_mb   = 0;
-    int      total_layers         = 32;
+    int      total_layers         = 0;
 
     // Per-layer breakdowns
     double   mb_per_dense_layer   = 0.0;
@@ -68,27 +69,20 @@ public:
     // Samples real-time GPU VRAM directly from CUDA driver / sysfs
     static RealtimeVRAMStats sample_realtime_vram();
 
-    // Calculates precise model memory footprint based on exact architecture parameters
+    // Calculates model memory footprint strictly from ModelCapabilityDescriptor
     static ModelMemoryFootprint calculate_footprint(
-        uint64_t model_bytes,
-        int total_layers,
+        const ModelCapabilityDescriptor & desc,
         int context_length,
-        const std::string & kv_quant,
-        bool is_moe,
-        int expert_count = 0,
-        int active_experts = 0,
-        int n_embd = 4096,
-        int n_head_kv = 8,
-        int head_dim = 128
+        const std::string & kv_quant = "turbo4"
     );
 
     // Dynamic auto-dispatcher engine: computes optimal tiering and prefill chunk size
-    // using live real-time RAM/VRAM state rather than static constants
+    // using live real-time RAM/VRAM state and ModelCapabilityDescriptor
     static DynamicDispatchRecommendation compute_realtime_dispatch(
         const ModelMemoryFootprint & footprint,
         const RealtimeRAMStats & ram,
         const RealtimeVRAMStats & vram,
-        bool is_moe,
+        const ModelCapabilityDescriptor & desc,
         int context_length,
         uint64_t max_guard_mb = DGPU_VRAM_CEILING_MB
     );

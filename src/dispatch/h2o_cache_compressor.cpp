@@ -8,8 +8,73 @@
 namespace sandwich {
 namespace dispatch {
 
+H2OConfig H2OConfig::from_descriptor(
+    const ModelCapabilityDescriptor & desc,
+    size_t target_ctx,
+    size_t sink_tokens,
+    size_t heavy_hitters,
+    size_t rolling_window,
+    float  decay_factor
+) {
+    H2OConfig cfg;
+    cfg.sink_tokens    = sink_tokens;
+    cfg.heavy_hitters  = heavy_hitters;
+    cfg.rolling_window = rolling_window;
+    cfg.decay_factor   = decay_factor;
+    cfg.max_budget     = sink_tokens + heavy_hitters + rolling_window;
+
+    if (!desc.valid || desc.unknown_architecture || desc.layers.empty()) {
+        cfg.enabled = false;
+        return cfg;
+    }
+
+    for (const auto & L : desc.layers) {
+        if (L.is_nextn) {
+            continue;
+        }
+        // Only FULL_KV layers participate in H2O eviction; SWA and recurrent layers are strictly excluded
+        if (L.attn_kind == LayerAttentionKind::FULL_KV) {
+            if (L.kv_source_layer < 0) {
+                cfg.eligible_full_kv_layers.push_back(L.layer_idx);
+            }
+        } else if (L.attn_kind == LayerAttentionKind::SLIDING_WINDOW) {
+            ++cfg.skipped_swa_layers;
+        } else if (L.attn_kind == LayerAttentionKind::RECURRENT_STATE) {
+            ++cfg.skipped_recurrent_layers;
+        }
+    }
+
+    cfg.enabled = !cfg.eligible_full_kv_layers.empty() &&
+                  (target_ctx > cfg.max_budget || target_ctx == 0);
+    return cfg;
+}
+
 H2OCacheCompressor::H2OCacheCompressor(const H2OConfig & config)
     : m_config(config) {
+}
+
+H2OCacheCompressor::H2OCacheCompressor(
+    const ModelCapabilityDescriptor & desc,
+    size_t target_ctx,
+    size_t sink_tokens,
+    size_t heavy_hitters,
+    size_t rolling_window,
+    float  decay_factor
+) : m_config(H2OConfig::from_descriptor(desc, target_ctx, sink_tokens, heavy_hitters, rolling_window, decay_factor)) {
+}
+
+bool H2OCacheCompressor::is_layer_eligible(uint32_t layer_idx) const noexcept {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_config.enabled) {
+        return false;
+    }
+    if (m_config.eligible_full_kv_layers.empty()) {
+        // Manual synthetic config without descriptor layers
+        return m_config.skipped_swa_layers == 0 && m_config.skipped_recurrent_layers == 0;
+    }
+    return std::find(m_config.eligible_full_kv_layers.begin(),
+                     m_config.eligible_full_kv_layers.end(),
+                     layer_idx) != m_config.eligible_full_kv_layers.end();
 }
 
 void H2OCacheCompressor::reset() {
@@ -147,11 +212,14 @@ std::vector<int32_t> H2OCacheCompressor::get_retained_indices(size_t current_con
 H2OTelemetry H2OCacheCompressor::get_telemetry() const {
     std::lock_guard<std::mutex> lock(m_mutex);
     H2OTelemetry telem;
-    telem.total_tokens_seen     = m_accumulated_scores.size();
-    telem.total_evictions       = m_total_evictions;
-    telem.current_active_tokens = (telem.total_tokens_seen > m_total_evictions)
-                                    ? (telem.total_tokens_seen - m_total_evictions)
-                                    : telem.total_tokens_seen;
+    telem.total_tokens_seen        = m_accumulated_scores.size();
+    telem.total_evictions          = m_total_evictions;
+    telem.eligible_layers          = m_config.eligible_full_kv_layers.size();
+    telem.skipped_swa_layers       = m_config.skipped_swa_layers;
+    telem.skipped_recurrent_layers = m_config.skipped_recurrent_layers;
+    telem.current_active_tokens    = (telem.total_tokens_seen > m_total_evictions)
+                                       ? (telem.total_tokens_seen - m_total_evictions)
+                                       : telem.total_tokens_seen;
 
     if (telem.current_active_tokens > 0 && telem.total_tokens_seen > 0) {
         telem.compression_ratio = static_cast<double>(telem.total_tokens_seen) / static_cast<double>(telem.current_active_tokens);

@@ -1,5 +1,6 @@
 #include "sandwich_tui_backend.h"
 #include "sandwich-telemetry.h"
+#include "model_descriptor.hpp"
 #include "httplib.h"
 #include <nlohmann/json.hpp>
 
@@ -71,30 +72,8 @@ uint64_t strata_get_ram_usage() {
 }
 
 bool strata_is_model_moe(const std::string & model_path) {
-    std::string s = model_path;
-    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::tolower(c); });
-
-    // Explicit dense indicators
-    if (s.find("/dense/") != std::string::npos ||
-        s.find("dense") != std::string::npos ||
-        s.find("mistral-7b") != std::string::npos ||
-        s.find("dolphin-2.8-mistral") != std::string::npos) {
-        return false;
-    }
-
-    // Explicit MoE indicators
-    if (s.find("/moe/") != std::string::npos ||
-        s.find("moe") != std::string::npos ||
-        s.find("a3b") != std::string::npos ||
-        s.find("a2.7b") != std::string::npos ||
-        s.find("mixtral") != std::string::npos ||
-        s.find("deepseek") != std::string::npos ||
-        s.find("dbrx") != std::string::npos) {
-        return true;
-    }
-
-    // Default to true for standard Sandwich asymmetric offload
-    return true;
+    const auto desc = sandwich::dispatch::ModelCapabilityDescriptor::from_gguf(model_path);
+    return desc.valid ? desc.is_moe : false;
 }
 
 StrataTelemetry strata_get_telemetry() {

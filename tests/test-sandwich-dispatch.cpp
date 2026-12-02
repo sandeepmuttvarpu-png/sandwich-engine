@@ -64,34 +64,54 @@ static void test_ram_estimator() {
         printf("  VRAM: No CUDA device active in current environment (handled gracefully)\n");
     }
 
-    // 3. Footprint calculation for Qwen Flash Next 125B
-    uint64_t model_bytes = 70ULL * 1024ULL * 1024ULL * 1024ULL; // ~70 GB file
-    int layers = 48;
+    // 3. Footprint calculation using ModelCapabilityDescriptor (48-layer MoE fixture)
+    sandwich::dispatch::ModelCapabilityDescriptor desc_fn;
+    desc_fn.valid               = true;
+    desc_fn.architecture        = "qwen3moe";
+    desc_fn.total_model_bytes   = 70ULL * 1024ULL * 1024ULL * 1024ULL;
+    desc_fn.total_layers        = 48;
+    desc_fn.trunk_layers        = 48;
+    desc_fn.n_ctx_train         = 65536;
+    desc_fn.embedding_length    = 4096;
+    desc_fn.is_moe              = true;
+    desc_fn.max_routed_experts  = 64;
+    desc_fn.max_active_experts  = 4;
+    desc_fn.max_head_count_kv   = 8;
+    desc_fn.max_head_dim_k      = 128;
+    desc_fn.max_head_dim_v      = 128;
+    desc_fn.layers.resize(48);
+    for (uint32_t i = 0; i < 48; ++i) {
+        auto & L = desc_fn.layers[i];
+        L.layer_idx           = i;
+        L.attn_kind           = sandwich::dispatch::LayerAttentionKind::FULL_KV;
+        L.n_head              = 32;
+        L.n_head_kv           = 8;
+        L.head_dim_k          = 128;
+        L.head_dim_v          = 128;
+        L.ffn_kind            = sandwich::dispatch::LayerFfnKind::MOE;
+        L.routed_expert_count = 64;
+        L.active_expert_count = 4;
+    }
+
     int ctx_64k = 65536;
     int ctx_4k  = 4096;
 
-    ModelMemoryFootprint fp_turbo4 = RAMEstimator::calculate_footprint(
-        model_bytes, layers, ctx_64k, "turbo4", true, 64, 4, 4096, 8, 128
-    );
+    ModelMemoryFootprint fp_turbo4 = RAMEstimator::calculate_footprint(desc_fn, ctx_64k, "turbo4");
     SANDWICH_TEST_CHECK(fp_turbo4.total_weights_mb > 0);
     SANDWICH_TEST_CHECK(fp_turbo4.kv_cache_mb > 0);
     SANDWICH_TEST_CHECK(fp_turbo4.estimated_total_mb >= fp_turbo4.total_weights_mb + fp_turbo4.kv_cache_mb);
 
     // KV cache scaling test: 64k context vs 4k context
-    ModelMemoryFootprint fp_4k = RAMEstimator::calculate_footprint(
-        model_bytes, layers, ctx_4k, "turbo4", true, 64, 4, 4096, 8, 128
-    );
+    ModelMemoryFootprint fp_4k = RAMEstimator::calculate_footprint(desc_fn, ctx_4k, "turbo4");
     SANDWICH_TEST_CHECK(fp_turbo4.kv_cache_mb > fp_4k.kv_cache_mb);
 
     // KV quantization scaling: turbo2 vs turbo4
-    ModelMemoryFootprint fp_turbo2 = RAMEstimator::calculate_footprint(
-        model_bytes, layers, ctx_64k, "turbo2", true, 64, 4, 4096, 8, 128
-    );
+    ModelMemoryFootprint fp_turbo2 = RAMEstimator::calculate_footprint(desc_fn, ctx_64k, "turbo2");
     SANDWICH_TEST_CHECK(fp_turbo2.kv_cache_mb < fp_turbo4.kv_cache_mb);
 
     // 4. Real-time dynamic dispatch recommendation
     DynamicDispatchRecommendation rec = RAMEstimator::compute_realtime_dispatch(
-        fp_turbo4, ram, vram, true, ctx_64k, 7800
+        fp_turbo4, ram, vram, desc_fn, ctx_64k, 7800
     );
     SANDWICH_TEST_CHECK(rec.recommended_gpu_layers >= 0);
     SANDWICH_TEST_CHECK(rec.prefill_chunk_size > 0);
@@ -163,13 +183,19 @@ static void test_memory_watermarker() {
 static void test_prefetch_scheduler() {
     printf("[test_prefetch_scheduler] Starting...\n");
 
-    // 1. Chunked Prefill Schedule calculation
+    // 1. Chunked Prefill Schedule calculation from ModelCapabilityDescriptor
+    sandwich::dispatch::ModelCapabilityDescriptor desc;
+    desc.valid              = true;
+    desc.architecture       = "qwen3moe";
+    desc.total_layers       = 48;
+    desc.trunk_layers       = 48;
+    desc.is_moe             = true;
+    desc.max_routed_experts = 64;
+    desc.max_active_experts = 4;
+
     int prompt_tokens = 4096;
     ChunkedPrefillSchedule sched = PrefetchScheduler::calculate_chunked_schedule(
-        true,   // is_moe
-        48,     // total_layers
-        64,     // expert_count
-        4,      // active_experts
+        desc,
         prompt_tokens,
         6000,   // available_vram_mb
         64.0    // ddr5_bandwidth_gbps
@@ -183,11 +209,11 @@ static void test_prefetch_scheduler() {
     printf("  Schedule: chunk_size=%u, chunks=%u, est_total=%.2fs\n",
            sched.chunk_size, sched.estimated_chunks, sched.est_total_prefill_s);
 
-    // 2. Asymmetric Prefetch Worker Config
+    // 2. Asymmetric Prefetch Worker Config from ModelCapabilityDescriptor
     AsymmetricPrefetchConfig cfg = PrefetchScheduler::calculate_prefetch_config(
+        desc,
         8,  // p_cores
         8,  // e_cores
-        true, // is_moe
         true  // has_nvme_gen4
     );
 
@@ -289,6 +315,45 @@ static void test_h2o_cache_compressor() {
     printf("  H2O Telemetry: %s, compression ratio: %.2fx\n",
            telem.status_desc.c_str(), telem.compression_ratio);
 
+    // Verify descriptor-driven H2O excludes SWA and recurrent layers
+    sandwich::dispatch::ModelCapabilityDescriptor hybrid_desc;
+    hybrid_desc.valid        = true;
+    hybrid_desc.architecture = "qwen4exp";
+    hybrid_desc.total_layers = 4;
+    hybrid_desc.trunk_layers = 4;
+    hybrid_desc.layers.resize(4);
+    for (uint32_t i = 0; i < 4; ++i) {
+        hybrid_desc.layers[i].layer_idx = i;
+        hybrid_desc.layers[i].attn_kind = (i == 3)
+            ? sandwich::dispatch::LayerAttentionKind::FULL_KV
+            : sandwich::dispatch::LayerAttentionKind::RECURRENT_STATE;
+    }
+    H2OCacheCompressor hybrid_h2o(hybrid_desc, 4096);
+    SANDWICH_TEST_CHECK(hybrid_h2o.get_config().enabled);
+    SANDWICH_TEST_CHECK(hybrid_h2o.get_config().skipped_recurrent_layers == 3);
+    SANDWICH_TEST_CHECK(hybrid_h2o.get_config().eligible_full_kv_layers.size() == 1);
+    SANDWICH_TEST_CHECK(!hybrid_h2o.is_layer_eligible(0));
+    SANDWICH_TEST_CHECK(!hybrid_h2o.is_layer_eligible(1));
+    SANDWICH_TEST_CHECK(!hybrid_h2o.is_layer_eligible(2));
+    SANDWICH_TEST_CHECK(hybrid_h2o.is_layer_eligible(3));
+
+    // Pure SWA model must disable H2O completely
+    sandwich::dispatch::ModelCapabilityDescriptor swa_only;
+    swa_only.valid        = true;
+    swa_only.architecture = "flint";
+    swa_only.total_layers = 4;
+    swa_only.trunk_layers = 4;
+    swa_only.layers.resize(4);
+    for (uint32_t i = 0; i < 4; ++i) {
+        swa_only.layers[i].layer_idx = i;
+        swa_only.layers[i].attn_kind = sandwich::dispatch::LayerAttentionKind::SLIDING_WINDOW;
+        swa_only.layers[i].swa_window = 513;
+    }
+    H2OCacheCompressor swa_h2o(swa_only, 4096);
+    SANDWICH_TEST_CHECK(!swa_h2o.get_config().enabled);
+    SANDWICH_TEST_CHECK(swa_h2o.get_config().skipped_swa_layers == 4);
+    SANDWICH_TEST_CHECK(!swa_h2o.is_layer_eligible(0));
+
     printf("  [PASS] test_h2o_cache_compressor\n");
 }
 
@@ -345,6 +410,38 @@ static void test_paged_block_allocator() {
     SANDWICH_TEST_CHECK(st4.allocated_blocks == 0);
     SANDWICH_TEST_CHECK(st4.free_blocks == cfg.total_blocks);
     printf("  PagedAttention Stats: %s\n", st2.diagnostics.c_str());
+
+    // 6. Verify descriptor-configured PagedBlockAllocator from KV budget and per-layer types
+    sandwich::dispatch::ModelCapabilityDescriptor pdesc;
+    pdesc.valid             = true;
+    pdesc.architecture      = "flint";
+    pdesc.total_layers      = 4;
+    pdesc.trunk_layers      = 4;
+    pdesc.n_ctx_train       = 32768;
+    pdesc.swa_window        = 513;
+    pdesc.has_swa           = true;
+    pdesc.max_head_count_kv = 2;
+    pdesc.max_head_dim_k    = 64;
+    pdesc.max_head_dim_v    = 64;
+    pdesc.layers.resize(4);
+    for (uint32_t i = 0; i < 4; ++i) {
+        pdesc.layers[i].layer_idx = i;
+        pdesc.layers[i].n_head    = 8;
+        pdesc.layers[i].n_head_kv = 2;
+        pdesc.layers[i].head_dim_k = 64;
+        pdesc.layers[i].head_dim_v = 64;
+        pdesc.layers[i].attn_kind = (i < 3)
+            ? sandwich::dispatch::LayerAttentionKind::SLIDING_WINDOW
+            : sandwich::dispatch::LayerAttentionKind::FULL_KV;
+        pdesc.layers[i].swa_window = (i < 3) ? 513u : 0u;
+    }
+    PagedBlockAllocator desc_alloc(pdesc, 4096, "turbo4", "turbo4", 16);
+    const PagedBlockStats dst = desc_alloc.get_stats();
+    SANDWICH_TEST_CHECK(dst.full_kv_layers == 1);
+    SANDWICH_TEST_CHECK(dst.swa_layers == 3);
+    SANDWICH_TEST_CHECK(dst.recurrent_layers == 0);
+    SANDWICH_TEST_CHECK(dst.kv_budget_bytes == pdesc.kv_budget_bytes(4096, "turbo4", "turbo4"));
+    SANDWICH_TEST_CHECK(dst.total_blocks >= 256);
 
     printf("  [PASS] test_paged_block_allocator\n");
 }
@@ -625,9 +722,49 @@ static void test_strata_backend() {
     SANDWICH_TEST_CHECK(def_cfg.moe_exchange_rot == true);
     printf("  Config invariant defaults verified.\n");
 
-    // 8. Architecture MoE vs Dense Classification
-    SANDWICH_TEST_CHECK(!sandwich::tui::strata_is_model_moe("/home/sandeep/ai-models/dense/dolphin-2.8-mistral-7b-v02-GGUF/dolphin-2.8-mistral-7b-v02-Q4_K_S.gguf"));
-    SANDWICH_TEST_CHECK(sandwich::tui::strata_is_model_moe("/home/sandeep/ai-models/moe/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf"));
+    // 8. Architecture MoE vs Dense Classification strictly from GGUF descriptor (never filename!)
+    {
+        namespace fs = std::filesystem;
+        const fs::path moe_tmp = fs::temp_directory_path() / ("sandwich_strata_moe_" + std::to_string((int) getpid()));
+        fs::remove_all(moe_tmp);
+        fs::create_directories(moe_tmp);
+
+        // Dense GGUF misleadingly named with MoE keywords
+        const fs::path fake_moe_name = moe_tmp / "dense-named-qwen-a3b-mixtral-moe.gguf";
+        {
+            struct gguf_context * g = gguf_init_empty();
+            gguf_set_val_str(g, "general.architecture", "llama");
+            gguf_set_val_u32(g, "llama.block_count", 4);
+            gguf_set_val_u32(g, "llama.attention.head_count", 8);
+            gguf_set_val_u32(g, "llama.attention.head_count_kv", 2);
+            gguf_set_val_u32(g, "llama.embedding_length", 256);
+            SANDWICH_TEST_CHECK(gguf_write_to_file(g, fake_moe_name.c_str(), true));
+            gguf_free(g);
+        }
+        // MoE GGUF misleadingly named with dense keywords
+        const fs::path fake_dense_name = moe_tmp / "dense-dolphin-mistral-7b.gguf";
+        {
+            struct gguf_context * g = gguf_init_empty();
+            gguf_set_val_str(g, "general.architecture", "qwen3moe");
+            gguf_set_val_u32(g, "qwen3moe.block_count", 4);
+            gguf_set_val_u32(g, "qwen3moe.expert_count", 64);
+            gguf_set_val_u32(g, "qwen3moe.expert_used_count", 4);
+            gguf_set_val_u32(g, "qwen3moe.attention.head_count", 8);
+            gguf_set_val_u32(g, "qwen3moe.attention.head_count_kv", 2);
+            gguf_set_val_u32(g, "qwen3moe.embedding_length", 256);
+            SANDWICH_TEST_CHECK(gguf_write_to_file(g, fake_dense_name.c_str(), true));
+            gguf_free(g);
+        }
+        SANDWICH_TEST_CHECK(!sandwich::tui::strata_is_model_moe(fake_moe_name.string()));
+        SANDWICH_TEST_CHECK(sandwich::tui::strata_is_model_moe(fake_dense_name.string()));
+        fs::remove_all(moe_tmp);
+    }
+    if (std::filesystem::exists("/home/sandeep/ai-models/dense/dolphin-2.8-mistral-7b-v02-GGUF/dolphin-2.8-mistral-7b-v02-Q4_K_S.gguf")) {
+        SANDWICH_TEST_CHECK(!sandwich::tui::strata_is_model_moe("/home/sandeep/ai-models/dense/dolphin-2.8-mistral-7b-v02-GGUF/dolphin-2.8-mistral-7b-v02-Q4_K_S.gguf"));
+    }
+    if (std::filesystem::exists("/home/sandeep/ai-models/moe/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf")) {
+        SANDWICH_TEST_CHECK(sandwich::tui::strata_is_model_moe("/home/sandeep/ai-models/moe/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf"));
+    }
     printf("  Model MoE vs Dense classification verified.\n");
 
     // 9. Terminal Markdown-LITE Formatter & OSC52 Copy Sequences
@@ -942,8 +1079,10 @@ static void test_all_vram_paths_agree() {
     vram.cuda_available = true;
     vram.total_mb = total_mb;
     vram.free_mb = free_mb;
-    ModelMemoryFootprint fp = RAMEstimator::calculate_footprint(2000ULL * 1024 * 1024, 32, 4096, "turbo4", false, 0, 0);
-    DynamicDispatchRecommendation rec = RAMEstimator::compute_realtime_dispatch(fp, ram, vram, false, 4096);
+    auto desc_agree = sandwich::dispatch::ModelCapabilityDescriptor::from_gguf(model_path.string());
+    desc_agree.total_model_bytes = 2000ULL * 1024 * 1024;
+    ModelMemoryFootprint fp = RAMEstimator::calculate_footprint(desc_agree, 4096, "turbo4");
+    DynamicDispatchRecommendation rec = RAMEstimator::compute_realtime_dispatch(fp, ram, vram, desc_agree, 4096);
     SANDWICH_TEST_CHECK(rec.target_vram_budget_mb == expected);
 
     // 3. MemoryWatermarker

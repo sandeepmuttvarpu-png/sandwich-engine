@@ -2,6 +2,7 @@
 #include "ram_estimator.hpp"
 #include "memory_watermark.hpp"
 #include "prefetch_scheduler.hpp"
+#include "model_descriptor.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -456,41 +457,37 @@ HardwareProfile HardwareProfiler::load_or_profile() {
 
 TieringPlan HardwareProfiler::calculate_tiering(
     const HardwareProfile & profile,
-    uint64_t model_bytes,
-    int total_layers,
-    bool is_moe,
-    int expert_count,
-    int active_experts,
+    const ModelCapabilityDescriptor & desc,
     int context_length,
     const std::string & kv_quant
 ) {
     TieringPlan plan;
-    plan.total_model_bytes = model_bytes;
-    plan.model_total_mb = model_bytes / (1024 * 1024);
-    plan.total_layers = (total_layers > 0) ? total_layers : 32;
+    plan.total_model_bytes = desc.total_model_bytes;
+    plan.model_total_mb = desc.total_model_bytes / (1024ULL * 1024ULL);
+    const uint32_t trunk_layers = desc.trunk_layers > 0 ? desc.trunk_layers : desc.total_layers;
+    plan.total_layers = static_cast<int>(trunk_layers);
+    plan.model_arch   = desc.architecture;
+    plan.is_moe       = desc.is_moe;
+    plan.expert_count = static_cast<int64_t>(desc.max_routed_experts);
+
+    const int eff_ctx = (context_length > 0)
+        ? context_length
+        : (desc.n_ctx_train > 0 ? static_cast<int>(std::min<uint32_t>(desc.n_ctx_train, 4096u)) : 0);
 
     // 1. Real-time Live RAM & VRAM Sampling
     RealtimeRAMStats live_ram = RAMEstimator::sample_realtime_ram();
     RealtimeVRAMStats live_vram = RAMEstimator::sample_realtime_vram();
 
-    // 2. Exact GGUF Footprint Estimation
-    ModelMemoryFootprint fp = RAMEstimator::calculate_footprint(
-        model_bytes,
-        plan.total_layers,
-        context_length,
-        kv_quant,
-        is_moe,
-        expert_count,
-        active_experts
-    );
+    // 2. Descriptor-derived Footprint Estimation
+    ModelMemoryFootprint fp = RAMEstimator::calculate_footprint(desc, eff_ctx, kv_quant);
 
     // 3. Dynamic Dispatch Recommendation with Real-Time Watermarking
     DynamicDispatchRecommendation rec = RAMEstimator::compute_realtime_dispatch(
         fp,
         live_ram,
         live_vram,
-        is_moe,
-        context_length,
+        desc,
+        eff_ctx,
         profile.gpu.wayland_guard_vram_mb
     );
 
@@ -512,13 +509,16 @@ TieringPlan HardwareProfiler::calculate_tiering(
     }
 
     // 5. Scenario Simulation (Tokens / Second)
-    double active_fraction = 1.0;
-    if (is_moe && expert_count > 0 && active_experts > 0) {
-        double dense_ratio = 0.20;
-        double moe_ratio = 0.80;
-        active_fraction = dense_ratio + (moe_ratio * static_cast<double>(active_experts) / expert_count);
+    double active_model_mb = static_cast<double>(plan.model_total_mb);
+    if (desc.has_tensor_inventory && desc.total_model_bytes > 0) {
+        const uint64_t expert_bytes = desc.total_expert_bytes();
+        const uint64_t non_expert   = desc.total_model_bytes > expert_bytes ? (desc.total_model_bytes - expert_bytes) : 0;
+        const uint64_t active_bytes = non_expert + desc.active_expert_bytes_per_token();
+        active_model_mb = static_cast<double>(active_bytes) / (1024.0 * 1024.0);
+    } else if (desc.is_moe && desc.max_routed_experts > 0 && desc.max_active_experts > 0) {
+        const double active_fraction = 0.20 + (0.80 * static_cast<double>(desc.max_active_experts) / desc.max_routed_experts);
+        active_model_mb = plan.model_total_mb * active_fraction;
     }
-    double active_model_mb = plan.model_total_mb * active_fraction;
 
     double gpu_bw_mbps = profile.gpu.est_bandwidth_gbps * 1024.0;
     plan.est_tokens_sec_best = std::min(45.0, (gpu_bw_mbps / (active_model_mb + 100.0)) * 0.28);
@@ -541,7 +541,7 @@ TieringPlan HardwareProfiler::calculate_tiering(
         flags << "-fitt " << free_margin_mb << " ";
     }
     flags << "-t " << profile.cpu.optimal_threads << " ";
-    flags << "-c " << context_length << " ";
+    flags << "-c " << eff_ctx << " ";
     flags << "-fa ";
     if (kv_quant == "turbo4") {
         flags << "-ctk turbo4 -ctv turbo4 ";

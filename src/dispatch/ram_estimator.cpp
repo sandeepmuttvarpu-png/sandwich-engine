@@ -138,71 +138,70 @@ RealtimeVRAMStats RAMEstimator::sample_realtime_vram() {
 }
 
 ModelMemoryFootprint RAMEstimator::calculate_footprint(
-    uint64_t model_bytes,
-    int total_layers,
+    const ModelCapabilityDescriptor & desc,
     int context_length,
-    const std::string & kv_quant,
-    bool is_moe,
-    int expert_count,
-    int active_experts,
-    int n_embd,
-    int n_head_kv,
-    int head_dim
+    const std::string & kv_quant
 ) {
     ModelMemoryFootprint fp;
-    fp.total_weights_mb = model_bytes / (1024 * 1024);
-    int safe_layers = (total_layers > 0) ? total_layers : 32;
-    fp.total_layers = safe_layers;
+    fp.total_weights_mb = desc.total_model_bytes / (1024ULL * 1024ULL);
+    const uint32_t trunk_layers = desc.trunk_layers > 0 ? desc.trunk_layers : desc.total_layers;
+    fp.total_layers = static_cast<int>(trunk_layers);
 
-    if (is_moe && expert_count > 0 && active_experts > 0) {
-        // MoE models: ~20% dense shared projections, ~80% sparse expert MLPs
+    if (trunk_layers == 0 || desc.unknown_architecture) {
+        fp.kv_cache_mb = 0;
+        fp.scratchpad_vram_mb = 0;
+        fp.estimated_total_mb = fp.total_weights_mb;
+        return fp;
+    }
+
+    if (desc.has_tensor_inventory && desc.total_model_bytes > 0) {
+        const uint64_t expert_bytes = desc.total_expert_bytes();
+        const uint64_t dense_bytes  = desc.total_model_bytes > expert_bytes
+            ? (desc.total_model_bytes - expert_bytes)
+            : 0ULL;
+        fp.dense_weights_mb = dense_bytes / (1024ULL * 1024ULL);
+        fp.moe_weights_mb   = expert_bytes / (1024ULL * 1024ULL);
+        fp.mb_per_dense_layer = static_cast<double>(fp.dense_weights_mb) / trunk_layers;
+        if (desc.is_moe && desc.max_routed_experts > 0) {
+            fp.mb_per_expert = static_cast<double>(fp.moe_weights_mb) / (static_cast<double>(trunk_layers) * desc.max_routed_experts);
+            fp.mb_per_moe_layer = fp.mb_per_dense_layer + (fp.mb_per_expert * desc.max_active_experts);
+        } else {
+            fp.mb_per_expert = 0.0;
+            fp.mb_per_moe_layer = fp.mb_per_dense_layer;
+        }
+    } else if (desc.is_moe && desc.max_routed_experts > 0 && desc.max_active_experts > 0) {
         fp.dense_weights_mb = static_cast<uint64_t>(fp.total_weights_mb * 0.20);
         fp.moe_weights_mb   = fp.total_weights_mb - fp.dense_weights_mb;
-
-        fp.mb_per_expert = static_cast<double>(fp.moe_weights_mb) / (safe_layers * expert_count);
-        fp.mb_per_dense_layer = static_cast<double>(fp.dense_weights_mb) / safe_layers;
-        fp.mb_per_moe_layer = fp.mb_per_dense_layer + (fp.mb_per_expert * active_experts);
+        fp.mb_per_expert = static_cast<double>(fp.moe_weights_mb) / (static_cast<double>(trunk_layers) * desc.max_routed_experts);
+        fp.mb_per_dense_layer = static_cast<double>(fp.dense_weights_mb) / trunk_layers;
+        fp.mb_per_moe_layer = fp.mb_per_dense_layer + (fp.mb_per_expert * desc.max_active_experts);
     } else {
         fp.dense_weights_mb = fp.total_weights_mb;
         fp.moe_weights_mb   = 0;
-        fp.mb_per_dense_layer = static_cast<double>(fp.total_weights_mb) / safe_layers;
+        fp.mb_per_dense_layer = static_cast<double>(fp.total_weights_mb) / trunk_layers;
         fp.mb_per_expert = 0.0;
         fp.mb_per_moe_layer = fp.mb_per_dense_layer;
     }
 
-    // Exact KV Cache footprint calculation
-    // Formula: 2 * n_layers * n_kv_heads * head_dim * context_length * bytes_per_element
-    double bytes_per_elem = 2.0; // f16 default
-    if (kv_quant == "turbo4" || kv_quant == "q4_0") {
-        bytes_per_elem = 0.55; // 4-bit Polar Lloyd-Max + scales
-    } else if (kv_quant == "turbo3" || kv_quant == "q3_k") {
-        bytes_per_elem = 0.42; // 3-bit Polar Lloyd-Max
-    } else if (kv_quant == "turbo2" || kv_quant == "q2_k") {
-        bytes_per_elem = 0.30; // 2-bit Polar Lloyd-Max
-    } else if (kv_quant == "q8_0") {
-        bytes_per_elem = 1.0625;
-    } else if (kv_quant == "bf16") {
-        bytes_per_elem = 2.0;
+    // Exact KV + recurrent + indexer budget derived per layer from descriptor
+    const uint32_t eff_ctx = (context_length > 0) ? static_cast<uint32_t>(context_length) : desc.n_ctx_train;
+    const uint64_t kv_bytes = desc.kv_budget_bytes(eff_ctx, kv_quant, kv_quant);
+    if (kv_bytes > 0) {
+        fp.kv_cache_mb = std::max<uint64_t>(1, (kv_bytes + (1024ULL * 1024ULL - 1ULL)) / (1024ULL * 1024ULL));
+    } else {
+        fp.kv_cache_mb = 0;
     }
 
-    int safe_n_head_kv = (n_head_kv > 0) ? n_head_kv : 8;
-    int safe_head_dim  = (head_dim > 0) ? head_dim : 128;
-    int safe_ctx       = (context_length > 0) ? context_length : 4096;
-
-    double kv_raw_bytes = 2.0 * safe_layers * safe_n_head_kv * safe_head_dim * safe_ctx * bytes_per_elem;
-    // Include 10% allocation padding for page alignment and metadata tables
-    fp.kv_cache_mb = static_cast<uint64_t>((kv_raw_bytes * 1.10) / (1024.0 * 1024.0));
-    if (fp.kv_cache_mb < 64) fp.kv_cache_mb = 64; // minimum buffer
-
-    // Scratchpad activation workspace during prefill
-    // Scales with chunk size (e.g. 128 or 512) and model embedding dimension
-    int safe_embd = (n_embd > 0) ? n_embd : 4096;
-    fp.scratchpad_vram_mb = static_cast<uint64_t>((512.0 * safe_embd * 4.0 * 8.0) / (1024.0 * 1024.0));
-    if (fp.scratchpad_vram_mb < 120) fp.scratchpad_vram_mb = 120;
-    if (fp.scratchpad_vram_mb > 450) fp.scratchpad_vram_mb = 450;
+    // Scratchpad activation workspace scales with model embedding width
+    if (desc.embedding_length > 0) {
+        fp.scratchpad_vram_mb = static_cast<uint64_t>((512.0 * desc.embedding_length * 4.0 * 8.0) / (1024.0 * 1024.0));
+        if (fp.scratchpad_vram_mb < 120) fp.scratchpad_vram_mb = 120;
+        if (fp.scratchpad_vram_mb > 450) fp.scratchpad_vram_mb = 450;
+    } else {
+        fp.scratchpad_vram_mb = 120;
+    }
 
     fp.estimated_total_mb = fp.total_weights_mb + fp.kv_cache_mb + fp.scratchpad_vram_mb;
-
     return fp;
 }
 
@@ -210,10 +209,11 @@ DynamicDispatchRecommendation RAMEstimator::compute_realtime_dispatch(
     const ModelMemoryFootprint & footprint,
     const RealtimeRAMStats & ram,
     const RealtimeVRAMStats & vram,
-    bool is_moe,
+    const ModelCapabilityDescriptor & desc,
     int context_length,
     uint64_t max_guard_mb
 ) {
+    const bool is_moe = desc.is_moe;
     DynamicDispatchRecommendation rec;
 
     // 1. Determine safe GPU VRAM ceiling via the single unified helper

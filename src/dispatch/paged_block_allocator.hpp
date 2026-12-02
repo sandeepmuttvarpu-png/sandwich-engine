@@ -1,5 +1,7 @@
 #pragma once
 
+#include "model_descriptor.hpp"
+
 #include <cstdint>
 #include <cstddef>
 #include <vector>
@@ -16,8 +18,24 @@ namespace dispatch {
 // and enable zero-copy branching (Copy-on-Write) for speculative drafter trees and multi-turn chat.
 
 struct PagedBlockConfig {
-    size_t tokens_per_block = 16;     // Standard PagedAttention block size (B=16 or 32)
-    size_t total_blocks     = 4096;   // Max physical blocks in pool (4096 * 16 = 65,536 tokens)
+    size_t   tokens_per_block   = 16;     // Standard PagedAttention block size (B=16 or 32)
+    size_t   total_blocks       = 4096;   // Max physical blocks in pool (derived when configured from descriptor)
+    size_t   full_kv_layers     = 0;
+    size_t   swa_layers         = 0;
+    size_t   recurrent_layers   = 0;      // Fixed-state layers excluded from paged KV pool
+    uint32_t effective_window   = 0;
+    uint64_t kv_budget_bytes    = 0;
+    uint64_t bytes_per_block    = 0;
+
+    // Configure block pool capacity from per-layer descriptor attention types and KV budget.
+    static PagedBlockConfig from_descriptor(
+        const ModelCapabilityDescriptor & desc,
+        uint32_t            n_ctx,
+        const std::string & kv_type_k = "turbo4",
+        const std::string & kv_type_v = "turbo4",
+        size_t              tokens_per_block = 16,
+        uint64_t            max_kv_budget_bytes = 0
+    );
 };
 
 struct PagedBlockStats {
@@ -26,6 +44,10 @@ struct PagedBlockStats {
     size_t free_blocks        = 0;
     size_t active_sequences   = 0;
     size_t shared_blocks      = 0;    // Number of blocks referenced by multiple sequences (CoW savings)
+    size_t full_kv_layers     = 0;
+    size_t swa_layers         = 0;
+    size_t recurrent_layers   = 0;
+    uint64_t kv_budget_bytes  = 0;
     double memory_utilization = 0.0;
     std::string diagnostics;
 };
@@ -33,6 +55,14 @@ struct PagedBlockStats {
 class PagedBlockAllocator {
 public:
     explicit PagedBlockAllocator(const PagedBlockConfig & config = PagedBlockConfig{});
+    PagedBlockAllocator(
+        const ModelCapabilityDescriptor & desc,
+        uint32_t            n_ctx,
+        const std::string & kv_type_k = "turbo4",
+        const std::string & kv_type_v = "turbo4",
+        size_t              tokens_per_block = 16,
+        uint64_t            max_kv_budget_bytes = 0
+    );
 
     // Reset allocator and free all physical blocks
     void reset();

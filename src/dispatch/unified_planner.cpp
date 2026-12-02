@@ -1,4 +1,5 @@
 #include "unified_planner.hpp"
+#include "model_descriptor.hpp"
 
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
@@ -28,25 +29,6 @@
 
 namespace sandwich {
 namespace dispatch {
-
-namespace {
-
-int64_t get_kv_i64(const struct gguf_context * ctx, int64_t key_id) {
-    if (key_id < 0) return 0;
-    switch (gguf_get_kv_type(ctx, key_id)) {
-        case GGUF_TYPE_UINT32: return (int64_t) gguf_get_val_u32(ctx, key_id);
-        case GGUF_TYPE_INT32:  return (int64_t) gguf_get_val_i32(ctx, key_id);
-        case GGUF_TYPE_UINT64: return (int64_t) gguf_get_val_u64(ctx, key_id);
-        case GGUF_TYPE_INT64:  return gguf_get_val_i64(ctx, key_id);
-        case GGUF_TYPE_UINT16: return (int64_t) gguf_get_val_u16(ctx, key_id);
-        case GGUF_TYPE_INT16:  return (int64_t) gguf_get_val_i16(ctx, key_id);
-        case GGUF_TYPE_UINT8:  return (int64_t) gguf_get_val_u8(ctx, key_id);
-        case GGUF_TYPE_INT8:   return (int64_t) gguf_get_val_i8(ctx, key_id);
-        default: return 0;
-    }
-}
-
-} // anonymous namespace
 
 void detect_pcore_ids(std::vector<int> & out_pcores) {
     out_pcores.clear();
@@ -98,44 +80,9 @@ void detect_pcore_ids(std::vector<int> & out_pcores) {
 
 namespace {
 
-static uint64_t compute_gguf_vocab_hash(gguf_context * ctx, int64_t tok_id) {
-    if (!ctx || tok_id < 0 || gguf_get_kv_type(ctx, tok_id) != GGUF_TYPE_ARRAY) {
-        return 0;
-    }
-    const size_t n = gguf_get_arr_n(ctx, tok_id);
-    if (n == 0 || gguf_get_arr_type(ctx, tok_id) != GGUF_TYPE_STRING) {
-        return 0;
-    }
-    uint64_t h = 14695981039346656037ULL ^ (uint64_t) n;
-    auto mix = [&](const char * s) {
-        if (!s) return;
-        for (const unsigned char * p = (const unsigned char *) s; *p; ++p) {
-            h ^= *p;
-            h *= 1099511628211ULL;
-        }
-        h ^= 0xff;
-        h *= 1099511628211ULL;
-    };
-    const size_t head_n = std::min<size_t>(n, 512);
-    for (size_t i = 0; i < head_n; ++i) {
-        mix(gguf_get_arr_str(ctx, tok_id, i));
-    }
-    if (n > 512) {
-        const size_t tail_beg = std::max<size_t>(512, n - 64);
-        for (size_t i = tail_beg; i < n; ++i) {
-            mix(gguf_get_arr_str(ctx, tok_id, i));
-        }
-    }
-    return h;
-}
-
 std::string find_compatible_drafter(
     const std::string & model_path,
-    const std::string & target_arch,
-    size_t target_vocab_size,
-    size_t target_embd,
-    const std::string & target_tok_model,
-    uint64_t target_tok_hash = 0) {
+    const ModelCapabilityDescriptor & target_desc) {
 
     namespace fs = std::filesystem;
     std::error_code ec;
@@ -199,16 +146,6 @@ std::string find_compatible_drafter(
             fs::path p = entry.path();
             if (p.extension() != ".gguf") continue;
 
-            std::string fname = p.filename().string();
-            std::string lower_f = fname;
-            std::transform(lower_f.begin(), lower_f.end(), lower_f.begin(), ::tolower);
-
-            if (lower_f.find("mmproj") != std::string::npos ||
-                lower_f.find("embed")  != std::string::npos ||
-                lower_f.find("imatrix") != std::string::npos) {
-                continue;
-            }
-
             std::string full_path = p.string();
             if (full_path == model_path) continue;
 
@@ -217,58 +154,36 @@ std::string find_compatible_drafter(
                 continue;
             }
 
-            struct gguf_init_params gparams = { true, nullptr };
-            gguf_context_ptr cand_ctx(gguf_init_from_file(full_path.c_str(), gparams));
-            if (!cand_ctx) continue;
-
-            int64_t cand_arch_id = gguf_find_key(cand_ctx.get(), "general.architecture");
-            std::string cand_arch = (cand_arch_id >= 0 && gguf_get_kv_type(cand_ctx.get(), cand_arch_id) == GGUF_TYPE_STRING)
-                                    ? gguf_get_val_str(cand_ctx.get(), cand_arch_id)
-                                    : "";
-            if (cand_arch.empty()) continue;
-
-            bool arch_match = (cand_arch == target_arch);
-            if (!arch_match) {
-                if (target_arch.find("qwen") != std::string::npos && cand_arch.find("qwen") != std::string::npos) arch_match = true;
-                else if (target_arch.find("llama") != std::string::npos && cand_arch.find("llama") != std::string::npos) arch_match = true;
-                else if (target_arch.find("gemma") != std::string::npos && cand_arch.find("gemma") != std::string::npos) arch_match = true;
-                else if (target_arch.find("lfm2") != std::string::npos && cand_arch.find("lfm2") != std::string::npos) arch_match = true;
-                else if (cand_arch.find("dflash") != std::string::npos) arch_match = true;
-                else if (cand_arch.find("assistant") != std::string::npos) arch_match = true;
-            }
-            if (!arch_match) continue;
-
-            if (cand_arch == "assistant" || cand_arch == "dflash") {
-                std::string key_embd = cand_arch + ".embedding_length";
-                int64_t cand_embd_id = gguf_find_key(cand_ctx.get(), key_embd.c_str());
-                if (cand_embd_id >= 0 && target_embd > 0) {
-                    size_t cand_embd = (size_t) get_kv_i64(cand_ctx.get(), cand_embd_id);
-                    if (cand_embd != target_embd) {
-                        continue;
-                    }
-                }
-            }
-
-            int64_t cand_tok_id = gguf_find_key(cand_ctx.get(), "tokenizer.ggml.tokens");
-            size_t cand_vocab = (cand_tok_id >= 0) ? gguf_get_arr_n(cand_ctx.get(), cand_tok_id) : 0;
-            if (cand_vocab != target_vocab_size || cand_vocab == 0) {
+            const ModelCapabilityDescriptor cand = ModelCapabilityDescriptor::from_gguf(full_path);
+            if (!cand.valid || cand.unknown_architecture || !cand.causal_attn || cand.total_layers == 0) {
                 continue;
             }
-            if (target_tok_hash != 0) {
-                const uint64_t cand_tok_hash = compute_gguf_vocab_hash(cand_ctx.get(), cand_tok_id);
-                if (cand_tok_hash != 0 && cand_tok_hash != target_tok_hash) {
-                    continue;
-                }
+
+            // Compatibility via descriptor properties: explicit drafter/shared-KV metadata, same architecture,
+            // or compact causal model sharing tokenizer model + vocab.
+            const bool same_arch = (cand.architecture == target_desc.architecture);
+            const bool compat_candidate = cand.is_drafter || same_arch ||
+                (!target_desc.tokenizer_model.empty() &&
+                 cand.tokenizer_model == target_desc.tokenizer_model &&
+                 cand.total_layers <= 16);
+            if (!compat_candidate) {
+                continue;
             }
 
-            if (!target_tok_model.empty()) {
-                int64_t cand_tmod_id = gguf_find_key(cand_ctx.get(), "tokenizer.ggml.model");
-                if (cand_tmod_id >= 0 && gguf_get_kv_type(cand_ctx.get(), cand_tmod_id) == GGUF_TYPE_STRING) {
-                    std::string cand_tok_model = gguf_get_val_str(cand_ctx.get(), cand_tmod_id);
-                    if (cand_tok_model != target_tok_model) {
-                        continue;
-                    }
-                }
+            if (cand.is_drafter && cand.embedding_length > 0 && target_desc.embedding_length > 0 &&
+                cand.embedding_length != target_desc.embedding_length) {
+                continue;
+            }
+
+            if (cand.vocab_size == 0 || cand.vocab_size != target_desc.vocab_size) {
+                continue;
+            }
+            if (target_desc.vocab_hash != 0 && cand.vocab_hash != 0 && cand.vocab_hash != target_desc.vocab_hash) {
+                continue;
+            }
+            if (!target_desc.tokenizer_model.empty() && !cand.tokenizer_model.empty() &&
+                cand.tokenizer_model != target_desc.tokenizer_model) {
+                continue;
             }
 
             if (fsize < best_size) {
@@ -282,25 +197,20 @@ std::string find_compatible_drafter(
 }
 
 int32_t calculate_optimal_layers(
-    const struct gguf_context * ctx,
+    const ModelCapabilityDescriptor & desc,
     uint64_t file_bytes,
-    const std::string & arch,
     int64_t vram_budget_mb) {
 
-    std::string key_block_count = arch + ".block_count";
-    int64_t block_id = gguf_find_key(ctx, key_block_count.c_str());
-    int64_t total_blocks = (block_id >= 0) ? get_kv_i64(ctx, block_id) : 0;
-    if (total_blocks <= 0 || file_bytes == 0) {
-        return 18;
+    const int64_t total_blocks = static_cast<int64_t>(desc.total_layers);
+    if (desc.unknown_architecture || total_blocks <= 0 || file_bytes == 0) {
+        return 0; // Conservative fallback on unknown geometry
     }
 
     // VRAM_RESERVE_MB (351) and kv_turbo4_mb are already subtracted from vram_budget_mb;
     // account only for compute scratch (~200 MiB) + GPU-resident output/norm head (capped at 200 MiB).
     int64_t base_overhead_mb = 200;
-    int64_t tokens_id = gguf_find_key(ctx, "tokenizer.ggml.tokens");
-    int64_t vocab_size = (tokens_id >= 0) ? (int64_t) gguf_get_arr_n(ctx, tokens_id) : 0;
-    int64_t embd_id = gguf_find_key(ctx, (arch + ".embedding_length").c_str());
-    int64_t embedding_length = (embd_id >= 0) ? get_kv_i64(ctx, embd_id) : 0;
+    const int64_t vocab_size = static_cast<int64_t>(desc.vocab_size);
+    const int64_t embedding_length = static_cast<int64_t>(desc.embedding_length);
 
     if (vocab_size > 0 && embedding_length > 0) {
         int64_t embd_mb = (vocab_size * embedding_length * 6ULL) / (10ULL * 1024ULL * 1024ULL);
@@ -313,7 +223,7 @@ int32_t calculate_optimal_layers(
     if (usable_weight_mb <= 0) usable_weight_mb = 1000;
 
     uint64_t approx_layer_bytes = file_bytes / (uint64_t) (total_blocks + 1);
-    if (approx_layer_bytes == 0) return 18;
+    if (approx_layer_bytes == 0) return 0;
 
     int64_t allowed_layers = (int64_t) (((uint64_t) usable_weight_mb * 1024ULL * 1024ULL) / approx_layer_bytes);
     if (allowed_layers >= total_blocks) {
@@ -350,63 +260,17 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
         ? (int32_t) plan.p_core_ids.size()
         : req.n_threads;
 
-    // 2. Topology metadata
-    int64_t key_expert_count = gguf_find_key(gguf_ctx.get(), "general.expert_count");
-    if (key_expert_count >= 0) {
-        plan.expert_count = get_kv_i64(gguf_ctx.get(), key_expert_count);
-    }
-
-    int64_t arch_id = gguf_find_key(gguf_ctx.get(), "general.architecture");
-    if (arch_id >= 0 && gguf_get_kv_type(gguf_ctx.get(), arch_id) == GGUF_TYPE_STRING) {
-        plan.model_arch = gguf_get_val_str(gguf_ctx.get(), arch_id);
-    }
-
-    if (plan.expert_count == 0 && !plan.model_arch.empty() && plan.model_arch != "unknown") {
-        int64_t key_exp = gguf_find_key(gguf_ctx.get(), (plan.model_arch + ".expert_count").c_str());
-        if (key_exp >= 0) {
-            plan.expert_count = get_kv_i64(gguf_ctx.get(), key_exp);
-        }
-        if (plan.expert_count == 0) {
-            int64_t key_used = gguf_find_key(gguf_ctx.get(), (plan.model_arch + ".expert_used_count").c_str());
-            if (key_used >= 0) {
-                plan.expert_count = get_kv_i64(gguf_ctx.get(), key_used);
-            }
-        }
-    }
-
-    uint64_t target_tok_hash = 0;
-    int64_t tokens_id = gguf_find_key(gguf_ctx.get(), "tokenizer.ggml.tokens");
-    if (tokens_id >= 0) {
-        plan.vocab_size = gguf_get_arr_n(gguf_ctx.get(), tokens_id);
-        target_tok_hash = compute_gguf_vocab_hash(gguf_ctx.get(), tokens_id);
-    }
-
-    if (!plan.model_arch.empty() && plan.model_arch != "unknown") {
-        int64_t embd_id = gguf_find_key(gguf_ctx.get(), (plan.model_arch + ".embedding_length").c_str());
-        if (embd_id >= 0) {
-            plan.embedding_length = (size_t) get_kv_i64(gguf_ctx.get(), embd_id);
-        }
-    }
-
-    std::string tok_model;
-    int64_t tok_model_id = gguf_find_key(gguf_ctx.get(), "tokenizer.ggml.model");
-    if (tok_model_id >= 0 && gguf_get_kv_type(gguf_ctx.get(), tok_model_id) == GGUF_TYPE_STRING) {
-        tok_model = gguf_get_val_str(gguf_ctx.get(), tok_model_id);
-    }
-
-    plan.is_moe = (plan.expert_count > 0);
-    plan.is_fine_grained = plan.is_moe && (
-        plan.expert_count >= 256 ||
-        plan.model_arch == "qwen3next" ||
-        plan.model_arch == "deepseek2" ||
-        plan.model_arch == "deepseek3"
-    );
-    plan.is_mla = (
-        plan.model_arch == "deepseek2" ||
-        plan.model_arch == "deepseek"  ||
-        plan.model_arch == "deepseek3" ||
-        plan.model_arch == "deepseek4"
-    );
+    // 2. Model Capability Descriptor (derived from GGUF KV + per-layer tensor inventory, no_alloc = true)
+    const ModelCapabilityDescriptor desc = ModelCapabilityDescriptor::from_gguf_context(gguf_ctx.get(), req.model.path);
+    plan.model_arch       = desc.architecture;
+    plan.expert_count     = desc.max_routed_experts > 0
+        ? static_cast<int64_t>(desc.max_routed_experts)
+        : static_cast<int64_t>(desc.max_active_experts);
+    plan.vocab_size       = desc.vocab_size;
+    plan.embedding_length = desc.embedding_length;
+    plan.is_moe           = desc.is_moe;
+    plan.is_fine_grained  = desc.is_fine_grained_moe;
+    plan.is_mla           = desc.is_mla;
 
     // 3. GPU VRAM discovery & dynamic ceiling: min(DGPU_VRAM_CEILING_MB=7800, free_mib - VRAM_RESERVE_MB=351)
     size_t gpu_free_vram_b  = 0;
@@ -456,47 +320,26 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
     plan.vram_runtime_available_mb = runtime_available_mb;
     plan.safe_vram_cap_mb          = safe_vram_cap_mb;
 
-    // 4. Layer / attention / shard size metadata (authoritative multi-shard sum!)
-    int64_t block_id = gguf_find_key(gguf_ctx.get(), (plan.model_arch + ".block_count").c_str());
-    int64_t total_blocks = (block_id >= 0) ? get_kv_i64(gguf_ctx.get(), block_id) : 0;
-    plan.total_layers = (int) total_blocks;
+    // 4. Per-layer capability, KV budget, and shard size metadata from descriptor
+    const int64_t total_blocks = static_cast<int64_t>(desc.total_layers);
+    plan.total_layers  = static_cast<int>(desc.total_layers);
+    plan.head_count_kv = static_cast<int64_t>(desc.max_head_count_kv);
+    plan.head_dim      = static_cast<int64_t>(std::max(desc.max_head_dim_k, desc.max_head_dim_v));
 
-    int64_t hkv_id = gguf_find_key(gguf_ctx.get(), (plan.model_arch + ".attention.head_count_kv").c_str());
-    if (hkv_id >= 0) {
-        plan.head_count_kv = get_kv_i64(gguf_ctx.get(), hkv_id);
-    } else {
-        int64_t h_id = gguf_find_key(gguf_ctx.get(), (plan.model_arch + ".attention.head_count").c_str());
-        if (h_id >= 0) plan.head_count_kv = get_kv_i64(gguf_ctx.get(), h_id);
-    }
-    if (plan.head_count_kv <= 0) plan.head_count_kv = 8;
-
-    int64_t klen_id = gguf_find_key(gguf_ctx.get(), (plan.model_arch + ".attention.key_length").c_str());
-    if (klen_id >= 0) {
-        plan.head_dim = get_kv_i64(gguf_ctx.get(), klen_id);
-    } else {
-        int64_t h_id = gguf_find_key(gguf_ctx.get(), (plan.model_arch + ".attention.head_count").c_str());
-        int64_t head_count = (h_id >= 0) ? get_kv_i64(gguf_ctx.get(), h_id) : 0;
-        if (head_count > 0 && plan.embedding_length > 0) {
-            plan.head_dim = (int64_t) (plan.embedding_length / (size_t) head_count);
-        } else {
-            plan.head_dim = 128;
-        }
-    }
-
-    plan.total_model_bytes = sandwich_total_model_file_bytes(req.model, gguf_ctx.get());
+    const uint64_t explicit_shard_bytes = sandwich_total_model_file_bytes(req.model, gguf_ctx.get());
+    plan.total_model_bytes = (explicit_shard_bytes > desc.total_model_bytes) ? explicit_shard_bytes : desc.total_model_bytes;
     plan.model_total_mb    = plan.total_model_bytes / (1024ULL * 1024ULL);
     const uint64_t approx_layer_bytes = (total_blocks > 0 && plan.total_model_bytes > 0)
         ? (plan.total_model_bytes / (uint64_t) (total_blocks + 1))
         : 0;
 
     plan.n_ctx_eval = (req.n_ctx > 0) ? req.n_ctx : 4096;
-    const uint64_t kv_elems_per_token = 2ULL * (uint64_t) (total_blocks > 0 ? total_blocks : 32) * (uint64_t) plan.head_count_kv * (uint64_t) plan.head_dim;
-    const int64_t kv_turbo4_mb = (int64_t) ((uint64_t) (kv_elems_per_token * (double) plan.n_ctx_eval * 0.5) / (1024ULL * 1024ULL));
+    const uint64_t kv_turbo4_bytes = desc.kv_budget_bytes(
+        static_cast<uint32_t>(plan.n_ctx_eval), GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0,
+        512, 1, 0, false, true, false, true);
+    const int64_t kv_turbo4_mb = static_cast<int64_t>(kv_turbo4_bytes / (1024ULL * 1024ULL));
 
-    int64_t ctx_id = gguf_find_key(gguf_ctx.get(), (plan.model_arch + ".context_length").c_str());
-    if (ctx_id >= 0) {
-        plan.n_ctx_train = get_kv_i64(gguf_ctx.get(), ctx_id);
-    }
+    plan.n_ctx_train = static_cast<int64_t>(desc.n_ctx_train);
 
     // Never silently force Q2_K down-quantization
     plan.jit_down_quant = req.jit_down_quant;
@@ -639,12 +482,11 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
         }
 
         if (plan.drafter_path.empty() && !req.explicit_non_model_spec) {
-            plan.drafter_path = find_compatible_drafter(req.model.path, plan.model_arch, plan.vocab_size, plan.embedding_length, tok_model, target_tok_hash);
+            plan.drafter_path = find_compatible_drafter(req.model.path, desc);
         }
         if (!plan.drafter_path.empty()) {
-            std::string dl = plan.drafter_path;
-            std::transform(dl.begin(), dl.end(), dl.begin(), ::tolower);
-            const bool is_mtp = (dl.find("mtp") != std::string::npos);
+            const ModelCapabilityDescriptor draft_desc = ModelCapabilityDescriptor::from_gguf(plan.drafter_path);
+            const bool is_mtp = (draft_desc.n_layer_nextn > 0);
             plan.spec_type          = "draft";
             plan.spec_n_max         = is_mtp ? 1 : 6;
             plan.spec_p_min         = 0.75f;
@@ -659,23 +501,23 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
         plan.moe_prefetch_threads = 0;
 
         if (plan.drafter_path.empty() && !req.explicit_non_model_spec) {
-            plan.drafter_path = find_compatible_drafter(req.model.path, plan.model_arch, plan.vocab_size, plan.embedding_length, tok_model, target_tok_hash);
+            plan.drafter_path = find_compatible_drafter(req.model.path, desc);
         }
 
         if (!plan.drafter_path.empty()) {
-            std::string dl = plan.drafter_path;
-            std::transform(dl.begin(), dl.end(), dl.begin(), ::tolower);
-            const bool is_assistant = (dl.find("assistant") != std::string::npos || dl.find("0.8b") != std::string::npos || dl.find("1b") != std::string::npos);
-            const bool is_dflash    = (dl.find("dflash") != std::string::npos || dl.find("mtp") != std::string::npos);
+            const ModelCapabilityDescriptor draft_desc = ModelCapabilityDescriptor::from_gguf(plan.drafter_path);
+            const bool is_dflash    = (draft_desc.architecture == "dflash");
+            const bool is_mtp       = (draft_desc.n_layer_nextn > 0);
+            const bool is_assistant = draft_desc.drafter_shares_kv || (draft_desc.valid && !is_dflash && !is_mtp);
 
-            std::error_code d_ec;
-            const size_t drafter_bytes = std::filesystem::file_size(plan.drafter_path, d_ec);
-            const int64_t drafter_mb   = (!d_ec) ? (int64_t) (drafter_bytes / (1024ULL * 1024ULL)) : 600;
+            const int64_t drafter_mb = (draft_desc.total_model_bytes > 0)
+                ? static_cast<int64_t>(draft_desc.total_model_bytes / (1024ULL * 1024ULL))
+                : 600;
             const int64_t drafter_headroom_mb = drafter_mb + (is_dflash ? 650 : (is_assistant ? 350 : 450));
             const int64_t main_budget_mb = std::max<int64_t>(0, safe_vram_cap_mb - drafter_headroom_mb - kv_turbo4_mb);
 
             const int32_t opt_layers = (main_budget_mb > 500)
-                ? calculate_optimal_layers(gguf_ctx.get(), plan.total_model_bytes, plan.model_arch, main_budget_mb)
+                ? calculate_optimal_layers(desc, plan.total_model_bytes, main_budget_mb)
                 : 0;
             const int32_t target_gpu_layers = resolve_dense_offload(opt_layers);
             const bool predict_asymmetric_split = (target_gpu_layers == 0);
@@ -722,7 +564,7 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
         } else {
             const int64_t uncapped_budget_mb = std::max<int64_t>(0, safe_vram_cap_mb - kv_turbo4_mb);
             const int32_t opt_layers = (uncapped_budget_mb > 500)
-                ? calculate_optimal_layers(gguf_ctx.get(), plan.total_model_bytes, plan.model_arch, uncapped_budget_mb)
+                ? calculate_optimal_layers(desc, plan.total_model_bytes, uncapped_budget_mb)
                 : 0;
             const int32_t target_gpu_layers = resolve_dense_offload(opt_layers);
             const bool push_to_ram = (target_gpu_layers == 0);

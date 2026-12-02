@@ -7,8 +7,71 @@
 namespace sandwich {
 namespace dispatch {
 
+PagedBlockConfig PagedBlockConfig::from_descriptor(
+    const ModelCapabilityDescriptor & desc,
+    uint32_t            n_ctx,
+    const std::string & kv_type_k,
+    const std::string & kv_type_v,
+    size_t              tokens_per_block,
+    uint64_t            max_kv_budget_bytes
+) {
+    PagedBlockConfig cfg;
+    cfg.tokens_per_block = std::max<size_t>(1, tokens_per_block);
+
+    if (!desc.valid || desc.unknown_architecture || desc.trunk_layers == 0) {
+        cfg.total_blocks = 0;
+        return cfg;
+    }
+
+    cfg.full_kv_layers   = desc.count_layers(LayerAttentionKind::FULL_KV);
+    cfg.swa_layers       = desc.count_layers(LayerAttentionKind::SLIDING_WINDOW);
+    cfg.recurrent_layers = desc.count_layers(LayerAttentionKind::RECURRENT_STATE);
+    cfg.effective_window = desc.effective_kv_window();
+
+    const size_t paged_layers = cfg.full_kv_layers + cfg.swa_layers;
+    if (paged_layers == 0) {
+        // Pure recurrent/SSM model: fixed recurrent states, zero paged KV blocks needed
+        cfg.kv_budget_bytes = desc.kv_budget_bytes(n_ctx, kv_type_k, kv_type_v);
+        cfg.total_blocks    = 0;
+        return cfg;
+    }
+
+    const uint32_t eff_ctx = (n_ctx > 0) ? n_ctx : desc.n_ctx_train;
+    const uint64_t model_kv_bytes = desc.kv_budget_bytes(eff_ctx, kv_type_k, kv_type_v);
+    cfg.kv_budget_bytes = (max_kv_budget_bytes > 0)
+        ? std::min(model_kv_bytes, max_kv_budget_bytes)
+        : model_kv_bytes;
+
+    // Exclude SWA window tail if purely SWA; otherwise full context capacity bounded by effective window
+    const uint32_t addressable_tokens = (cfg.full_kv_layers == 0 && cfg.effective_window > 0)
+        ? std::min<uint32_t>(eff_ctx > 0 ? eff_ctx : cfg.effective_window, cfg.effective_window)
+        : eff_ctx;
+
+    if (addressable_tokens > 0 && cfg.kv_budget_bytes > 0) {
+        const size_t max_tokens_by_ctx = addressable_tokens;
+        const size_t ctx_blocks = (max_tokens_by_ctx + cfg.tokens_per_block - 1) / cfg.tokens_per_block;
+        cfg.bytes_per_block = std::max<uint64_t>(1, model_kv_bytes / std::max<size_t>(1, ctx_blocks));
+        cfg.total_blocks = std::max<size_t>(1, static_cast<size_t>(cfg.kv_budget_bytes / cfg.bytes_per_block));
+    } else {
+        cfg.total_blocks = 0;
+    }
+
+    return cfg;
+}
+
 PagedBlockAllocator::PagedBlockAllocator(const PagedBlockConfig & config)
     : m_config(config) {
+    reset();
+}
+
+PagedBlockAllocator::PagedBlockAllocator(
+    const ModelCapabilityDescriptor & desc,
+    uint32_t            n_ctx,
+    const std::string & kv_type_k,
+    const std::string & kv_type_v,
+    size_t              tokens_per_block,
+    uint64_t            max_kv_budget_bytes
+) : m_config(PagedBlockConfig::from_descriptor(desc, n_ctx, kv_type_k, kv_type_v, tokens_per_block, max_kv_budget_bytes)) {
     reset();
 }
 
@@ -143,6 +206,10 @@ PagedBlockStats PagedBlockAllocator::get_stats() const {
     st.free_blocks      = m_free_list.size();
     st.allocated_blocks = (st.total_blocks > st.free_blocks) ? (st.total_blocks - st.free_blocks) : 0;
     st.active_sequences = m_block_tables.size();
+    st.full_kv_layers   = m_config.full_kv_layers;
+    st.swa_layers       = m_config.swa_layers;
+    st.recurrent_layers = m_config.recurrent_layers;
+    st.kv_budget_bytes  = m_config.kv_budget_bytes;
 
     size_t shared = 0;
     for (int32_t count : m_ref_counts) {
