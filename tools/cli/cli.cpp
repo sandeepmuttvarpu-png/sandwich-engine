@@ -64,7 +64,33 @@ int llama_cli(int argc, char ** argv) {
 
     cli_context ctx_cli(params);
 
-    if (!ctx_cli.init()) {
+    const bool init_ok = ctx_cli.init();
+#ifdef GGML_USE_CUDA
+    size_t   post_load_free_b  = 0;
+    size_t   post_load_total_b = 0;
+    uint64_t post_load_alloc_b = ggml_backend_cuda_get_cur_allocated_bytes(0);
+    if (init_ok && ggml_backend_cuda_get_device_count() > 0) {
+        ggml_backend_cuda_get_device_memory(0, &post_load_free_b, &post_load_total_b);
+    }
+#endif
+    auto print_peak_vram_once = [&]() {
+#ifdef GGML_USE_CUDA
+        const uint64_t peak_b      = ggml_backend_cuda_get_peak_allocated_bytes(0);
+        const uint64_t cur_b       = ggml_backend_cuda_get_cur_allocated_bytes(0);
+        const uint64_t post_used_b = (post_load_total_b > post_load_free_b) ? (post_load_total_b - post_load_free_b) : 0;
+        if (peak_b > 0 || post_used_b > 0) {
+            fprintf(stderr,
+                    "[PEAK_VRAM] device=0 allocator_peak=%llu B (%.2f MiB) allocator_post_load=%llu B (%.2f MiB) allocator_exit=%llu B (%.2f MiB) post_load_cudaMemGetInfo_used=%llu B (%.2f MiB)\n",
+                    (unsigned long long) peak_b, peak_b / (1024.0 * 1024.0),
+                    (unsigned long long) post_load_alloc_b, post_load_alloc_b / (1024.0 * 1024.0),
+                    (unsigned long long) cur_b, cur_b / (1024.0 * 1024.0),
+                    (unsigned long long) post_used_b, post_used_b / (1024.0 * 1024.0));
+        }
+#endif
+    };
+
+    if (!init_ok) {
+        print_peak_vram_once();
         return 1;
     }
 
@@ -79,5 +105,6 @@ int llama_cli(int argc, char ** argv) {
                 (long)ggml_backend_sched_get_realloc_count(),
                 (double)ggml_backend_sched_get_realloc_total_us() / 1000.0);
     }
+    print_peak_vram_once();
     return res;
 }

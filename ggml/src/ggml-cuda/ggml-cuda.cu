@@ -191,6 +191,43 @@ static int ggml_cuda_op_offload_min_batch() {
     return min_batch;
 }
 
+static std::atomic<uint64_t> g_cuda_cur_allocated_bytes[GGML_CUDA_MAX_DEVICES];
+static std::atomic<uint64_t> g_cuda_peak_allocated_bytes[GGML_CUDA_MAX_DEVICES];
+
+void ggml_cuda_track_alloc(int device, size_t size);
+void ggml_cuda_track_free(int device, size_t size);
+
+void ggml_cuda_track_alloc(int device, size_t size) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || size == 0) {
+        return;
+    }
+    const uint64_t cur = g_cuda_cur_allocated_bytes[device].fetch_add(size, std::memory_order_relaxed) + size;
+    uint64_t prev = g_cuda_peak_allocated_bytes[device].load(std::memory_order_relaxed);
+    while (cur > prev && !g_cuda_peak_allocated_bytes[device].compare_exchange_weak(prev, cur, std::memory_order_relaxed)) {
+    }
+}
+
+void ggml_cuda_track_free(int device, size_t size) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || size == 0) {
+        return;
+    }
+    g_cuda_cur_allocated_bytes[device].fetch_sub(size, std::memory_order_relaxed);
+}
+
+uint64_t ggml_backend_cuda_get_peak_allocated_bytes(int device) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return 0;
+    }
+    return g_cuda_peak_allocated_bytes[device].load(std::memory_order_relaxed);
+}
+
+uint64_t ggml_backend_cuda_get_cur_allocated_bytes(int device) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return 0;
+    }
+    return g_cuda_cur_allocated_bytes[device].load(std::memory_order_relaxed);
+}
+
 static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
     ggml_cuda_set_device(device);
     cudaError_t err;
@@ -476,6 +513,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
             ggml_cuda_buffer & b = buffer_pool[i];
             if (b.ptr != nullptr) {
                 CUDA_CHECK(cudaFree(b.ptr));
+                ggml_cuda_track_free(device, b.size);
                 pool_size -= b.size;
                 b.ptr  = nullptr;
                 b.size = 0;
@@ -556,6 +594,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         CUDA_CHECK(err);
         *actual_size = look_ahead_size;
         pool_size += look_ahead_size;
+        ggml_cuda_track_alloc(device, look_ahead_size);
 #ifdef DEBUG_CUDA_MALLOC
         GGML_LOG_INFO("%s[%d]: %d buffers, max_size = %u MB, pool_size = %u MB, requested %u MB\n", __func__, device, nnz,
                            (uint32_t)(max_size / 1024 / 1024), (uint32_t)(pool_size / 1024 / 1024), (uint32_t)(size / 1024 / 1024));
@@ -575,6 +614,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         GGML_LOG_DEBUG(GGML_CUDA_NAME " buffer pool full, increase MAX_CUDA_BUFFERS\n");
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaFree(ptr));
+        ggml_cuda_track_free(device, size);
         pool_size -= size;
         invalidate_cuda_graphs();
     }
@@ -612,6 +652,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
             CU_CHECK(cuMemUnmap(pool_addr, pool_size));
 #endif
             CU_CHECK(cuMemAddressFree(pool_addr, CUDA_POOL_VMM_MAX_SIZE));
+            ggml_cuda_track_free(device, pool_size);
         }
     }
 
@@ -699,6 +740,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
 
             // add to the pool
             pool_size += reserve_size;
+            ggml_cuda_track_alloc(device, reserve_size);
 
             //printf("cuda pool[%d]: size increased to %llu MB (reserved %llu MB)\n",
             //       device, (unsigned long long) (pool_size/1024/1024),
@@ -766,6 +808,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
             }
             if (cublas_workspaces[i][j] != nullptr) {
                 CUDA_CHECK(cudaFree(cublas_workspaces[i][j]));
+                ggml_cuda_track_free(i, cublas_workspace_sizes[i]);
             }
         }
     }
@@ -777,15 +820,17 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 struct ggml_backend_cuda_buffer_context {
     int device;
     void * dev_ptr = nullptr;
+    size_t size = 0;
     std::string name;
 
-    ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
-        device(device), dev_ptr(dev_ptr),
+    ggml_backend_cuda_buffer_context(int device, void * dev_ptr, size_t size) :
+        device(device), dev_ptr(dev_ptr), size(size),
         name(GGML_CUDA_NAME + std::to_string(device)) {
     }
 
     ~ggml_backend_cuda_buffer_context() {
         CUDA_CHECK(cudaFree(dev_ptr));
+        ggml_cuda_track_free(device, size);
     }
 };
 
@@ -1042,7 +1087,8 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
         return nullptr;
     }
 
-    ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(buft_ctx->device, dev_ptr);
+    ggml_cuda_track_alloc(buft_ctx->device, size);
+    ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(buft_ctx->device, dev_ptr, size);
 
     return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
 }

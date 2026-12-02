@@ -2,6 +2,7 @@
 
 #include "ggml.h"
 #include "ggml-backend.h"
+#include <stdint.h>
 
 #ifdef  __cplusplus
 extern "C" {
@@ -43,6 +44,10 @@ GGML_BACKEND_API void ggml_backend_cuda_unregister_host_buffer(void * buffer);
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cuda_reg(void);
 
 GGML_BACKEND_API int64_t ggml_backend_cuda_fattn_native_count(void);
+
+// Internal per-device VRAM allocator high-water mark and live allocated bytes (zero-overhead accounting).
+GGML_BACKEND_API uint64_t ggml_backend_cuda_get_peak_allocated_bytes(int device);
+GGML_BACKEND_API uint64_t ggml_backend_cuda_get_cur_allocated_bytes(int device);
 
 #ifdef  __cplusplus
 }
