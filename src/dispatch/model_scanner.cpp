@@ -63,6 +63,9 @@ std::string ModelCatalog::to_json() const {
         item["is_drafter"]          = m.is_drafter;
         item["drafter_target"]      = m.drafter_target;
         item["last_modified_epoch"] = m.last_modified_epoch;
+        if (m.descriptor.valid) {
+            item["descriptor"] = json::parse(m.descriptor.to_json());
+        }
         return item;
     };
 
@@ -97,18 +100,21 @@ ModelCatalog ModelCatalog::from_json(const std::string & json_str) {
             m.file_path           = item.value("file_path", "");
             m.filename            = item.value("filename", "");
             m.display_name        = item.value("display_name", "");
-            m.architecture        = item.value("architecture", "unknown");
-            m.quantization        = item.value("quantization", "Q4_K_M");
+            m.architecture        = item.value("architecture", "UNKNOWN");
+            m.quantization        = item.value("quantization", "UNKNOWN");
             m.size_bytes          = item.value("size_bytes", 0ULL);
             m.size_gb             = item.value("size_gb", 0.0);
-            m.total_layers        = item.value("total_layers", 32);
+            m.total_layers        = item.value("total_layers", 0);
             m.expert_count        = item.value("expert_count", 0);
             m.active_experts      = item.value("active_experts", 0);
-            m.context_length      = item.value("context_length", 4096);
+            m.context_length      = item.value("context_length", 0);
             m.is_moe              = item.value("is_moe", false);
             m.is_drafter          = item.value("is_drafter", false);
             m.drafter_target      = item.value("drafter_target", "");
             m.last_modified_epoch = item.value("last_modified_epoch", 0LL);
+            if (item.contains("descriptor") && item["descriptor"].is_object()) {
+                m.descriptor = ModelCapabilityDescriptor::from_json(item["descriptor"].dump());
+            }
             return m;
         };
 
@@ -143,117 +149,46 @@ std::vector<std::string> ModelScanner::get_default_scan_paths() {
     return paths;
 }
 
-void ModelScanner::parse_heuristics_from_filename(const std::string & filename, ModelMetadata & meta) {
-    std::string lower = filename;
-    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
-
-    // Quantization tags
-    if (lower.find("iq3_xxs") != std::string::npos) meta.quantization = "IQ3_XXS";
-    else if (lower.find("iq3_s") != std::string::npos) meta.quantization = "IQ3_S";
-    else if (lower.find("iq2_xxs") != std::string::npos) meta.quantization = "IQ2_XXS";
-    else if (lower.find("q4_k_m") != std::string::npos) meta.quantization = "Q4_K_M";
-    else if (lower.find("q4_0") != std::string::npos) meta.quantization = "Q4_0";
-    else if (lower.find("q8_0") != std::string::npos) meta.quantization = "Q8_0";
-    else if (lower.find("q5_k_m") != std::string::npos) meta.quantization = "Q5_K_M";
-    else if (lower.find("f16") != std::string::npos) meta.quantization = "F16";
-
-    // MoE Detection
-    if (lower.find("moe") != std::string::npos || lower.find("a3b") != std::string::npos || lower.find("flash-next") != std::string::npos) {
-        meta.is_moe = true;
-        if (lower.find("a3b") != std::string::npos) {
-            meta.expert_count = 128;
-            meta.active_experts = 8;
-        } else if (lower.find("flash-next") != std::string::npos || lower.find("125b") != std::string::npos) {
-            meta.expert_count = 128;
-            meta.active_experts = 8;
-        }
+static std::string strip_gguf_display_suffix(const std::string & filename) {
+    std::string out = filename;
+    if (out.size() > 5 && out.substr(out.size() - 5) == ".gguf") {
+        out = out.substr(0, out.size() - 5);
     }
-
-    // Drafter / Speculative head detection
-    if (lower.find("dflash") != std::string::npos || lower.find("mtp") != std::string::npos ||
-        lower.find("drafter") != std::string::npos || lower.find("eagle") != std::string::npos) {
-        meta.is_drafter = true;
-        if (lower.find("qwen3.6-35b") != std::string::npos || lower.find("35b") != std::string::npos) {
-            meta.drafter_target = "Qwen3.6-35B-A3B";
-        } else if (lower.find("qwen3.8") != std::string::npos || lower.find("flash-next") != std::string::npos) {
-            meta.drafter_target = "Qwen3.8-Flash-Next";
-        }
-    }
-
-    // Architecture family
-    if (lower.find("qwen") != std::string::npos) meta.architecture = "qwen2moe";
-    else if (lower.find("llama") != std::string::npos) meta.architecture = "llama";
-    else if (lower.find("deepseek") != std::string::npos) meta.architecture = "deepseek2";
-    else if (lower.find("gemma") != std::string::npos) meta.architecture = "gemma";
-    else if (lower.find("mistral") != std::string::npos) meta.architecture = "mistral";
-
-    // Display Name Clean-up
-    meta.display_name = filename;
-    // Strip shard suffixes like -00001-of-00002.gguf or .gguf
-    if (meta.display_name.size() > 5 && meta.display_name.substr(meta.display_name.size() - 5) == ".gguf") {
-        meta.display_name = meta.display_name.substr(0, meta.display_name.size() - 5);
-    }
+    return out;
 }
 
 bool ModelScanner::inspect_gguf_file(const std::string & file_path, ModelMetadata & out_meta) {
     std::error_code ec;
-    uintmax_t single_sz = fs::file_size(file_path, ec);
-    if (ec || single_sz < 1024) {
+    const uintmax_t single_sz = fs::file_size(file_path, ec);
+    if (ec || single_sz < 64) {
         return false;
     }
 
-    const uint64_t sz = sandwich_total_gguf_file_bytes(file_path);
-    out_meta.file_path = file_path;
-    out_meta.filename  = fs::path(file_path).filename().string();
-    out_meta.size_bytes = sz > 0 ? sz : (uint64_t) single_sz;
-    out_meta.size_gb    = static_cast<double>(out_meta.size_bytes) / (1024.0 * 1024.0 * 1024.0);
+    const ModelCapabilityDescriptor desc = ModelCapabilityDescriptor::from_gguf(file_path);
+    if (!desc.valid) {
+        return false;
+    }
 
-    auto ftime = fs::last_write_time(file_path, ec);
+    out_meta = ModelMetadata{};
+    out_meta.descriptor     = desc;
+    out_meta.file_path      = file_path;
+    out_meta.filename       = fs::path(file_path).filename().string();
+    out_meta.display_name   = strip_gguf_display_suffix(out_meta.filename);
+    out_meta.architecture   = desc.architecture;
+    out_meta.quantization   = desc.primary_quant;
+    out_meta.size_bytes     = desc.total_model_bytes > 0 ? desc.total_model_bytes : static_cast<uint64_t>(single_sz);
+    out_meta.size_gb        = static_cast<double>(out_meta.size_bytes) / (1024.0 * 1024.0 * 1024.0);
+    out_meta.total_layers   = static_cast<int>(desc.total_layers);
+    out_meta.expert_count   = static_cast<int>(desc.max_routed_experts);
+    out_meta.active_experts = static_cast<int>(desc.max_active_experts);
+    out_meta.context_length = static_cast<int>(desc.n_ctx_train);
+    out_meta.is_moe         = desc.is_moe;
+    out_meta.is_drafter     = desc.is_drafter;
+    out_meta.drafter_target = "";
+
+    const auto ftime = fs::last_write_time(file_path, ec);
     if (!ec) {
-        // Convert file_time_type to epoch
         out_meta.last_modified_epoch = std::chrono::duration_cast<std::chrono::seconds>(ftime.time_since_epoch()).count();
-    }
-
-    // Binary read GGUF header
-    std::ifstream file(file_path, std::ios::binary);
-    if (!file.is_open()) {
-        parse_heuristics_from_filename(out_meta.filename, out_meta);
-        // If file is tiny (< 50 MB) and not explicitly marked as a drafter, filter out test vocabularies
-    if (out_meta.size_bytes < 50 * 1024 * 1024 && !out_meta.is_drafter) {
-        return false;
-    }
-
-    return true;
-    }
-
-    char magic[5] = {0};
-    file.read(magic, 4);
-    if (std::string(magic, 4) != "GGUF") {
-        // Not a standard GGUF header
-        return false;
-    }
-
-    uint32_t version = 0;
-    file.read(reinterpret_cast<char *>(&version), sizeof(version));
-
-    uint64_t tensor_count = 0;
-    uint64_t kv_count = 0;
-    file.read(reinterpret_cast<char *>(&tensor_count), sizeof(tensor_count));
-    file.read(reinterpret_cast<char *>(&kv_count), sizeof(kv_count));
-
-    // Apply baseline heuristics first
-    parse_heuristics_from_filename(out_meta.filename, out_meta);
-
-    // If small (< 3.0 GB) and filename hints, flag as drafter
-    if (out_meta.size_gb < 3.5 && (out_meta.filename.find("DFlash") != std::string::npos ||
-                                  out_meta.filename.find("mtp") != std::string::npos ||
-                                  out_meta.filename.find("draft") != std::string::npos)) {
-        out_meta.is_drafter = true;
-    }
-
-    // If file is tiny (< 50 MB) and not explicitly marked as a drafter, filter out test vocabularies
-    if (out_meta.size_bytes < 50 * 1024 * 1024 && !out_meta.is_drafter) {
-        return false;
     }
 
     return true;
@@ -292,6 +227,10 @@ ModelCatalog ModelScanner::run_full_scan(const std::vector<std::string> & custom
 
                 ModelMetadata meta;
                 if (inspect_gguf_file(full_path, meta)) {
+                    // Filter out tiny tokenizer/vocabulary test GGUFs from directory catalog scans
+                    if (meta.size_bytes < 50ULL * 1024 * 1024 && !meta.is_drafter) {
+                        continue;
+                    }
                     if (meta.is_drafter) {
                         cat.drafters.push_back(meta);
                     } else {

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "model_descriptor.hpp"
+
 #include <string>
 #include <vector>
 #include <cstdint>
@@ -13,18 +15,19 @@ struct ModelMetadata {
     std::string file_path;
     std::string filename;
     std::string display_name;
-    std::string architecture        = "unknown";
-    std::string quantization        = "Q4_K_M";
+    std::string architecture        = "UNKNOWN";
+    std::string quantization        = "UNKNOWN";
     uint64_t    size_bytes          = 0;
     double      size_gb             = 0.0;
-    int         total_layers        = 32;
+    int         total_layers        = 0;
     int         expert_count        = 0;
     int         active_experts      = 0;
-    int         context_length      = 4096;
+    int         context_length      = 0;
     bool        is_moe              = false;
     bool        is_drafter          = false;
     std::string drafter_target      = "";
     int64_t     last_modified_epoch = 0;
+    ModelCapabilityDescriptor descriptor;
 };
 
 struct ModelCatalog {
@@ -49,12 +52,11 @@ public:
     // Performs full directory scan and updates ~/.config/sandwich/model_cache.json
     static ModelCatalog run_full_scan(const std::vector<std::string> & custom_paths = {});
 
-    // Inspects a single GGUF file header and extracts metadata
+    // Inspects a single GGUF file header + tensor inventory via ModelCapabilityDescriptor
     static bool inspect_gguf_file(const std::string & file_path, ModelMetadata & out_meta);
 
 private:
     static std::vector<std::string> get_default_scan_paths();
-    static void parse_heuristics_from_filename(const std::string & filename, ModelMetadata & meta);
 };
 
 } // namespace dispatch

@@ -11,6 +11,7 @@
 #include "arg.h"
 #include "unified_planner.hpp"
 #include "model_descriptor.hpp"
+#include "model_scanner.hpp"
 #include "sandwich-peer.hpp"
 #include "router.hpp"
 #include "../src/llama-ext.h"
@@ -1856,6 +1857,45 @@ static void test_model_capability_descriptor_and_kv_parity() {
         SANDWICH_TEST_CHECK(desc.n_ctx_train == 0);
         SANDWICH_TEST_CHECK(desc.primary_quant == "UNKNOWN");
         SANDWICH_TEST_CHECK(desc.kv_budget_bytes(4096, GGML_TYPE_F16, GGML_TYPE_F16) == 0);
+
+        // ModelScanner must derive from descriptor and NEVER guess from misleading filename substrings
+        const fs::path misleading_unknown = tmp_dir / "Qwen3.6-35B-A3B-IQ3_XXS-DFlash.gguf";
+        SANDWICH_TEST_CHECK(gguf_write_to_file(g.get(), misleading_unknown.c_str(), /*only_meta=*/true));
+        sandwich::dispatch::ModelMetadata scanned_unknown;
+        SANDWICH_TEST_CHECK(sandwich::dispatch::ModelScanner::inspect_gguf_file(misleading_unknown.string(), scanned_unknown));
+        SANDWICH_TEST_CHECK(scanned_unknown.architecture == "UNKNOWN");
+        SANDWICH_TEST_CHECK(scanned_unknown.quantization == "UNKNOWN");
+        SANDWICH_TEST_CHECK(scanned_unknown.total_layers == 0);
+        SANDWICH_TEST_CHECK(scanned_unknown.context_length == 0);
+        SANDWICH_TEST_CHECK(!scanned_unknown.is_moe);
+        SANDWICH_TEST_CHECK(!scanned_unknown.is_drafter);
+
+        // Non-GGUF file must be rejected cleanly
+        const fs::path junk_file = tmp_dir / "not-a-model.gguf";
+        {
+            std::ofstream jf(junk_file, std::ios::binary);
+            std::string junk(256, 'S');
+            jf.write(junk.data(), (std::streamsize) junk.size());
+        }
+        sandwich::dispatch::ModelMetadata scanned_junk;
+        SANDWICH_TEST_CHECK(!sandwich::dispatch::ModelScanner::inspect_gguf_file(junk_file.string(), scanned_junk));
+    }
+
+    // 8. ModelScanner on a real GGUF fixture with misleading filename gets actual Flint metadata
+    {
+        const fs::path flint_path = tmp_dir / "fixture_flint_513.gguf";
+        const fs::path aliased_flint = tmp_dir / "llama-7b-Q4_K_M-misnamed.gguf";
+        fs::copy_file(flint_path, aliased_flint, fs::copy_options::overwrite_existing);
+        sandwich::dispatch::ModelMetadata meta;
+        SANDWICH_TEST_CHECK(sandwich::dispatch::ModelScanner::inspect_gguf_file(aliased_flint.string(), meta));
+        SANDWICH_TEST_CHECK(meta.architecture == "flint");
+        SANDWICH_TEST_CHECK(meta.total_layers == 4);
+        SANDWICH_TEST_CHECK(meta.expert_count == 8);
+        SANDWICH_TEST_CHECK(meta.active_experts == 2);
+        SANDWICH_TEST_CHECK(meta.is_moe);
+        SANDWICH_TEST_CHECK(meta.quantization == "IQ3_XXS");
+        SANDWICH_TEST_CHECK(meta.context_length == 262144);
+        SANDWICH_TEST_CHECK(meta.descriptor.valid && !meta.descriptor.unknown_architecture);
     }
 
     fs::remove_all(tmp_dir, ec);
