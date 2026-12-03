@@ -115,6 +115,10 @@ add_library(${TARGET}
     subproc.h
     ../src/dispatch/model_descriptor.cpp
     ../src/dispatch/model_descriptor.hpp
+    ../src/dispatch/runtime_memory_cache.cpp
+    ../src/dispatch/runtime_memory_cache.hpp
+    ../src/dispatch/roofline_predictor.cpp
+    ../src/dispatch/roofline_predictor.hpp
     ../src/dispatch/unified_planner.cpp
     ../src/dispatch/unified_planner.hpp
     trie.cpp

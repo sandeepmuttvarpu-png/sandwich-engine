@@ -36,6 +36,9 @@ public:
     // Runs standalone hardware profiling and prints diagnostic JSON
     static int run_standalone_profiling(bool force);
 
+    // Runs standalone machine roofline micro-benchmark (~2s) and updates cache
+    static int run_standalone_rebench(bool force);
+
     // Runs standalone model scan and prints discovery table
     static int run_standalone_scan(const std::vector<std::string> & paths);
 

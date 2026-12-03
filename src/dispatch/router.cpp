@@ -1,5 +1,6 @@
 #include "router.hpp"
 #include "hardware_profiler.hpp"
+#include "roofline_bench.hpp"
 #include "model_scanner.hpp"
 #include "ram_estimator.hpp"
 #include "autotune.hpp"
@@ -283,6 +284,7 @@ void Router::print_help(const char * progname) {
 
     std::cout << "\033[1mAUTO-DISPATCH & PROFILING COMMANDS:\033[0m\n";
     std::cout << "  --tune, --profile           Run hardware profiling and display JSON diagnostics\n";
+    std::cout << "  --rebench                   Force re-run of ~2s empirical hardware roofline benchmark\n";
     std::cout << "  --scan-models               Force rescan of local GGUF models into cache\n";
     std::cout << "  --autotune                  Benchmark FlashAttention kernels and cache >2σ winners\n";
     std::cout << "  --autotune-disable          Disable kernel autotuning cache lookup & storage\n";
@@ -309,6 +311,20 @@ int Router::run_standalone_profiling(bool force) {
     HardwareProfile p = HardwareProfiler::run_profiling(force);
     std::cout << p.to_json() << std::endl;
     std::cout << "\n\033[38;2;34;197;94m✔ Hardware profile stored at " << HardwareProfiler::get_profile_path() << "\033[0m\n";
+    return 0;
+}
+
+int Router::run_standalone_rebench(bool force) {
+    std::cout << "\033[1;38;2;78;201;176mRunning Sandwich Host Roofline Micro-Benchmark...\033[0m\n";
+    const HostRooflineProfile p = HostRooflineBench::load_or_run(force);
+    std::cout << p.to_json() << std::endl;
+    if (!p.valid()) {
+        std::cerr << "\033[31m✘ Host roofline benchmark produced invalid results.\033[0m\n";
+        return 1;
+    }
+    std::cout << "\n\033[38;2;34;197;94m✔ Host roofline cached at "
+              << HostRooflineProfile::default_cache_path()
+              << " (" << std::fixed << std::setprecision(1) << p.benchmark_duration_ms << " ms)\033[0m\n";
     return 0;
 }
 
@@ -455,6 +471,11 @@ int Router::route(int argc, char ** argv) {
     // Case 1: Standalone Profiler flag
     if (argc >= 2 && (std::strcmp(argv[1], "--tune") == 0 || std::strcmp(argv[1], "--profile") == 0)) {
         return run_standalone_profiling(true);
+    }
+
+    // Case 1b: Standalone Host Roofline Micro-Benchmark flag
+    if (argc >= 2 && std::strcmp(argv[1], "--rebench") == 0) {
+        return run_standalone_rebench(true);
     }
 
     // Case 2: Standalone Autotuner flag

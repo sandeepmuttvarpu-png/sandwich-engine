@@ -15,6 +15,9 @@
 #include "sandwich-peer.hpp"
 #include "router.hpp"
 #include "autotune.hpp"
+#include "roofline_predictor.hpp"
+#include "roofline_bench.hpp"
+#include "runtime_memory_cache.hpp"
 #include "../src/llama-ext.h"
 #include "llama-cpp.h"
 #include "ggml-cpp.h"
@@ -2190,6 +2193,257 @@ static void test_autotune_array_heads_across_five_archs() {
     printf("  [PASS] test_autotune_array_heads_across_five_archs\n");
 }
 
+static void test_host_roofline_profile_json_roundtrip_and_invalidation() {
+    printf("[test_host_roofline_profile_json_roundtrip_and_invalidation] Starting...\n");
+    namespace fs = std::filesystem;
+
+    std::error_code ec;
+    const fs::path tmp_dir = fs::temp_directory_path() / ("sandwich_roofline_json_" + std::to_string((int) getpid()));
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir);
+    const fs::path cache_file = tmp_dir / "host_roofline.json";
+
+    sandwich::dispatch::HostRooflineProfile p;
+    p.timestamp               = "2026-12-02T16:00:00";
+    p.key.gpu_name            = "NVIDIA GeForce RTX 5050 Laptop GPU";
+    p.key.cuda_driver_version = 13000;
+    p.key.cuda_runtime_version = 13000;
+    p.key.cpu_model           = "13th Gen Intel(R) Core(TM) i7-13620H";
+    p.key.ram_total_mb        = 23683;
+    p.key.storage_path        = "/home/sandeep/.config/sandwich";
+
+    p.vram_bw_gbps             = 198.4;
+    p.host_ddr5_bw_gbps        = 49.2;
+    p.thp_scatter              = {31.5, 118.2, 165.4};
+    p.mmap_hot_scatter         = {18.7, 195.0, 290.1};
+    p.nvme_cold_scatter        = {3.85, 880.5, 1420.0};
+    p.h2d_dma_gbps             = 21.4;
+    p.h2d_launch_overhead_us   = 7.25;
+    p.cuda_context_overhead_mb = 118.5;
+    p.nvme_backend             = "io_uring";
+    p.benchmark_duration_ms    = 940.2;
+
+    const std::string encoded = p.to_json();
+    const auto decoded = sandwich::dispatch::HostRooflineProfile::from_json(encoded);
+    SANDWICH_TEST_CHECK(decoded.has_value());
+    SANDWICH_TEST_CHECK(decoded->key == p.key);
+    SANDWICH_TEST_CHECK(std::abs(decoded->vram_bw_gbps - p.vram_bw_gbps) < 1e-6);
+    SANDWICH_TEST_CHECK(std::abs(decoded->host_ddr5_bw_gbps - p.host_ddr5_bw_gbps) < 1e-6);
+    SANDWICH_TEST_CHECK(decoded->thp_scatter == p.thp_scatter);
+    SANDWICH_TEST_CHECK(decoded->mmap_hot_scatter == p.mmap_hot_scatter);
+    SANDWICH_TEST_CHECK(decoded->nvme_cold_scatter == p.nvme_cold_scatter);
+    SANDWICH_TEST_CHECK(std::abs(decoded->h2d_dma_gbps - p.h2d_dma_gbps) < 1e-6);
+    SANDWICH_TEST_CHECK(std::abs(decoded->h2d_launch_overhead_us - p.h2d_launch_overhead_us) < 1e-6);
+    SANDWICH_TEST_CHECK(std::abs(decoded->cuda_context_overhead_mb - p.cuda_context_overhead_mb) < 1e-6);
+    SANDWICH_TEST_CHECK(decoded->nvme_backend == "io_uring");
+
+    SANDWICH_TEST_CHECK(p.save(cache_file.string()));
+    const auto hit = sandwich::dispatch::HostRooflineProfile::load_if_matches(p.key, cache_file.string());
+    SANDWICH_TEST_CHECK(hit.has_value());
+
+    // Changing any cache key field must invalidate lookup
+    auto miss_gpu = p.key; miss_gpu.gpu_name = "Other GPU";
+    SANDWICH_TEST_CHECK(!sandwich::dispatch::HostRooflineProfile::load_if_matches(miss_gpu, cache_file.string()).has_value());
+    auto miss_cuda = p.key; miss_cuda.cuda_driver_version = 12040;
+    SANDWICH_TEST_CHECK(!sandwich::dispatch::HostRooflineProfile::load_if_matches(miss_cuda, cache_file.string()).has_value());
+    auto miss_cpu = p.key; miss_cpu.cpu_model = "Other CPU";
+    SANDWICH_TEST_CHECK(!sandwich::dispatch::HostRooflineProfile::load_if_matches(miss_cpu, cache_file.string()).has_value());
+    auto miss_ram = p.key; miss_ram.ram_total_mb = 32768;
+    SANDWICH_TEST_CHECK(!sandwich::dispatch::HostRooflineProfile::load_if_matches(miss_ram, cache_file.string()).has_value());
+    auto miss_stor = p.key; miss_stor.storage_path = "/mnt/other";
+    SANDWICH_TEST_CHECK(!sandwich::dispatch::HostRooflineProfile::load_if_matches(miss_stor, cache_file.string()).has_value());
+
+    fs::remove_all(tmp_dir, ec);
+    printf("  [PASS] test_host_roofline_profile_json_roundtrip_and_invalidation\n");
+}
+
+static void test_runtime_memory_cache_roundtrip_miss_and_ngl_divergence() {
+    printf("[test_runtime_memory_cache_roundtrip_miss_and_ngl_divergence] Starting...\n");
+    namespace fs = std::filesystem;
+
+    struct EnvGuard {
+        std::string name;
+        std::string prev;
+        bool had_prev = false;
+        EnvGuard(const char * n, const char * val) : name(n) {
+            if (const char * p = std::getenv(n)) {
+                had_prev = true;
+                prev = p;
+            }
+            setenv(n, val, 1);
+        }
+        ~EnvGuard() {
+            if (had_prev) {
+                setenv(name.c_str(), prev.c_str(), 1);
+            } else {
+                unsetenv(name.c_str());
+            }
+        }
+    };
+
+    std::error_code ec;
+    const fs::path tmp_dir = fs::temp_directory_path() / ("sandwich_rtmem_" + std::to_string((int) getpid()));
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir);
+    const fs::path cache_file = tmp_dir / "runtime_memory_cache.json";
+    EnvGuard cache_env("SANDWICH_RUNTIME_MEM_CACHE", cache_file.c_str());
+
+    auto make_synth_dense_gguf = [&](const std::string & fname) -> fs::path {
+        const fs::path p = tmp_dir / fname;
+        struct gguf_context * g = gguf_init_empty();
+        SANDWICH_TEST_CHECK(g != nullptr);
+        gguf_set_val_str(g, "general.architecture", "qwen35");
+        gguf_set_val_u32(g, "qwen35.block_count", 65);
+        gguf_set_val_u32(g, "qwen35.nextn_predict_layers", 1);
+        gguf_set_val_u32(g, "qwen35.context_length", 262144);
+        gguf_set_val_u32(g, "qwen35.embedding_length", 5120);
+        gguf_set_val_u32(g, "qwen35.attention.head_count", 24);
+        gguf_set_val_u32(g, "qwen35.attention.head_count_kv", 4);
+        gguf_set_val_u32(g, "qwen35.attention.key_length", 256);
+        gguf_set_val_u32(g, "qwen35.attention.value_length", 256);
+        gguf_set_val_u32(g, "qwen35.ssm.conv_kernel", 4);
+        gguf_set_val_u32(g, "qwen35.ssm.state_size", 128);
+        gguf_set_val_u32(g, "qwen35.ssm.group_count", 16);
+        gguf_set_val_u32(g, "qwen35.ssm.inner_size", 6144);
+        gguf_set_val_u32(g, "qwen35.full_attention_interval", 4);
+        gguf_set_val_str(g, "tokenizer.ggml.model", "gpt2");
+        const char * toks[2] = { "<unk>", "<s>" };
+        gguf_set_arr_str(g, "tokenizer.ggml.tokens", toks, 2);
+        SANDWICH_TEST_CHECK(gguf_write_to_file(g, p.c_str(), true));
+        gguf_free(g);
+        fs::resize_file(p, 65ULL * 146ULL * 1024ULL * 1024ULL);
+        return p;
+    };
+
+    const fs::path model_a = make_synth_dense_gguf("model_a.gguf");
+    const fs::path model_b = make_synth_dense_gguf("model_b.gguf");
+
+    sandwich::dispatch::DispatchRequest req_a;
+    req_a.model.path               = model_a.string();
+    req_a.n_ctx                    = 4096;
+    req_a.n_ubatch                 = 512;
+    req_a.explicit_non_model_spec  = true;
+    req_a.override_total_vram_mb   = 7767;
+    req_a.override_free_vram_mb    = 7765; // safe_vram_cap_mb = 7414
+
+    sandwich::dispatch::DispatchRequest req_b = req_a;
+    req_b.model.path               = model_b.string();
+
+    // 1. Cold miss must use provisional cold-start fallback constants (220 / 112)
+    const auto plan_cold_a = sandwich::dispatch::plan_auto_dispatch(req_a);
+    SANDWICH_TEST_CHECK(plan_cold_a.valid);
+    SANDWICH_TEST_CHECK(!plan_cold_a.used_runtime_mem_cache);
+    SANDWICH_TEST_CHECK(plan_cold_a.projected_compute_vmm_mb ==
+                        sandwich::dispatch::PROJECTED_COMPUTE_LOAD_MB +
+                        sandwich::dispatch::PROJECTED_COMPUTE_LAZY_VMM_MB);
+    SANDWICH_TEST_CHECK(plan_cold_a.projected_driver_overhead_mb ==
+                        sandwich::dispatch::PROJECTED_DRIVER_OVERHEAD_MB);
+
+    // 2. JSON round-trip and persistence for two models with distinct runtime memory observations
+    sandwich::dispatch::RuntimeMemoryEntry entry_a;
+    entry_a.key.model_fingerprint = sandwich::dispatch::compute_model_file_fingerprint(model_a.string());
+    entry_a.key.n_ctx             = 4096;
+    entry_a.key.n_ubatch          = 512;
+    entry_a.key.kv_type_k         = "turbo4";
+    entry_a.key.kv_type_v         = "turbo4";
+    entry_a.lazy_vmm_commit_mb    = 10.0;
+    entry_a.driver_overhead_mb    = 140.57;
+    entry_a.alloc_post_load_mb    = 7228.55;
+    entry_a.alloc_peak_mb         = 7238.55;
+    entry_a.driver_post_load_mb   = 7369.12;
+
+    const auto entry_rt = sandwich::dispatch::RuntimeMemoryCache::entry_from_json(
+        sandwich::dispatch::RuntimeMemoryCache::entry_to_json(entry_a));
+    SANDWICH_TEST_CHECK(entry_rt.has_value());
+    SANDWICH_TEST_CHECK(entry_rt->key.canonical_key_string() == entry_a.key.canonical_key_string());
+    SANDWICH_TEST_CHECK(std::abs(entry_rt->lazy_vmm_commit_mb - 10.0) < 1e-6);
+    SANDWICH_TEST_CHECK(std::abs(entry_rt->driver_overhead_mb - 140.57) < 1e-6);
+
+    sandwich::dispatch::RuntimeMemoryEntry entry_b = entry_a;
+    entry_b.key.model_fingerprint = sandwich::dispatch::compute_model_file_fingerprint(model_b.string());
+    entry_b.lazy_vmm_commit_mb    = 220.0;
+    entry_b.driver_overhead_mb    = 113.27;
+
+    SANDWICH_TEST_CHECK(sandwich::dispatch::RuntimeMemoryCache::upsert(entry_a));
+    SANDWICH_TEST_CHECK(sandwich::dispatch::RuntimeMemoryCache::upsert(entry_b));
+
+    const auto plan_warm_a = sandwich::dispatch::plan_auto_dispatch(req_a);
+    const auto plan_warm_b = sandwich::dispatch::plan_auto_dispatch(req_b);
+    SANDWICH_TEST_CHECK(plan_warm_a.valid && plan_warm_a.used_runtime_mem_cache);
+    SANDWICH_TEST_CHECK(plan_warm_b.valid && plan_warm_b.used_runtime_mem_cache);
+
+    // Model A (+10 / ceil(140.57)=141) vs Model B (+220 / ceil(113.27)=114) must diverge in budget & -ngl
+    SANDWICH_TEST_CHECK(plan_warm_a.projected_compute_vmm_mb == sandwich::dispatch::PROJECTED_COMPUTE_LOAD_MB + 10);
+    SANDWICH_TEST_CHECK(plan_warm_a.projected_driver_overhead_mb == 141);
+    SANDWICH_TEST_CHECK(plan_warm_b.projected_compute_vmm_mb == sandwich::dispatch::PROJECTED_COMPUTE_LOAD_MB + 220);
+    SANDWICH_TEST_CHECK(plan_warm_b.projected_driver_overhead_mb == 114);
+    SANDWICH_TEST_CHECK(plan_warm_a.gpu_layers > plan_warm_b.gpu_layers);
+
+    fs::remove_all(tmp_dir, ec);
+    printf("  [PASS] test_runtime_memory_cache_roundtrip_miss_and_ngl_divergence (warm_a ngl=%d, warm_b ngl=%d)\n",
+           plan_warm_a.gpu_layers, plan_warm_b.gpu_layers);
+}
+
+static void test_roofline_predictor_pure_and_monotone() {
+    printf("[test_roofline_predictor_pure_and_monotone] Starting...\n");
+
+    sandwich::dispatch::HostRooflineProfile hw;
+    hw.key.gpu_name            = "Test GPU";
+    hw.key.cpu_model           = "Test CPU";
+    hw.key.ram_total_mb        = 32768;
+    hw.key.storage_path        = "/tmp";
+    hw.vram_bw_gbps            = 250.0;
+    hw.host_ddr5_bw_gbps       = 35.0;
+    hw.thp_scatter             = {30.0, 120.0, 160.0};
+    hw.mmap_hot_scatter        = {28.0, 130.0, 175.0};
+    hw.nvme_cold_scatter       = {2.5, 1200.0, 2200.0};
+    hw.h2d_dma_gbps            = 26.0;
+    hw.h2d_launch_overhead_us  = 2.0;
+
+    sandwich::dispatch::ModelCapabilityDescriptor desc;
+    desc.valid                    = true;
+    desc.architecture             = "llama";
+    desc.total_layers             = 16;
+    desc.trunk_layers             = 16;
+    desc.embedding_length         = 4096;
+    desc.vocab_size               = 32000;
+    desc.quant.attention          = "Q4_0";
+    desc.quant.output             = "Q6_K";
+    desc.total_global_weight_bytes = 256ULL * 1024ULL * 1024ULL;
+    for (uint32_t i = 0; i < desc.total_layers; ++i) {
+        sandwich::dispatch::LayerCapability L;
+        L.layer_idx         = i;
+        L.attn_kind         = sandwich::dispatch::LayerAttentionKind::FULL_KV;
+        L.ffn_kind          = sandwich::dispatch::LayerFfnKind::DENSE;
+        L.n_head            = 32;
+        L.n_head_kv         = 8;
+        L.head_dim_k        = 128;
+        L.head_dim_v        = 128;
+        L.attn_weight_bytes = 64ULL * 1024ULL * 1024ULL;
+        L.dense_ffn_bytes   = 192ULL * 1024ULL * 1024ULL;
+        desc.layers.push_back(L);
+    }
+
+    sandwich::dispatch::TieringPlan plan_low;
+    plan_low.gpu_layers = 4;
+    plan_low.n_ctx_eval = 4096;
+    plan_low.kv_type_k  = "turbo4";
+    plan_low.kv_type_v  = "turbo4";
+
+    sandwich::dispatch::TieringPlan plan_high = plan_low;
+    plan_high.gpu_layers = 12;
+
+    const auto pred_low  = sandwich::dispatch::predict_decode_tps(desc, hw, plan_low, 256);
+    const auto pred_high = sandwich::dispatch::predict_decode_tps(desc, hw, plan_high, 256);
+    SANDWICH_TEST_CHECK(pred_low.valid && pred_high.valid);
+    SANDWICH_TEST_CHECK(pred_low.predicted_tps > 0.0 && pred_high.predicted_tps > pred_low.predicted_tps);
+    SANDWICH_TEST_CHECK(pred_low.cpu_weight_bytes > pred_high.cpu_weight_bytes);
+    SANDWICH_TEST_CHECK(pred_high.gpu_weight_bytes > pred_low.gpu_weight_bytes);
+
+    printf("  [PASS] test_roofline_predictor_pure_and_monotone (ngl=4 -> %.2f t/s, ngl=12 -> %.2f t/s)\n",
+           pred_low.predicted_tps, pred_high.predicted_tps);
+}
+
 int main() {
     printf("=== Running sandwich.cpp Dispatch Subsystem Unit Tests ===\n");
     test_ram_estimator();
@@ -2214,6 +2468,9 @@ int main() {
     test_model_capability_descriptor_and_kv_parity();
     test_lazy_vmm_compute_and_driver_ceiling_budget();
     test_autotune_array_heads_across_five_archs();
+    test_host_roofline_profile_json_roundtrip_and_invalidation();
+    test_runtime_memory_cache_roundtrip_miss_and_ngl_divergence();
+    test_roofline_predictor_pure_and_monotone();
     printf("=== All Sandwich Dispatch Tests Passed Successfully! ===\n");
     return 0;
 }

@@ -13,11 +13,13 @@ struct ModelCapabilityDescriptor;
 // Invariant Constants
 constexpr uint64_t DGPU_VRAM_CEILING_MB  = 7800; // Single dGPU VRAM ceiling (351 MiB reserve below 8,151 MiB physical; compositor runs on iGPU)
 constexpr uint64_t VRAM_RESERVE_MB       = 351;  // Runtime reserve subtracted from cudaMemGetInfo free VRAM
-// Measured Qwen3.8-27B compute + lazy VMM pool commit (221 MiB load + 220 MiB lazy VMM commit across first eval = 441 MiB peak)
-// and CUDA driver context overhead (~112 MiB above internal allocator occupancy measured via single post-load cudaMemGetInfo).
+// PROVISIONAL COLD-START FALLBACKS (measured on Qwen3.8-27B only; Gemma-4-31B
+// counter-values are +10.00 MiB lazy VMM commit and 140.57 MiB driver overhead).
+// Phase 2 replaces these with per-model cached runtime memory measurements when
+// available; these constants apply ONLY on cache miss.
 constexpr int64_t  PROJECTED_COMPUTE_LOAD_MB     = 221;
-constexpr int64_t  PROJECTED_COMPUTE_LAZY_VMM_MB = 220;
-constexpr int64_t  PROJECTED_DRIVER_OVERHEAD_MB  = 112;
+constexpr int64_t  PROJECTED_COMPUTE_LAZY_VMM_MB = 220; // PROVISIONAL COLD-START FALLBACK (Qwen3.8-27B: +220 MiB; Gemma-4-31B: +10.00 MiB)
+constexpr int64_t  PROJECTED_DRIVER_OVERHEAD_MB  = 112; // PROVISIONAL COLD-START FALLBACK (Qwen3.8-27B: 112 MiB; Gemma-4-31B: 140.57 MiB)
 constexpr double   RAM_RULE_42_RATIO     = 0.70; // Hard invariant: Technique #42 (70% Max Host RAM = 16,552 MB)
 constexpr uint64_t HOST_RAM_CEILING_MB   = 16552;
 constexpr uint64_t HOST_RAM_RESERVE_MB   = 2048; // OS/desktop reserve subtracted from /proc/meminfo MemAvailable
@@ -135,6 +137,8 @@ struct TieringPlan {
     int64_t     projected_compute_vmm_mb     = 0;
     int64_t     projected_driver_overhead_mb = 0;
     int64_t     projected_driver_vram_mb     = 0;
+    bool        used_runtime_mem_cache       = false;
+    std::string runtime_mem_cache_key;
     int32_t     threads                  = 0;
     std::vector<int> p_core_ids;
     bool        use_split_kv             = false;

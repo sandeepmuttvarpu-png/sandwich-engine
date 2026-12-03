@@ -1,6 +1,7 @@
 #include "arg.h"
 #include "common.h"
 #include "log.h"
+#include "runtime_memory_cache.hpp"
 
 #include "cli-context.h"
 
@@ -106,5 +107,25 @@ int llama_cli(int argc, char ** argv) {
                 (double)ggml_backend_sched_get_realloc_total_us() / 1000.0);
     }
     print_peak_vram_once();
+#ifdef GGML_USE_CUDA
+    if (init_ok && res == 0 && !cli_context::interrupted().load() && !params.model.path.empty()) {
+        const uint64_t peak_b      = ggml_backend_cuda_get_peak_allocated_bytes(0);
+        const uint64_t post_used_b = (post_load_total_b > post_load_free_b) ? (post_load_total_b - post_load_free_b) : 0;
+        if (post_load_alloc_b > 0 && peak_b >= post_load_alloc_b && post_used_b >= post_load_alloc_b) {
+            sandwich::dispatch::RuntimeMemoryEntry mem_entry;
+            mem_entry.key.model_fingerprint = sandwich::dispatch::compute_model_file_fingerprint(params.model.path);
+            mem_entry.key.n_ctx             = (params.n_ctx > 0) ? params.n_ctx : 4096;
+            mem_entry.key.n_ubatch          = (params.n_ubatch > 0) ? params.n_ubatch : 512;
+            mem_entry.key.kv_type_k         = sandwich::dispatch::canonical_kv_type_name(params.cache_type_k);
+            mem_entry.key.kv_type_v         = sandwich::dispatch::canonical_kv_type_name(params.cache_type_v);
+            mem_entry.lazy_vmm_commit_mb    = static_cast<double>(peak_b - post_load_alloc_b) / (1024.0 * 1024.0);
+            mem_entry.driver_overhead_mb    = static_cast<double>(post_used_b - post_load_alloc_b) / (1024.0 * 1024.0);
+            mem_entry.alloc_post_load_mb    = static_cast<double>(post_load_alloc_b) / (1024.0 * 1024.0);
+            mem_entry.alloc_peak_mb         = static_cast<double>(peak_b) / (1024.0 * 1024.0);
+            mem_entry.driver_post_load_mb   = static_cast<double>(post_used_b) / (1024.0 * 1024.0);
+            (void) sandwich::dispatch::RuntimeMemoryCache::upsert(mem_entry);
+        }
+    }
+#endif
     return res;
 }

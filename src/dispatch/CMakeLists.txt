@@ -2,6 +2,7 @@ set(TARGET sandwich-dispatch)
 
 add_library(${TARGET} STATIC
     hardware_profiler.cpp
+    roofline_bench.cpp
     model_scanner.cpp
     ram_estimator.cpp
     memory_watermark.cpp
@@ -31,6 +32,16 @@ target_include_directories(${TARGET} PUBLIC
 
 if (GGML_CUDA)
     target_link_libraries(${TARGET} PUBLIC CUDA::cudart)
+endif()
+
+find_package(PkgConfig QUIET)
+if (PKG_CONFIG_FOUND)
+    pkg_check_modules(LIBURING QUIET liburing)
+    if (LIBURING_FOUND)
+        target_include_directories(${TARGET} PRIVATE ${LIBURING_INCLUDE_DIRS})
+        target_link_libraries(${TARGET} PRIVATE ${LIBURING_LIBRARIES})
+        target_compile_definitions(${TARGET} PRIVATE GGML_USE_IO_URING)
+    endif()
 endif()
 
 target_link_libraries(${TARGET} PUBLIC

@@ -1601,9 +1601,10 @@ void sandwich_auto_dispatch(common_params & params) {
 
     if (const char * _sp = std::getenv("SANDWICH_DISPATCH_PRINT")) {
         if (_sp[0] != '\0') {
-            std::fprintf(stderr, "SANDWICH_DISPATCH_PRINT total_model_bytes: %" PRIu64 " nominal_vram_ceiling_mb: %" PRId64 " effective_vram_ceiling_mb: %" PRId64 " vram_ceiling_mb: %" PRId64 " vram_runtime_available_mb: %" PRId64 " projected_driver_vram_mb: %" PRId64 " (weights=%" PRId64 " kv_dev=%" PRId64 " compute_vmm=%" PRId64 " driver=%" PRId64 ")\n",
+            std::fprintf(stderr, "SANDWICH_DISPATCH_PRINT total_model_bytes: %" PRIu64 " nominal_vram_ceiling_mb: %" PRId64 " effective_vram_ceiling_mb: %" PRId64 " vram_ceiling_mb: %" PRId64 " vram_runtime_available_mb: %" PRId64 " projected_driver_vram_mb: %" PRId64 " (weights=%" PRId64 " kv_dev=%" PRId64 " compute_vmm=%" PRId64 " driver=%" PRId64 " mem_cache=%s)\n",
                          (uint64_t) plan.total_model_bytes, (int64_t) plan.vram_ceiling_mb, (int64_t) plan.vram_runtime_available_mb, (int64_t) plan.vram_ceiling_mb, (int64_t) plan.vram_runtime_available_mb,
-                         (int64_t) plan.projected_driver_vram_mb, (int64_t) plan.projected_weights_vram_mb, (int64_t) plan.projected_device_kv_vram_mb, (int64_t) plan.projected_compute_vmm_mb, (int64_t) plan.projected_driver_overhead_mb);
+                         (int64_t) plan.projected_driver_vram_mb, (int64_t) plan.projected_weights_vram_mb, (int64_t) plan.projected_device_kv_vram_mb, (int64_t) plan.projected_compute_vmm_mb, (int64_t) plan.projected_driver_overhead_mb,
+                         plan.used_runtime_mem_cache ? "hit" : "provisional");
             std::fprintf(stderr, "SANDWICH_DISPATCH_PRINT argv: %s\n", _cmd.str().c_str());
             std::fflush(stderr);
             std::exit(0);

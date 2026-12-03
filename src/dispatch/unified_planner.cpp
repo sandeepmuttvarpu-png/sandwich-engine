@@ -1,5 +1,6 @@
 #include "unified_planner.hpp"
 #include "model_descriptor.hpp"
+#include "runtime_memory_cache.hpp"
 
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
@@ -9,6 +10,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cinttypes>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -500,10 +502,45 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
         512, 1, 0, false, true, false, true);
     const int64_t kv_turbo4_mb = bytes_to_mib_ceil(kv_turbo4_bytes);
 
+    RuntimeMemoryKey mem_key;
+    mem_key.model_fingerprint = compute_model_file_fingerprint(req.model.path);
+    mem_key.n_ctx             = plan.n_ctx_eval;
+    // Match post-dispatch params.n_ubatch: prefill_chunk_size only overrides n_ubatch when
+    // chunked prefill activates (n_ctx >= 32768, explicit --chunked-prefill, or paged MoE).
+    const bool dense_chunked_active = !desc.is_moe && (req.chunked_prefill || plan.n_ctx_eval >= 32768);
+    mem_key.n_ubatch = (dense_chunked_active && req.prefill_chunk_size > 0)
+        ? req.prefill_chunk_size
+        : ((req.n_ubatch > 0) ? req.n_ubatch : 512);
+    if (req.asym_kv_squeeze || (req.kv_is_turbo4_k && req.kv_is_turbo2_v)) {
+        mem_key.kv_type_k = "turbo4";
+        mem_key.kv_type_v = "turbo2";
+    } else if (req.sandwich_predict && plan.n_ctx_eval >= 48000) {
+        mem_key.kv_type_k = "turbo2";
+        mem_key.kv_type_v = "turbo2";
+    } else if (req.sandwich_predict && plan.n_ctx_eval >= 32768) {
+        mem_key.kv_type_k = "turbo3";
+        mem_key.kv_type_v = "turbo3";
+    } else {
+        mem_key.kv_type_k = "turbo4";
+        mem_key.kv_type_v = "turbo4";
+    }
+    plan.runtime_mem_cache_key = mem_key.canonical_key_string();
+
+    const std::optional<RuntimeMemoryEntry> cached_mem = RuntimeMemoryCache::lookup(mem_key);
+    plan.used_runtime_mem_cache = cached_mem.has_value();
+
     DriverVramBudgetParams base_budget;
-    base_budget.compute_load_mb     = (req.override_compute_load_mb >= 0) ? req.override_compute_load_mb : PROJECTED_COMPUTE_LOAD_MB;
-    base_budget.compute_lazy_vmm_mb = (req.override_compute_lazy_vmm_mb >= 0) ? req.override_compute_lazy_vmm_mb : PROJECTED_COMPUTE_LAZY_VMM_MB;
-    base_budget.driver_overhead_mb  = (req.override_driver_overhead_mb >= 0) ? req.override_driver_overhead_mb : PROJECTED_DRIVER_OVERHEAD_MB;
+    base_budget.compute_load_mb = (req.override_compute_load_mb >= 0)
+        ? req.override_compute_load_mb
+        : PROJECTED_COMPUTE_LOAD_MB;
+    base_budget.compute_lazy_vmm_mb = (req.override_compute_lazy_vmm_mb >= 0)
+        ? req.override_compute_lazy_vmm_mb
+        : (cached_mem ? static_cast<int64_t>(std::ceil(std::max(0.0, cached_mem->lazy_vmm_commit_mb)))
+                      : PROJECTED_COMPUTE_LAZY_VMM_MB);
+    base_budget.driver_overhead_mb = (req.override_driver_overhead_mb >= 0)
+        ? req.override_driver_overhead_mb
+        : (cached_mem ? static_cast<int64_t>(std::ceil(std::max(0.0, cached_mem->driver_overhead_mb)))
+                      : PROJECTED_DRIVER_OVERHEAD_MB);
 
     auto assign_projection = [&](const DriverVramProjection & proj) {
         plan.projected_weights_vram_mb    = proj.weights_mb;
