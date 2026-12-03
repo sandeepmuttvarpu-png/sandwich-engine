@@ -552,12 +552,16 @@ RooflinePrediction predict_decode_tps(
             const double full_kv_b = static_cast<double>(desc.kv_budget_bytes(
                 static_cast<uint32_t>(plan.n_ctx_eval > 0 ? plan.n_ctx_eval : 4096),
                 kv_k, kv_v, 512, 1, 0, false, plan.flash_attn, false, true));
+            const int64_t base_ctx_mb = (hw.cuda_context_overhead_mb > 0.0)
+                ? static_cast<int64_t>(std::llround(hw.cuda_context_overhead_mb))
+                : BASE_CUDA_CONTEXT_OVERHEAD_MB;
+            const int64_t inc_driver_mb = incremental_driver_overhead_mb(PROJECTED_DRIVER_OVERHEAD_MB, base_ctx_mb);
             const double ceiling_b = static_cast<double>(
-                plan.safe_vram_cap_mb > 0 ? plan.safe_vram_cap_mb : effective_vram_ceiling_mb(7767, 7767)) * kMiB;
+                plan.safe_vram_cap_mb > 0 ? plan.safe_vram_cap_mb : effective_vram_ceiling_mb(7767, 7674)) * kMiB;
             const double non_cache_b =
                 non_expert_gpu_bytes +
                 (plan.no_kv_offload ? 0.0 : full_kv_b) +
-                static_cast<double>(PROJECTED_COMPUTE_LOAD_MB + PROJECTED_COMPUTE_LAZY_VMM_MB + PROJECTED_DRIVER_OVERHEAD_MB) * kMiB;
+                static_cast<double>(PROJECTED_COMPUTE_LOAD_MB + PROJECTED_COMPUTE_LAZY_VMM_MB + inc_driver_mb) * kMiB;
             tier1_bytes = std::max(0.0, ceiling_b - non_cache_b);
         }
         tier1_bytes = std::min(tier1_bytes, routed_all_bytes);

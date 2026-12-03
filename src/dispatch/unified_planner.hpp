@@ -46,7 +46,8 @@ struct DispatchRequest {
     int64_t     override_avail_ram_mb        = -1;
     int64_t     override_compute_load_mb     = -1;
     int64_t     override_compute_lazy_vmm_mb = -1;
-    int64_t     override_driver_overhead_mb  = -1;
+    int64_t     override_driver_overhead_mb  = -1; // Incremental driver overhead above base CUDA ctx (-1 = derive full - base_ctx)
+    int64_t     override_base_cuda_context_mb = -1; // Base CUDA context MiB (-1 = load HostRooflineProfile / fallback 89 MiB)
 };
 
 // Detect physical P-core logical CPU IDs on Linux via cpuinfo_max_freq + thread_siblings_list

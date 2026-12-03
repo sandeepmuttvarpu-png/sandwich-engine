@@ -17,9 +17,21 @@ constexpr uint64_t VRAM_RESERVE_MB       = 351;  // Runtime reserve subtracted f
 // counter-values are +10.00 MiB lazy VMM commit and 140.57 MiB driver overhead).
 // Phase 2 replaces these with per-model cached runtime memory measurements when
 // available; these constants apply ONLY on cache miss.
+// Convention (b) (Post-Context Uniform Ceiling):
+//   `ggml_backend_dev_memory` initializes the primary CUDA context before reporting
+//   `free_vram_mb` (7,674 MiB on 7,767 MiB RTX 5050), so `effective_vram_ceiling_mb`
+//   (`free_vram_mb - VRAM_RESERVE_MB` = 7,323 MiB) ALREADY excludes the base CUDA context.
+//   Full `driver_overhead_mb` (`post_load_cudaMemGetInfo_used - allocator_post_load`)
+//   INCLUDES that same base context (~89 MiB measured by `HostRooflineProfile`), so
+//   the planner subtracts ONLY the incremental overhead `max(0, full - base_context)`.
+constexpr int64_t  BASE_CUDA_CONTEXT_OVERHEAD_MB = 89;  // Fallback when HostRooflineProfile is uncached (Host measured: 89.125 MiB)
 constexpr int64_t  PROJECTED_COMPUTE_LOAD_MB     = 221;
 constexpr int64_t  PROJECTED_COMPUTE_LAZY_VMM_MB = 220; // PROVISIONAL COLD-START FALLBACK (Qwen3.8-27B: +220 MiB; Gemma-4-31B: +10.00 MiB)
-constexpr int64_t  PROJECTED_DRIVER_OVERHEAD_MB  = 112; // PROVISIONAL COLD-START FALLBACK (Qwen3.8-27B: 112 MiB; Gemma-4-31B: 140.57 MiB)
+constexpr int64_t  PROJECTED_DRIVER_OVERHEAD_MB  = 112; // PROVISIONAL COLD-START FALLBACK (full overhead incl. base CUDA ctx: Qwen3.8 112 MiB; Gemma-4 140.57 MiB)
+
+inline int64_t incremental_driver_overhead_mb(int64_t full_driver_overhead_mb, int64_t base_cuda_context_mb) {
+    return std::max<int64_t>(0, full_driver_overhead_mb - std::max<int64_t>(0, base_cuda_context_mb));
+}
 constexpr double   RAM_RULE_42_RATIO     = 0.70; // Hard invariant: Technique #42 (70% Max Host RAM = 16,552 MB)
 constexpr uint64_t HOST_RAM_CEILING_MB   = 16552;
 constexpr uint64_t HOST_RAM_RESERVE_MB   = 2048; // OS/desktop reserve subtracted from /proc/meminfo MemAvailable

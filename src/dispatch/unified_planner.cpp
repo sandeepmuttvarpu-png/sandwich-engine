@@ -1,5 +1,6 @@
 #include "unified_planner.hpp"
 #include "model_descriptor.hpp"
+#include "roofline_predictor.hpp"
 #include "runtime_memory_cache.hpp"
 
 #include "ggml-backend.h"
@@ -529,6 +530,14 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
     const std::optional<RuntimeMemoryEntry> cached_mem = RuntimeMemoryCache::lookup(mem_key);
     plan.used_runtime_mem_cache = cached_mem.has_value();
 
+    int64_t base_cuda_context_mb = BASE_CUDA_CONTEXT_OVERHEAD_MB;
+    if (req.override_base_cuda_context_mb >= 0) {
+        base_cuda_context_mb = req.override_base_cuda_context_mb;
+    } else if (const auto cached_hw = HostRooflineProfile::load_cached();
+               cached_hw && cached_hw->cuda_context_overhead_mb > 0.0) {
+        base_cuda_context_mb = static_cast<int64_t>(std::llround(cached_hw->cuda_context_overhead_mb));
+    }
+
     DriverVramBudgetParams base_budget;
     base_budget.compute_load_mb = (req.override_compute_load_mb >= 0)
         ? req.override_compute_load_mb
@@ -537,10 +546,12 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
         ? req.override_compute_lazy_vmm_mb
         : (cached_mem ? static_cast<int64_t>(std::ceil(std::max(0.0, cached_mem->lazy_vmm_commit_mb)))
                       : PROJECTED_COMPUTE_LAZY_VMM_MB);
+    const int64_t full_driver_overhead_mb = cached_mem
+        ? static_cast<int64_t>(std::ceil(std::max(0.0, cached_mem->driver_overhead_mb)))
+        : PROJECTED_DRIVER_OVERHEAD_MB;
     base_budget.driver_overhead_mb = (req.override_driver_overhead_mb >= 0)
         ? req.override_driver_overhead_mb
-        : (cached_mem ? static_cast<int64_t>(std::ceil(std::max(0.0, cached_mem->driver_overhead_mb)))
-                      : PROJECTED_DRIVER_OVERHEAD_MB);
+        : incremental_driver_overhead_mb(full_driver_overhead_mb, base_cuda_context_mb);
 
     auto assign_projection = [&](const DriverVramProjection & proj) {
         plan.projected_weights_vram_mb    = proj.weights_mb;

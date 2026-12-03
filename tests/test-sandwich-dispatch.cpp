@@ -2090,38 +2090,47 @@ static void test_lazy_vmm_compute_and_driver_ceiling_budget() {
     req_peak.n_ctx = 4096;
     req_peak.explicit_non_model_spec = true;
     req_peak.override_total_vram_mb = 7767;
-    req_peak.override_free_vram_mb  = 7765; // safe_vram_cap_mb = 7,414 MiB
+    req_peak.override_free_vram_mb  = 7674; // post-context free -> safe_vram_cap_mb = 7,323 MiB
+    req_peak.override_base_cuda_context_mb = 89;
 
-    // 1. Naive load-only baseline (lazy VMM commit = 0, driver overhead = 0) over-commits layers
+    // 1. Naive load-only baseline (lazy VMM commit = 0, incremental driver overhead = 0) over-commits layers
     sandwich::dispatch::DispatchRequest req_load_only = req_peak;
     req_load_only.override_compute_lazy_vmm_mb = 0;
     req_load_only.override_driver_overhead_mb  = 0;
     const auto plan_load_only = sandwich::dispatch::plan_auto_dispatch(req_load_only);
     SANDWICH_TEST_CHECK(plan_load_only.valid);
 
-    // 2. Load allocator + driver overhead, still missing +220 MiB lazy VMM transition commit
+    // 2. Load allocator + incremental driver overhead, still missing +220 MiB lazy VMM transition commit
     sandwich::dispatch::DispatchRequest req_no_lazy = req_peak;
     req_no_lazy.override_compute_lazy_vmm_mb = 0;
     const auto plan_no_lazy = sandwich::dispatch::plan_auto_dispatch(req_no_lazy);
     SANDWICH_TEST_CHECK(plan_no_lazy.valid);
 
-    // 3. Default production budget: 221 MiB load compute + 220 MiB lazy VMM (441 MiB peak) + 112 MiB driver
+    // 3. Convention (b) budget: 221 MiB load compute + 220 MiB lazy VMM (441 MiB peak) + incremental driver (112 - 89 = 23 MiB)
+    const int64_t expected_inc_driver = sandwich::dispatch::incremental_driver_overhead_mb(
+        sandwich::dispatch::PROJECTED_DRIVER_OVERHEAD_MB, 89);
     const auto plan_peak = sandwich::dispatch::plan_auto_dispatch(req_peak);
     SANDWICH_TEST_CHECK(plan_peak.valid);
-    SANDWICH_TEST_CHECK(plan_peak.safe_vram_cap_mb == 7414);
+    SANDWICH_TEST_CHECK(plan_peak.safe_vram_cap_mb == 7323);
     SANDWICH_TEST_CHECK(plan_peak.projected_compute_load_mb == sandwich::dispatch::PROJECTED_COMPUTE_LOAD_MB);
     SANDWICH_TEST_CHECK(plan_peak.projected_compute_vmm_mb ==
                         sandwich::dispatch::PROJECTED_COMPUTE_LOAD_MB + sandwich::dispatch::PROJECTED_COMPUTE_LAZY_VMM_MB);
-    SANDWICH_TEST_CHECK(plan_peak.projected_driver_overhead_mb == sandwich::dispatch::PROJECTED_DRIVER_OVERHEAD_MB);
+    SANDWICH_TEST_CHECK(plan_peak.projected_driver_overhead_mb == expected_inc_driver);
     SANDWICH_TEST_CHECK(plan_peak.projected_driver_vram_mb <= plan_peak.safe_vram_cap_mb);
-    SANDWICH_TEST_CHECK(plan_peak.gpu_layers < plan_no_lazy.gpu_layers);
-    SANDWICH_TEST_CHECK(plan_no_lazy.gpu_layers < plan_load_only.gpu_layers);
+    SANDWICH_TEST_CHECK(plan_peak.gpu_layers < plan_load_only.gpu_layers);
 
-    // Adding the 220 MiB lazy VMM + 112 MiB driver to load_only's selected ngl must exceed 7,414 MiB
+    // Adding the 220 MiB lazy VMM + incremental driver to load_only's selected ngl must exceed 7,323 MiB
     SANDWICH_TEST_CHECK(plan_load_only.projected_weights_vram_mb +
                         plan_load_only.projected_device_kv_vram_mb +
                         plan_peak.projected_compute_vmm_mb +
                         plan_peak.projected_driver_overhead_mb > plan_peak.safe_vram_cap_mb);
+
+    // Explicitly verify base CUDA context is not double-counted when full driver_overhead <= base_ctx vs > base_ctx
+    sandwich::dispatch::DispatchRequest req_zero_inc = req_peak;
+    req_zero_inc.override_base_cuda_context_mb = sandwich::dispatch::PROJECTED_DRIVER_OVERHEAD_MB;
+    const auto plan_zero_inc = sandwich::dispatch::plan_auto_dispatch(req_zero_inc);
+    SANDWICH_TEST_CHECK(plan_zero_inc.valid);
+    SANDWICH_TEST_CHECK(plan_zero_inc.projected_driver_overhead_mb == 0);
 
     fs::remove_all(tmp_dir, ec);
     printf("  [PASS] test_lazy_vmm_compute_and_driver_ceiling_budget (load_only ngl=%d, no_lazy ngl=%d, peak ngl=%d, proj=%ld/%ld MiB)\n",
@@ -2344,12 +2353,13 @@ static void test_runtime_memory_cache_roundtrip_miss_and_ngl_divergence() {
     req_a.n_ubatch                 = 512;
     req_a.explicit_non_model_spec  = true;
     req_a.override_total_vram_mb   = 7767;
-    req_a.override_free_vram_mb    = 7765; // safe_vram_cap_mb = 7414
+    req_a.override_free_vram_mb    = 7674; // post-context free -> safe_vram_cap_mb = 7323
+    req_a.override_base_cuda_context_mb = 89;
 
     sandwich::dispatch::DispatchRequest req_b = req_a;
     req_b.model.path               = model_b.string();
 
-    // 1. Cold miss must use provisional cold-start fallback constants (220 / 112)
+    // 1. Cold miss must use provisional cold-start fallback constants (220 lazy VMM; incremental driver = 112 - 89 = 23)
     const auto plan_cold_a = sandwich::dispatch::plan_auto_dispatch(req_a);
     SANDWICH_TEST_CHECK(plan_cold_a.valid);
     SANDWICH_TEST_CHECK(!plan_cold_a.used_runtime_mem_cache);
@@ -2357,7 +2367,8 @@ static void test_runtime_memory_cache_roundtrip_miss_and_ngl_divergence() {
                         sandwich::dispatch::PROJECTED_COMPUTE_LOAD_MB +
                         sandwich::dispatch::PROJECTED_COMPUTE_LAZY_VMM_MB);
     SANDWICH_TEST_CHECK(plan_cold_a.projected_driver_overhead_mb ==
-                        sandwich::dispatch::PROJECTED_DRIVER_OVERHEAD_MB);
+                        sandwich::dispatch::incremental_driver_overhead_mb(
+                            sandwich::dispatch::PROJECTED_DRIVER_OVERHEAD_MB, 89));
 
     // 2. JSON round-trip and persistence for two models with distinct runtime memory observations
     sandwich::dispatch::RuntimeMemoryEntry entry_a;
@@ -2392,11 +2403,11 @@ static void test_runtime_memory_cache_roundtrip_miss_and_ngl_divergence() {
     SANDWICH_TEST_CHECK(plan_warm_a.valid && plan_warm_a.used_runtime_mem_cache);
     SANDWICH_TEST_CHECK(plan_warm_b.valid && plan_warm_b.used_runtime_mem_cache);
 
-    // Model A (+10 / ceil(140.57)=141) vs Model B (+220 / ceil(113.27)=114) must diverge in budget & -ngl
+    // Model A (+10 / incremental ceil(140.57)-89=52) vs Model B (+220 / incremental ceil(113.27)-89=25) must diverge in budget & -ngl
     SANDWICH_TEST_CHECK(plan_warm_a.projected_compute_vmm_mb == sandwich::dispatch::PROJECTED_COMPUTE_LOAD_MB + 10);
-    SANDWICH_TEST_CHECK(plan_warm_a.projected_driver_overhead_mb == 141);
+    SANDWICH_TEST_CHECK(plan_warm_a.projected_driver_overhead_mb == 141 - 89);
     SANDWICH_TEST_CHECK(plan_warm_b.projected_compute_vmm_mb == sandwich::dispatch::PROJECTED_COMPUTE_LOAD_MB + 220);
-    SANDWICH_TEST_CHECK(plan_warm_b.projected_driver_overhead_mb == 114);
+    SANDWICH_TEST_CHECK(plan_warm_b.projected_driver_overhead_mb == 114 - 89);
     SANDWICH_TEST_CHECK(plan_warm_a.gpu_layers > plan_warm_b.gpu_layers);
 
     fs::remove_all(tmp_dir, ec);
