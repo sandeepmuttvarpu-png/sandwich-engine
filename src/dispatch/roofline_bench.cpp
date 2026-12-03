@@ -2,6 +2,13 @@
 #include "runtime_memory_cache.hpp"
 #include "unified_planner.hpp"
 
+#include "ggml.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#include "ggml-cpp.h"
+#include "ggml-cpu.h"
+#include "ggml-cuda.h"
+
 #include <cuda_runtime.h>
 
 #ifdef GGML_USE_IO_URING
@@ -11,6 +18,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -19,8 +28,11 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <numeric>
+#include <pthread.h>
 #include <random>
+#include <sched.h>
 #include <string>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -281,18 +293,40 @@ void fill_non_zero_parallel(uint8_t * buf, size_t total_bytes, int n_threads) {
     }
 }
 
-double measure_host_ddr5_streaming_gbps(const uint8_t * buf, size_t total_bytes, int n_threads) {
+double measure_host_ddr5_streaming_gbps(
+    const uint8_t * buf,
+    size_t total_bytes,
+    int n_threads,
+    const std::vector<int> & pcore_ids) {
+
     const int threads = std::max(1, n_threads);
-    auto run_pass = [&]() -> double {
-        std::atomic<uint64_t> sink{0};
-        const size_t chunk = (total_bytes / static_cast<size_t>(threads)) & ~size_t{63};
-        const auto t0 = SteadyClock::now();
-        std::vector<std::thread> workers;
-        workers.reserve(static_cast<size_t>(threads));
-        for (int t = 0; t < threads; ++t) {
-            const size_t begin = static_cast<size_t>(t) * chunk;
-            const size_t end   = (t == threads - 1) ? total_bytes : (begin + chunk);
-            workers.emplace_back([buf, begin, end, &sink]() {
+    const size_t chunk = (total_bytes / static_cast<size_t>(threads)) & ~size_t{63};
+
+    std::atomic<int> epoch{-1}; // -2 = exit, >=0 = run pass
+    std::atomic<int> done_count{0};
+    std::atomic<uint64_t> sink{0};
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<size_t>(threads));
+    for (int t = 0; t < threads; ++t) {
+        const size_t begin = static_cast<size_t>(t) * chunk;
+        const size_t end   = (t == threads - 1) ? total_bytes : (begin + chunk);
+        workers.emplace_back([buf, begin, end, t, &pcore_ids, &epoch, &done_count, &sink]() {
+            if (t < static_cast<int>(pcore_ids.size())) {
+                cpu_set_t cpuset;
+                CPU_ZERO(&cpuset);
+                CPU_SET(pcore_ids[static_cast<size_t>(t)], &cpuset);
+                (void) pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
+            }
+            int seen = -1;
+            while (true) {
+                int ep = epoch.load(std::memory_order_acquire);
+                while (ep == seen) {
+                    ep = epoch.load(std::memory_order_acquire);
+                }
+                if (ep <= -2) {
+                    break;
+                }
+                seen = ep;
                 const auto * p = reinterpret_cast<const uint64_t *>(buf + begin);
                 const size_t n = (end - begin) / sizeof(uint64_t);
                 uint64_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
@@ -312,10 +346,17 @@ double measure_host_ddr5_streaming_gbps(const uint8_t * buf, size_t total_bytes,
                     a0 += p[i];
                 }
                 sink.fetch_add(a0 ^ a1 ^ a2 ^ a3 ^ a4 ^ a5 ^ a6 ^ a7, std::memory_order_relaxed);
-            });
-        }
-        for (auto & w : workers) {
-            w.join();
+                done_count.fetch_add(1, std::memory_order_release);
+            }
+        });
+    }
+
+    auto run_pass = [&](int ep) -> double {
+        done_count.store(0, std::memory_order_relaxed);
+        const auto t0 = SteadyClock::now();
+        epoch.store(ep, std::memory_order_release);
+        while (done_count.load(std::memory_order_acquire) < threads) {
+            std::this_thread::yield();
         }
         const auto t1 = SteadyClock::now();
         g_stream_sink = sink.load(std::memory_order_relaxed);
@@ -323,13 +364,23 @@ double measure_host_ddr5_streaming_gbps(const uint8_t * buf, size_t total_bytes,
     };
 
     // Warmup
-    (void) run_pass();
-    constexpr int kPasses = 4;
-    double elapsed_sec = 0.0;
-    for (int p = 0; p < kPasses; ++p) {
-        elapsed_sec += run_pass();
+    (void) run_pass(0);
+    constexpr int kPasses = 5;
+    std::vector<double> pass_secs;
+    pass_secs.reserve(kPasses);
+    for (int p = 1; p <= kPasses; ++p) {
+        pass_secs.push_back(run_pass(p));
     }
-    return (static_cast<double>(total_bytes) * kPasses) / (std::max(1e-9, elapsed_sec) * 1e9);
+
+    epoch.store(-2, std::memory_order_release);
+    for (auto & w : workers) {
+        w.join();
+    }
+
+    std::sort(pass_secs.begin(), pass_secs.end());
+    // Use 2nd-fastest pass (p25) to reject OS/compositor preemption spikes without cherry-picking an outlier.
+    const double clean_sec = pass_secs[std::min<size_t>(1, pass_secs.size() - 1)];
+    return static_cast<double>(total_bytes) / (std::max(1e-9, clean_sec) * 1e9);
 }
 
 ScatterBenchMetric measure_mem_scatter(
@@ -528,6 +579,575 @@ bool write_all(int fd, const uint8_t * data, size_t total_bytes) {
 
 double g_cached_ctx_overhead_mb = -1.0;
 
+double probe_pcore_freq_ghz(const std::vector<int> & pcore_ids) {
+    std::vector<uint64_t> khz_list;
+    const size_t limit = pcore_ids.empty() ? 6 : pcore_ids.size();
+    for (size_t i = 0; i < limit; ++i) {
+        const int cpu = pcore_ids.empty() ? static_cast<int>(i * 2) : pcore_ids[i];
+        const std::string p = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/cpufreq/cpuinfo_max_freq";
+        std::ifstream f(p);
+        uint64_t khz = 0;
+        if (f >> khz) {
+            khz_list.push_back(khz);
+        }
+    }
+    if (!khz_list.empty()) {
+        std::sort(khz_list.begin(), khz_list.end());
+        return static_cast<double>(khz_list[khz_list.size() / 2]) / 1e6;
+    }
+    std::ifstream f("/proc/cpuinfo");
+    if (f.is_open()) {
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.rfind("cpu MHz", 0) == 0) {
+                const auto pos = line.find(':');
+                if (pos != std::string::npos) {
+                    const double mhz = std::strtod(line.substr(pos + 1).c_str(), nullptr);
+                    if (mhz > 500.0) {
+                        return mhz / 1000.0;
+                    }
+                }
+            }
+        }
+    }
+    return 4.0;
+}
+
+struct VecDotL2Buffers {
+    ggml_vec_dot_t vec_dot   = nullptr;
+    size_t         row_bytes = 0;
+    int            K         = 4096;
+    int            n_rows    = 32;
+    std::vector<uint8_t> x;
+    std::vector<uint8_t> y;
+
+    bool init(ggml_type t, int k_vals = 4096, int rows = 32, uint32_t seed_salt = 0) {
+        K      = k_vals;
+        n_rows = rows;
+        const auto * traits  = ggml_get_type_traits(t);
+        const auto * ctraits = ggml_get_type_traits_cpu(t);
+        if (!ctraits || !ctraits->vec_dot) {
+            return false;
+        }
+        ggml_from_float_t x_from_float = ctraits->from_float;
+        if (!x_from_float && traits) {
+            x_from_float = traits->from_float_ref;
+        }
+        if (!x_from_float) {
+            return false;
+        }
+        ggml_quantize_init(t);
+
+        const auto * ytraits  = ggml_get_type_traits(ctraits->vec_dot_type);
+        const auto * cytraits = ggml_get_type_traits_cpu(ctraits->vec_dot_type);
+        ggml_from_float_t y_from_float = (cytraits && cytraits->from_float)
+            ? cytraits->from_float
+            : (ytraits ? ytraits->from_float_ref : nullptr);
+        if (!y_from_float) {
+            return false;
+        }
+        ggml_quantize_init(ctraits->vec_dot_type);
+
+        vec_dot   = ctraits->vec_dot;
+        row_bytes = ggml_row_size(t, K);
+        const size_t y_bytes = ggml_row_size(ctraits->vec_dot_type, K);
+
+        // 64B-pad row stride for clean SIMD alignment inside L2.
+        row_bytes = ((row_bytes + 63ULL) / 64ULL) * 64ULL;
+        x.assign(static_cast<size_t>(n_rows) * row_bytes + 64ULL, 0);
+        y.assign(y_bytes + 64ULL, 0);
+
+        std::vector<float> tmp(static_cast<size_t>(K));
+        for (int r = 0; r < n_rows; ++r) {
+            for (int i = 0; i < K; ++i) {
+                tmp[static_cast<size_t>(i)] =
+                    0.01f * static_cast<float>(((i * 13 + r * 7 + static_cast<int>(seed_salt)) % 37) - 18);
+            }
+            x_from_float(tmp.data(), x.data() + static_cast<size_t>(r) * row_bytes, K);
+        }
+        for (int i = 0; i < K; ++i) {
+            tmp[static_cast<size_t>(i)] =
+                0.02f * static_cast<float>(((i * 5 + static_cast<int>(seed_salt)) % 29) - 14);
+        }
+        y_from_float(tmp.data(), y.data(), K);
+        return true;
+    }
+
+    float run_passes(int passes) const {
+        float acc = 0.0f;
+        const uint8_t * xb = x.data();
+        const uint8_t * yb = y.data();
+        for (int p = 0; p < passes; ++p) {
+            for (int r = 0; r < n_rows; ++r) {
+                float s = 0.0f;
+                vec_dot(K, &s, 0, xb + static_cast<size_t>(r) * row_bytes, 0, yb, 0, 1);
+                acc += s;
+            }
+        }
+        return acc;
+    }
+};
+
+volatile float g_vec_dot_sink = 0.0f;
+
+void measure_cpu_vec_dot_alu(HostRooflineProfile & prof, const std::vector<int> & pcore_ids) {
+    ggml_cpu_init();
+    // Ensure ggml IQ quant lookup tables are initialized cleanly.
+    {
+        struct ggml_init_params p = { 4096, nullptr, true };
+        struct ggml_context * ctx = ggml_init(p);
+        if (ctx) {
+            ggml_free(ctx);
+        }
+    }
+
+    prof.cpu_pcore_freq_ghz      = probe_pcore_freq_ghz(pcore_ids);
+    const int n_threads          = pcore_ids.empty() ? 6 : std::clamp(static_cast<int>(pcore_ids.size()), 1, 16);
+    prof.cpu_configured_threads  = n_threads;
+    prof.cpu_scaling_probe_quant = "IQ3_XXS";
+
+    struct QuantSpec {
+        ggml_type    type;
+        const char * name;
+    };
+    const QuantSpec quants[] = {
+        {GGML_TYPE_Q4_0,    "Q4_0"},
+        {GGML_TYPE_Q4_K,    "Q4_K"},
+        {GGML_TYPE_Q8_0,    "Q8_0"},
+        {GGML_TYPE_IQ3_XXS, "IQ3_XXS"},
+        {GGML_TYPE_IQ4_NL,  "IQ4_NL"},
+    };
+
+    struct AffinityGuard {
+        cpu_set_t prev{};
+        bool      restored = false;
+        explicit AffinityGuard(int target_cpu) {
+            if (target_cpu >= 0 && pthread_getaffinity_np(pthread_self(), sizeof(cpu_set_t), &prev) == 0) {
+                cpu_set_t next;
+                CPU_ZERO(&next);
+                CPU_SET(target_cpu, &next);
+                if (pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &next) == 0) {
+                    restored = true;
+                }
+            }
+        }
+        ~AffinityGuard() {
+            if (restored) {
+                (void) pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &prev);
+            }
+        }
+    };
+
+    double iq3_1t_vals_per_sec = 0.0;
+    int    iq3_calibrated_passes = 256;
+
+    {
+        AffinityGuard pin_pcore(pcore_ids.empty() ? -1 : pcore_ids[0]);
+        for (const auto & q : quants) {
+            VecDotL2Buffers buf;
+            if (!buf.init(q.type, 4096, 32, 1)) {
+                continue;
+            }
+            // Warmup L2 cache residency
+            g_vec_dot_sink = buf.run_passes(8);
+
+            // Quick 64-pass probe to calibrate ~5 ms trial window (3 trials -> median)
+            int passes = 64;
+            const auto cal0 = SteadyClock::now();
+            g_vec_dot_sink = buf.run_passes(passes);
+            const auto cal1 = SteadyClock::now();
+            const double cal_ms = std::chrono::duration<double, std::milli>(cal1 - cal0).count();
+            if (cal_ms > 0.05 && cal_ms < 5.0) {
+                passes = std::clamp(static_cast<int>(static_cast<double>(passes) * (5.0 / cal_ms)), 64, 4096);
+            }
+
+            std::vector<double> trial_secs;
+            trial_secs.reserve(5);
+            for (int tr = 0; tr < 5; ++tr) {
+                const auto t0 = SteadyClock::now();
+                g_vec_dot_sink = buf.run_passes(passes);
+                const auto t1 = SteadyClock::now();
+                trial_secs.push_back(std::max(1e-9, std::chrono::duration<double>(t1 - t0).count()));
+            }
+            std::sort(trial_secs.begin(), trial_secs.end());
+            const double elapsed_sec = trial_secs[1];
+
+            const double total_vals = static_cast<double>(passes) * static_cast<double>(buf.n_rows) * static_cast<double>(buf.K);
+            const double exact_row_bytes = static_cast<double>(ggml_row_size(q.type, buf.K));
+            const double total_bytes = static_cast<double>(passes) * static_cast<double>(buf.n_rows) * exact_row_bytes;
+            const double total_cycles = elapsed_sec * prof.cpu_pcore_freq_ghz * 1e9;
+
+            CpuQuantAluMetric m;
+            m.quant            = q.name;
+            m.cycles_per_value = total_cycles / total_vals;
+            m.l2_1t_gbps       = total_bytes / (elapsed_sec * 1e9);
+            prof.cpu_alu_metrics.push_back(m);
+
+            if (q.type == GGML_TYPE_IQ3_XXS) {
+                iq3_1t_vals_per_sec   = total_vals / elapsed_sec;
+                iq3_calibrated_passes = passes;
+            }
+        }
+    }
+
+    // Spot-check multi-thread ALU scaling at configured P-core count with private L2 buffers per thread.
+    if (n_threads > 1 && iq3_1t_vals_per_sec > 0.0) {
+        std::vector<VecDotL2Buffers> tbufs(static_cast<size_t>(n_threads));
+        bool ok = true;
+        for (int t = 0; t < n_threads; ++t) {
+            if (!tbufs[static_cast<size_t>(t)].init(GGML_TYPE_IQ3_XXS, 4096, 32, static_cast<uint32_t>(t + 10))) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            std::mutex mtx;
+            std::condition_variable cv_worker;
+            std::condition_variable cv_main;
+            int epoch = -1;
+            int start_arrived = 0;
+            int done_count = 0;
+            bool stop = false;
+            std::vector<double> thread_sec(static_cast<size_t>(n_threads), 0.0);
+            std::vector<std::thread> workers;
+            workers.reserve(static_cast<size_t>(n_threads));
+            const int passes_mt = std::max(128, iq3_calibrated_passes);
+
+            for (int t = 0; t < n_threads; ++t) {
+                workers.emplace_back([&, t]() {
+                    if (t < static_cast<int>(pcore_ids.size())) {
+                        cpu_set_t cpuset;
+                        CPU_ZERO(&cpuset);
+                        CPU_SET(pcore_ids[static_cast<size_t>(t)], &cpuset);
+                        (void) pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
+                    }
+                    g_vec_dot_sink = tbufs[static_cast<size_t>(t)].run_passes(8);
+                    int seen = -1;
+                    while (true) {
+                        int cur_ep = -1;
+                        {
+                            std::unique_lock<std::mutex> lk(mtx);
+                            cv_worker.wait(lk, [&]() { return stop || epoch != seen; });
+                            if (stop) {
+                                break;
+                            }
+                            cur_ep = epoch;
+                            seen = cur_ep;
+                            ++start_arrived;
+                            if (start_arrived == n_threads) {
+                                cv_worker.notify_all();
+                            } else {
+                                cv_worker.wait(lk, [&]() { return stop || start_arrived == n_threads || epoch != cur_ep; });
+                            }
+                        }
+                        const auto tw0 = SteadyClock::now();
+                        g_vec_dot_sink = tbufs[static_cast<size_t>(t)].run_passes(passes_mt);
+                        const auto tw1 = SteadyClock::now();
+                        thread_sec[static_cast<size_t>(t)] = std::max(1e-9, std::chrono::duration<double>(tw1 - tw0).count());
+                        {
+                            std::lock_guard<std::mutex> lk(mtx);
+                            ++done_count;
+                            if (done_count == n_threads) {
+                                cv_main.notify_one();
+                            }
+                        }
+                    }
+                });
+            }
+
+            auto run_mt_epoch = [&](int ep) -> double {
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    start_arrived = 0;
+                    done_count = 0;
+                    epoch = ep;
+                }
+                cv_worker.notify_all();
+                {
+                    std::unique_lock<std::mutex> lk(mtx);
+                    cv_main.wait(lk, [&]() { return done_count == n_threads; });
+                }
+                // All threads aligned at start_arrived barrier; use max worker runtime (slowest P-core sets aggregate barrier).
+                return *std::max_element(thread_sec.begin(), thread_sec.end());
+            };
+
+            (void) run_mt_epoch(0); // Warmup barriers & private L2s
+            std::vector<double> mt_secs;
+            mt_secs.reserve(5);
+            for (int tr = 1; tr <= 5; ++tr) {
+                mt_secs.push_back(run_mt_epoch(tr));
+            }
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                stop = true;
+            }
+            cv_worker.notify_all();
+            for (auto & w : workers) {
+                w.join();
+            }
+
+            std::sort(mt_secs.begin(), mt_secs.end());
+            const double wall_sec = mt_secs[1];
+            const double total_vals_mt = static_cast<double>(n_threads) * static_cast<double>(passes_mt) * 32.0 * 4096.0;
+            const double rate_nt = total_vals_mt / wall_sec;
+            const double raw_eff = rate_nt / (static_cast<double>(n_threads) * iq3_1t_vals_per_sec);
+
+            prof.cpu_measured_scaling_eff = raw_eff;
+            prof.cpu_applied_scaling_eff  = (std::abs(1.0 - raw_eff) > 0.20) ? raw_eff : 1.0;
+        }
+    }
+}
+
+void populate_quant_tensor_finite(struct ggml_tensor * t, ggml_type type, int K) {
+    const auto * traits  = ggml_get_type_traits(type);
+    const auto * ctraits = ggml_get_type_traits_cpu(type);
+    ggml_from_float_t from_fn = (ctraits && ctraits->from_float)
+        ? ctraits->from_float
+        : (traits ? traits->from_float_ref : nullptr);
+    if (!from_fn || !t || !t->data) {
+        return;
+    }
+    ggml_quantize_init(type);
+    const size_t row_bytes = ggml_row_size(type, K);
+    std::vector<float> tmp_f(static_cast<size_t>(K));
+    for (int i = 0; i < K; ++i) {
+        tmp_f[static_cast<size_t>(i)] = 0.01f * static_cast<float>((i % 19) - 9);
+    }
+    std::vector<uint8_t> one_row(row_bytes);
+    from_fn(tmp_f.data(), one_row.data(), K);
+
+    // Tile valid quantized rows (1 MiB staging chunk -> cudaMemcpy H2D) for fast finite init.
+    const size_t total_b = ggml_nbytes(t);
+    const size_t rows_per_chunk = std::max<size_t>(1, (1ULL * 1024ULL * 1024ULL) / row_bytes);
+    const size_t chunk_bytes = std::min(total_b, rows_per_chunk * row_bytes);
+    std::vector<uint8_t> staging(chunk_bytes);
+    for (size_t off = 0; off + row_bytes <= chunk_bytes; off += row_bytes) {
+        std::memcpy(staging.data() + off, one_row.data(), row_bytes);
+    }
+    size_t offset = 0;
+    while (offset < total_b) {
+        const size_t n = std::min(chunk_bytes, total_b - offset);
+        ggml_backend_tensor_set(t, staging.data(), offset, n);
+        offset += n;
+    }
+}
+
+struct GpuSurfaceGroupSpec {
+    std::string op;
+    ggml_type   type;
+    std::string quant_name;
+    int         N;
+    int         K;
+    int         n_experts;
+    std::vector<std::pair<int, int>> m_topk_points; // (M, topk)
+};
+
+double measure_graph_mean_us(
+    ggml_backend_t backend,
+    struct ggml_cgraph * gf,
+    int warmup,
+    int iters) {
+
+    for (int i = 0; i < warmup; ++i) {
+        ggml_backend_graph_compute(backend, gf);
+    }
+    const auto t0 = SteadyClock::now();
+    for (int i = 0; i < iters; ++i) {
+        ggml_backend_graph_compute(backend, gf);
+    }
+    const auto t1 = SteadyClock::now();
+    return std::chrono::duration<double, std::micro>(t1 - t0).count() / static_cast<double>(iters);
+}
+
+void measure_gpu_kernel_surface(HostRooflineProfile & prof) {
+    ggml_backend_ptr cuda(ggml_backend_cuda_init(0));
+    if (!cuda) {
+        return;
+    }
+
+    // Calibrate host graph_sync overhead & per-op in-graph kernel launch latency via R=1 vs R=6 tiny ops.
+    auto calibrate_launch = [&](bool is_mmid, double & out_sync_us, double & out_launch_us) {
+        constexpr int kTinyN = 128;
+        constexpr int kTinyK = 256;
+        constexpr int kTinyE = 8;
+        constexpr int kTinyTopK = 2;
+        constexpr int kStack = 6;
+
+        auto run_tiny = [&](int n_ops) -> double {
+            const size_t meta_sz = ggml_tensor_overhead() * 64 + ggml_graph_overhead();
+            ggml_context_ptr ctx(ggml_init({ meta_sz, nullptr, true }));
+            std::vector<struct ggml_tensor *> w_list(static_cast<size_t>(n_ops));
+            std::vector<struct ggml_tensor *> x_list(static_cast<size_t>(n_ops));
+            std::vector<struct ggml_tensor *> ids_list(static_cast<size_t>(n_ops), nullptr);
+            for (int r = 0; r < n_ops; ++r) {
+                if (is_mmid) {
+                    w_list[static_cast<size_t>(r)]   = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_Q4_0, kTinyK, kTinyN, kTinyE);
+                    x_list[static_cast<size_t>(r)]   = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, kTinyK, 1, 1);
+                    ids_list[static_cast<size_t>(r)] = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, kTinyTopK, 1);
+                } else {
+                    w_list[static_cast<size_t>(r)] = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q4_0, kTinyK, kTinyN);
+                    x_list[static_cast<size_t>(r)] = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, kTinyK, 1);
+                }
+            }
+            struct ggml_cgraph * gf = ggml_new_graph(ctx.get());
+            for (int r = 0; r < n_ops; ++r) {
+                struct ggml_tensor * out = is_mmid
+                    ? ggml_mul_mat_id(ctx.get(), w_list[static_cast<size_t>(r)], x_list[static_cast<size_t>(r)], ids_list[static_cast<size_t>(r)])
+                    : ggml_mul_mat(ctx.get(), w_list[static_cast<size_t>(r)], x_list[static_cast<size_t>(r)]);
+                ggml_build_forward_expand(gf, out);
+            }
+            ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), cuda.get()));
+            if (!buf) {
+                return 0.0;
+            }
+            std::vector<float> zero_x(kTinyK, 0.01f);
+            std::vector<int32_t> tiny_ids = {0, 1};
+            for (int r = 0; r < n_ops; ++r) {
+                populate_quant_tensor_finite(w_list[static_cast<size_t>(r)], GGML_TYPE_Q4_0, kTinyK);
+                ggml_backend_tensor_set(x_list[static_cast<size_t>(r)], zero_x.data(), 0, zero_x.size() * sizeof(float));
+                if (is_mmid) {
+                    ggml_backend_tensor_set(ids_list[static_cast<size_t>(r)], tiny_ids.data(), 0, tiny_ids.size() * sizeof(int32_t));
+                }
+            }
+            return measure_graph_mean_us(cuda.get(), gf, 4, 24);
+        };
+
+        const double t1 = run_tiny(1);
+        const double t6 = run_tiny(kStack);
+        out_launch_us = std::max(0.5, (t6 - t1) / static_cast<double>(kStack - 1));
+        out_sync_us   = std::max(0.0, t1 - out_launch_us);
+    };
+
+    double sync_mm_us = 0.0, launch_mm_us = 0.0;
+    double sync_mmid_us = 0.0, launch_mmid_us = 0.0;
+    calibrate_launch(false, sync_mm_us, launch_mm_us);
+    calibrate_launch(true, sync_mmid_us, launch_mmid_us);
+    prof.gpu_kernel_launch_us = launch_mmid_us;
+
+    // 24-point grid across 10 allocation groups:
+    //   Dense mul_mat: 8 points (M sweep on Q4_0 + IQ3_XXS, shape sweep at M=1)
+    //   Sparse mul_mat_id: 16 points (M sweep on IQ4_NL + IQ3_XXS, Q4_0/Q4_K, topk sweep, (N,K) sweep)
+    const std::vector<GpuSurfaceGroupSpec> groups = {
+        {"mul_mat",    GGML_TYPE_Q4_0,    "Q4_0",    4096, 4096,  1, {{1, 1}, {4, 1}, {16, 1}, {64, 1}}},
+        {"mul_mat",    GGML_TYPE_IQ3_XXS, "IQ3_XXS", 4096, 4096,  1, {{1, 1}, {64, 1}}},
+        {"mul_mat",    GGML_TYPE_Q4_0,    "Q4_0",    2048, 8192,  1, {{1, 1}}},
+        {"mul_mat",    GGML_TYPE_Q4_0,    "Q4_0",    5120, 5120,  1, {{1, 1}}},
+
+        {"mul_mat_id", GGML_TYPE_IQ4_NL,  "IQ4_NL",  1408, 2048, 64, {{1, 6}, {2, 6}, {4, 6}, {16, 6}, {64, 6}, {1, 2}, {1, 4}, {1, 8}}},
+        {"mul_mat_id", GGML_TYPE_IQ3_XXS, "IQ3_XXS", 2048, 1536, 64, {{1, 4}, {4, 4}, {16, 4}, {64, 4}}},
+        {"mul_mat_id", GGML_TYPE_Q4_0,    "Q4_0",    1408, 2048, 64, {{1, 6}}},
+        {"mul_mat_id", GGML_TYPE_Q4_K,    "Q4_K",    1408, 2048, 64, {{1, 6}}},
+        {"mul_mat_id", GGML_TYPE_IQ3_XXS, "IQ3_XXS", 1024, 1024, 64, {{1, 4}}},
+        {"mul_mat_id", GGML_TYPE_IQ3_XXS, "IQ3_XXS", 2048, 4096, 64, {{1, 4}}},
+    };
+
+    for (const auto & g : groups) {
+        const bool is_mmid = (g.op == "mul_mat_id");
+        const size_t single_slice_b = ggml_row_size(g.type, g.K) * static_cast<size_t>(g.N);
+        // For dense ops, allocate R independent weight tensors totaling >48 MiB to exceed GPU L2.
+        // For sparse mul_mat_id, n_experts=64 already holds >L2; stack 4 disjoint topk slices.
+        const int n_weight_tensors = is_mmid ? 1 : std::clamp(static_cast<int>(56ULL * 1024ULL * 1024ULL / std::max<size_t>(1, single_slice_b)), 4, 8);
+
+        const size_t w_meta_sz = ggml_tensor_overhead() * static_cast<size_t>(n_weight_tensors + 4);
+        ggml_context_ptr w_ctx(ggml_init({ w_meta_sz, nullptr, true }));
+        std::vector<struct ggml_tensor *> w_tensors(static_cast<size_t>(n_weight_tensors));
+        for (int i = 0; i < n_weight_tensors; ++i) {
+            w_tensors[static_cast<size_t>(i)] = is_mmid
+                ? ggml_new_tensor_3d(w_ctx.get(), g.type, g.K, g.N, g.n_experts)
+                : ggml_new_tensor_2d(w_ctx.get(), g.type, g.K, g.N);
+        }
+        ggml_backend_buffer_ptr w_buf(ggml_backend_alloc_ctx_tensors(w_ctx.get(), cuda.get()));
+        if (!w_buf) {
+            continue;
+        }
+        for (auto * wt : w_tensors) {
+            populate_quant_tensor_finite(wt, g.type, g.K);
+        }
+
+        for (const auto & mt : g.m_topk_points) {
+            const int M    = mt.first;
+            const int topk = mt.second;
+            // Choose stack count R_ops so experts across stacked mul_mat_id ops remain strictly disjoint
+            // (eliminating intra-graph L2 cache hits between r and r+1).
+            const int R_ops = is_mmid
+                ? std::max(1, std::min(4, g.n_experts / std::max(1, M * topk)))
+                : n_weight_tensors;
+
+            const size_t g_meta_sz = ggml_tensor_overhead() * static_cast<size_t>(R_ops * 4 + 16) + ggml_graph_overhead_custom(R_ops * 2 + 8, false);
+            ggml_context_ptr g_ctx(ggml_init({ g_meta_sz, nullptr, true }));
+            struct ggml_cgraph * gf = ggml_new_graph_custom(g_ctx.get(), R_ops * 2 + 8, false);
+
+            std::vector<struct ggml_tensor *> b_list(static_cast<size_t>(R_ops));
+            std::vector<struct ggml_tensor *> ids_list(static_cast<size_t>(R_ops), nullptr);
+            for (int r = 0; r < R_ops; ++r) {
+                if (is_mmid) {
+                    b_list[static_cast<size_t>(r)]   = ggml_new_tensor_3d(g_ctx.get(), GGML_TYPE_F32, g.K, 1, M);
+                    ids_list[static_cast<size_t>(r)] = ggml_new_tensor_2d(g_ctx.get(), GGML_TYPE_I32, topk, M);
+                    struct ggml_tensor * out = ggml_mul_mat_id(
+                        g_ctx.get(), w_tensors[0], b_list[static_cast<size_t>(r)], ids_list[static_cast<size_t>(r)]);
+                    ggml_build_forward_expand(gf, out);
+                } else {
+                    b_list[static_cast<size_t>(r)] = ggml_new_tensor_2d(g_ctx.get(), GGML_TYPE_F32, g.K, M);
+                    struct ggml_tensor * out = ggml_mul_mat(
+                        g_ctx.get(), w_tensors[static_cast<size_t>(r)], b_list[static_cast<size_t>(r)]);
+                    ggml_build_forward_expand(gf, out);
+                }
+            }
+
+            ggml_backend_buffer_ptr io_buf(ggml_backend_alloc_ctx_tensors(g_ctx.get(), cuda.get()));
+            if (!io_buf) {
+                continue;
+            }
+
+            std::vector<float> b_data(static_cast<size_t>(g.K) * static_cast<size_t>(M), 0.01f);
+            for (int r = 0; r < R_ops; ++r) {
+                ggml_backend_tensor_set(b_list[static_cast<size_t>(r)], b_data.data(), 0, b_data.size() * sizeof(float));
+                if (is_mmid) {
+                    std::vector<int32_t> ids_data(static_cast<size_t>(M) * static_cast<size_t>(topk));
+                    const int base_exp = r * M * topk;
+                    for (int m = 0; m < M; ++m) {
+                        for (int k = 0; k < topk; ++k) {
+                            ids_data[static_cast<size_t>(m * topk + k)] =
+                                (base_exp + m * topk + k) % g.n_experts;
+                        }
+                    }
+                    ggml_backend_tensor_set(ids_list[static_cast<size_t>(r)], ids_data.data(), 0, ids_data.size() * sizeof(int32_t));
+                }
+            }
+
+            const double t_graph_us = measure_graph_mean_us(cuda.get(), gf, 2, 10);
+            const double sync_us    = is_mmid ? sync_mmid_us : sync_mm_us;
+            const double launch_us  = is_mmid ? launch_mmid_us : launch_mm_us;
+            const double per_op_us  = std::max(0.5, (t_graph_us - sync_us) / static_cast<double>(R_ops));
+            const double net_exec_us = std::max(0.25, per_op_us - launch_us);
+
+            double active_weight_bytes = 0.0;
+            double active_io_bytes     = 0.0;
+            if (is_mmid) {
+                const int unique_experts = std::min(g.n_experts, M * topk);
+                active_weight_bytes = static_cast<double>(unique_experts) * static_cast<double>(single_slice_b);
+                active_io_bytes     = static_cast<double>(M) * static_cast<double>(g.K + topk * g.N) * sizeof(float);
+            } else {
+                active_weight_bytes = static_cast<double>(single_slice_b);
+                active_io_bytes     = static_cast<double>(M) * static_cast<double>(g.K + g.N) * sizeof(float);
+            }
+            const double total_active_bytes = active_weight_bytes + active_io_bytes;
+
+            GpuKernelSurfacePoint pt;
+            pt.op                = g.op;
+            pt.quant             = g.quant_name;
+            pt.M                 = M;
+            pt.N                 = g.N;
+            pt.K                 = g.K;
+            pt.topk              = topk;
+            pt.n_experts         = g.n_experts;
+            pt.achieved_gbps     = total_active_bytes / (net_exec_us * 1e3);
+            pt.launch_latency_us = launch_us;
+            prof.gpu_kernel_surface.push_back(std::move(pt));
+        }
+    }
+}
+
 } // namespace
 
 HostRooflineKey HostRooflineBench::detect_machine_key(const std::string & storage_dir) {
@@ -696,7 +1316,7 @@ HostRooflineProfile HostRooflineBench::run_live(const std::string & storage_dir)
         fill_non_zero_parallel(thp_bytes, kWorkingSetBytes, n_stream_threads);
 
         // 1b: Streaming DDR5 bandwidth
-        prof.host_ddr5_bw_gbps = measure_host_ddr5_streaming_gbps(thp_bytes, kWorkingSetBytes, n_stream_threads);
+        prof.host_ddr5_bw_gbps = measure_host_ddr5_streaming_gbps(thp_bytes, kWorkingSetBytes, n_stream_threads, pcore_ids);
 
         // 1c(i): 2 MiB THP anonymous scattered random 1 MiB reads
         prof.thp_scatter = measure_mem_scatter(
@@ -748,6 +1368,14 @@ HostRooflineProfile HostRooflineBench::run_live(const std::string & storage_dir)
                     16, prof.nvme_backend);
             }
         }
+    }
+
+    // 2a: Single-threaded L2 CPU vec_dot ALU cost + private-L2 multi-thread scaling check
+    measure_cpu_vec_dot_alu(prof, pcore_ids);
+
+    // 2b: Real ggml-cuda dense mul_mat & sparse mul_mat_id kernel efficiency surface
+    if (has_cuda) {
+        measure_gpu_kernel_surface(prof);
     }
 
     const auto t_bench_end = SteadyClock::now();

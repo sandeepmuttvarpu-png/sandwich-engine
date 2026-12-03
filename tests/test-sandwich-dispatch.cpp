@@ -2220,12 +2220,27 @@ static void test_host_roofline_profile_json_roundtrip_and_invalidation() {
     p.h2d_dma_gbps             = 21.4;
     p.h2d_launch_overhead_us   = 7.25;
     p.cuda_context_overhead_mb = 118.5;
+    p.cpu_pcore_freq_ghz       = 4.70;
+    p.cpu_configured_threads   = 6;
+    p.cpu_measured_scaling_eff = 0.85;
+    p.cpu_applied_scaling_eff  = 1.0;
+    p.cpu_scaling_probe_quant  = "IQ3_XXS";
+    p.cpu_alu_metrics          = {
+        {"Q4_0",    0.19, 14.0},
+        {"IQ3_XXS", 0.62, 2.9},
+    };
+    p.gpu_kernel_launch_us     = 8.4;
+    p.gpu_kernel_surface       = {
+        {"mul_mat",    "Q4_0",   1, 4096, 4096, 1,  1, 210.5, 4.2},
+        {"mul_mat_id", "IQ4_NL", 1, 1408, 2048, 6, 64,  34.2, 8.4},
+    };
     p.nvme_backend             = "io_uring";
     p.benchmark_duration_ms    = 940.2;
 
     const std::string encoded = p.to_json();
     const auto decoded = sandwich::dispatch::HostRooflineProfile::from_json(encoded);
     SANDWICH_TEST_CHECK(decoded.has_value());
+    SANDWICH_TEST_CHECK(decoded->schema_version == 2);
     SANDWICH_TEST_CHECK(decoded->key == p.key);
     SANDWICH_TEST_CHECK(std::abs(decoded->vram_bw_gbps - p.vram_bw_gbps) < 1e-6);
     SANDWICH_TEST_CHECK(std::abs(decoded->host_ddr5_bw_gbps - p.host_ddr5_bw_gbps) < 1e-6);
@@ -2235,6 +2250,11 @@ static void test_host_roofline_profile_json_roundtrip_and_invalidation() {
     SANDWICH_TEST_CHECK(std::abs(decoded->h2d_dma_gbps - p.h2d_dma_gbps) < 1e-6);
     SANDWICH_TEST_CHECK(std::abs(decoded->h2d_launch_overhead_us - p.h2d_launch_overhead_us) < 1e-6);
     SANDWICH_TEST_CHECK(std::abs(decoded->cuda_context_overhead_mb - p.cuda_context_overhead_mb) < 1e-6);
+    SANDWICH_TEST_CHECK(std::abs(decoded->cpu_pcore_freq_ghz - 4.70) < 1e-6);
+    SANDWICH_TEST_CHECK(decoded->cpu_configured_threads == 6);
+    SANDWICH_TEST_CHECK(decoded->cpu_alu_metrics == p.cpu_alu_metrics);
+    SANDWICH_TEST_CHECK(std::abs(decoded->gpu_kernel_launch_us - 8.4) < 1e-6);
+    SANDWICH_TEST_CHECK(decoded->gpu_kernel_surface == p.gpu_kernel_surface);
     SANDWICH_TEST_CHECK(decoded->nvme_backend == "io_uring");
 
     SANDWICH_TEST_CHECK(p.save(cache_file.string()));

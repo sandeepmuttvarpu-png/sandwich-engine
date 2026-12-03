@@ -120,6 +120,40 @@ std::string HostRooflineProfile::to_json() const {
         {"h2d_launch_overhead_us",   h2d_launch_overhead_us},
         {"cuda_context_overhead_mb", cuda_context_overhead_mb},
     };
+    json alu_quants = json::array();
+    for (const auto & q : cpu_alu_metrics) {
+        alu_quants.push_back(json{
+            {"quant",            q.quant},
+            {"cycles_per_value", q.cycles_per_value},
+            {"l2_1t_gbps",       q.l2_1t_gbps},
+        });
+    }
+    j["cpu_alu"] = {
+        {"pcore_freq_ghz",       cpu_pcore_freq_ghz},
+        {"configured_threads",   cpu_configured_threads},
+        {"measured_scaling_eff", cpu_measured_scaling_eff},
+        {"applied_scaling_eff",  cpu_applied_scaling_eff},
+        {"scaling_probe_quant",  cpu_scaling_probe_quant},
+        {"quants",               alu_quants},
+    };
+    json gpu_pts = json::array();
+    for (const auto & pt : gpu_kernel_surface) {
+        gpu_pts.push_back(json{
+            {"op",                pt.op},
+            {"quant",             pt.quant},
+            {"M",                 pt.M},
+            {"N",                 pt.N},
+            {"K",                 pt.K},
+            {"topk",              pt.topk},
+            {"n_experts",         pt.n_experts},
+            {"achieved_gbps",     pt.achieved_gbps},
+            {"launch_latency_us", pt.launch_latency_us},
+        });
+    }
+    j["gpu_kernel_surface"] = {
+        {"launch_us", gpu_kernel_launch_us},
+        {"points",    gpu_pts},
+    };
     j["nvme_backend"]          = nvme_backend;
     j["benchmark_duration_ms"] = benchmark_duration_ms;
     return j.dump(2);
@@ -163,6 +197,54 @@ std::optional<HostRooflineProfile> HostRooflineProfile::from_json(const std::str
         p.h2d_launch_overhead_us   = jm.value("h2d_launch_overhead_us", 0.0);
         p.cuda_context_overhead_mb = jm.value("cuda_context_overhead_mb", 0.0);
 
+        if (j.contains("cpu_alu") && j.at("cpu_alu").is_object()) {
+            const json & ja = j.at("cpu_alu");
+            p.cpu_pcore_freq_ghz       = ja.value("pcore_freq_ghz", 0.0);
+            p.cpu_configured_threads   = ja.value("configured_threads", 0);
+            p.cpu_measured_scaling_eff = ja.value("measured_scaling_eff", 1.0);
+            p.cpu_applied_scaling_eff  = ja.value("applied_scaling_eff", 1.0);
+            p.cpu_scaling_probe_quant  = ja.value("scaling_probe_quant", "IQ3_XXS");
+            if (ja.contains("quants") && ja.at("quants").is_array()) {
+                for (const auto & item : ja.at("quants")) {
+                    if (!item.is_object()) {
+                        continue;
+                    }
+                    CpuQuantAluMetric m;
+                    m.quant            = item.value("quant", "");
+                    m.cycles_per_value = item.value("cycles_per_value", 0.0);
+                    m.l2_1t_gbps       = item.value("l2_1t_gbps", 0.0);
+                    if (!m.quant.empty() && m.cycles_per_value > 0.0) {
+                        p.cpu_alu_metrics.push_back(std::move(m));
+                    }
+                }
+            }
+        }
+
+        if (j.contains("gpu_kernel_surface") && j.at("gpu_kernel_surface").is_object()) {
+            const json & jg = j.at("gpu_kernel_surface");
+            p.gpu_kernel_launch_us = jg.value("launch_us", 0.0);
+            if (jg.contains("points") && jg.at("points").is_array()) {
+                for (const auto & item : jg.at("points")) {
+                    if (!item.is_object()) {
+                        continue;
+                    }
+                    GpuKernelSurfacePoint pt;
+                    pt.op                = item.value("op", "");
+                    pt.quant             = item.value("quant", "");
+                    pt.M                 = item.value("M", 1);
+                    pt.N                 = item.value("N", 0);
+                    pt.K                 = item.value("K", 0);
+                    pt.topk              = item.value("topk", 1);
+                    pt.n_experts         = item.value("n_experts", 1);
+                    pt.achieved_gbps     = item.value("achieved_gbps", 0.0);
+                    pt.launch_latency_us = item.value("launch_latency_us", 0.0);
+                    if (!pt.op.empty() && !pt.quant.empty() && pt.N > 0 && pt.K > 0) {
+                        p.gpu_kernel_surface.push_back(std::move(pt));
+                    }
+                }
+            }
+        }
+
         p.nvme_backend          = j.value("nvme_backend", "pread");
         p.benchmark_duration_ms = j.value("benchmark_duration_ms", 0.0);
 
@@ -200,7 +282,8 @@ std::optional<HostRooflineProfile> HostRooflineProfile::load_if_matches(
     const std::string & cache_path) {
 
     const auto cached = load_cached(cache_path);
-    if (!cached.has_value() || cached->key != expected_key) {
+    if (!cached.has_value() || cached->key != expected_key || cached->schema_version < 2 ||
+        cached->cpu_alu_metrics.empty()) {
         return std::nullopt;
     }
     return cached;
@@ -266,6 +349,89 @@ uint64_t estimate_output_weight_bytes(const ModelCapabilityDescriptor & desc) no
         return std::min<uint64_t>(approx, desc.total_global_weight_bytes);
     }
     return desc.total_global_weight_bytes / 2ULL;
+}
+
+double lookup_cpu_cycles_per_val(const HostRooflineProfile & hw, const std::string & quant_name) noexcept {
+    if (hw.cpu_alu_metrics.empty()) {
+        return 0.0;
+    }
+    auto find_exact = [&](const std::string & q) -> double {
+        for (const auto & m : hw.cpu_alu_metrics) {
+            if (m.quant == q) {
+                return m.cycles_per_value;
+            }
+        }
+        return 0.0;
+    };
+    if (const double v = find_exact(quant_name); v > 0.0) {
+        return v;
+    }
+    // Map closely related quant families strictly to measured primitives (zero per-model constants).
+    if (quant_name.rfind("IQ3", 0) == 0 || quant_name.rfind("IQ2", 0) == 0 || quant_name.rfind("IQ1", 0) == 0) {
+        if (const double v = find_exact("IQ3_XXS"); v > 0.0) return v;
+    }
+    if (quant_name.rfind("IQ4", 0) == 0) {
+        if (const double v = find_exact("IQ4_NL"); v > 0.0) return v;
+    }
+    if (quant_name.rfind("Q8", 0) == 0) {
+        if (const double v = find_exact("Q8_0"); v > 0.0) return v;
+    }
+    if (quant_name.find("_K") != std::string::npos) {
+        if (const double v = find_exact("Q4_K"); v > 0.0) return v;
+    }
+    if (const double v = find_exact("Q4_0"); v > 0.0) {
+        return v;
+    }
+    return hw.cpu_alu_metrics.front().cycles_per_value;
+}
+
+std::pair<double, double> lookup_gpu_kernel_surface_rate(
+    const HostRooflineProfile & hw,
+    const std::string & op,
+    const std::string & quant_name,
+    int N,
+    int K,
+    int topk) noexcept {
+
+    double fallback_gbps   = hw.vram_bw_gbps;
+    double fallback_launch = hw.gpu_kernel_launch_us;
+    if (hw.gpu_kernel_surface.empty()) {
+        return {fallback_gbps, fallback_launch};
+    }
+
+    auto canonical_quant = [&](const std::string & q) -> std::string {
+        if (q == "Q4_0" || q == "Q4_K" || q == "IQ3_XXS" || q == "IQ4_NL") return q;
+        if (q.rfind("IQ3", 0) == 0 || q.rfind("IQ2", 0) == 0) return "IQ3_XXS";
+        if (q.rfind("IQ4", 0) == 0) return "IQ4_NL";
+        if (q.find("_K") != std::string::npos) return "Q4_K";
+        return "Q4_0";
+    };
+    const std::string target_q = canonical_quant(quant_name);
+    const double target_log_nk = std::log(std::max<double>(1.0, static_cast<double>(N) * static_cast<double>(K)));
+
+    const GpuKernelSurfacePoint * best = nullptr;
+    double best_score = 1e18;
+    for (const auto & pt : hw.gpu_kernel_surface) {
+        if (pt.op != op || pt.M != 1 || pt.achieved_gbps <= 0.0) {
+            continue;
+        }
+        const double pt_log_nk = std::log(std::max<double>(1.0, static_cast<double>(pt.N) * static_cast<double>(pt.K)));
+        double score = std::abs(pt_log_nk - target_log_nk);
+        if (pt.quant != target_q) {
+            score += 100.0;
+        }
+        if (op == "mul_mat_id") {
+            score += 0.25 * std::abs(static_cast<double>(pt.topk - topk));
+        }
+        if (score < best_score) {
+            best_score = score;
+            best = &pt;
+        }
+    }
+    if (best) {
+        return {best->achieved_gbps, best->launch_latency_us};
+    }
+    return {fallback_gbps, fallback_launch};
 }
 
 } // namespace
@@ -433,13 +599,48 @@ RooflinePrediction predict_decode_tps(
     pred.total_weight_elems    = non_exp_elems + exp_elems;
     pred.active_flops_per_tok  = 2.0 * pred.total_weight_elems;
 
-    // Transport times (ms/token) from empirical Phase 1 hardware rates (SI GB/s = 1e9 B/s)
-    pred.gpu_bw_ms = (hw.vram_bw_gbps > 0.0)
-        ? ((pred.gpu_weight_bytes + pred.gpu_active_exp_bytes + pred.gpu_kv_bytes) / (hw.vram_bw_gbps * 1e9)) * 1000.0
+    // Derive representative GPU matrix shapes strictly from ModelCapabilityDescriptor geometry (no model names).
+    const int d_model = static_cast<int>(desc.embedding_length > 0 ? desc.embedding_length : 4096);
+    const int d_ff_dense = static_cast<int>(desc.dense_ffn_length > 0 ? desc.dense_ffn_length : d_model * 3);
+    const int d_ff_exp = static_cast<int>(desc.expert_ffn_length > 0 ? desc.expert_ffn_length : 1408);
+    const int topk_eff = static_cast<int>(desc.max_active_experts > 0 ? desc.max_active_experts : 4);
+
+    const auto dense_rate = lookup_gpu_kernel_surface_rate(
+        hw, "mul_mat", desc.quant.attention, d_ff_dense, d_model, 1);
+    const auto mmid_rate = lookup_gpu_kernel_surface_rate(
+        hw, "mul_mat_id", desc.quant.routed_experts, d_ff_exp, d_model, topk_eff);
+
+    pred.gpu_dense_eff_gbps = (dense_rate.first > 0.0) ? dense_rate.first : hw.vram_bw_gbps;
+    pred.gpu_mmid_eff_gbps  = (mmid_rate.first > 0.0) ? mmid_rate.first : hw.vram_bw_gbps;
+
+    const double gpu_dense_ms = (pred.gpu_dense_eff_gbps > 0.0)
+        ? (pred.gpu_weight_bytes / (pred.gpu_dense_eff_gbps * 1e9)) * 1000.0
         : 0.0;
+    const double gpu_mmid_ms = (pred.gpu_mmid_eff_gbps > 0.0)
+        ? (pred.gpu_active_exp_bytes / (pred.gpu_mmid_eff_gbps * 1e9)) * 1000.0
+        : 0.0;
+    const double gpu_kv_ms = (hw.vram_bw_gbps > 0.0)
+        ? (pred.gpu_kv_bytes / (hw.vram_bw_gbps * 1e9)) * 1000.0
+        : 0.0;
+    pred.gpu_bw_ms = gpu_dense_ms + gpu_mmid_ms + gpu_kv_ms;
+
+    // 2a: CPU term = max(bytes / host_ddr5_bw, (values * cycles_per_value) / (freq * n_threads * scaling_eff))
     pred.cpu_bw_ms = (hw.host_ddr5_bw_gbps > 0.0)
         ? ((pred.cpu_weight_bytes + pred.cpu_kv_bytes) / (hw.host_ddr5_bw_gbps * 1e9)) * 1000.0
         : 0.0;
+
+    const double cpu_cyc_per_val = lookup_cpu_cycles_per_val(hw, desc.quant.attention);
+    pred.cpu_eff_cycles_per_val = cpu_cyc_per_val;
+    if (cpu_cyc_per_val > 0.0 && hw.cpu_pcore_freq_ghz > 0.0 && hw.cpu_configured_threads > 0) {
+        const double cpu_vals = pred.cpu_weight_bytes * (8.0 / attn_bpw);
+        const double scale_eff = (hw.cpu_applied_scaling_eff > 0.0) ? hw.cpu_applied_scaling_eff : 1.0;
+        const double total_cpu_cycles = cpu_vals * cpu_cyc_per_val;
+        const double effective_cyc_per_ms =
+            (hw.cpu_pcore_freq_ghz * 1e9) * static_cast<double>(hw.cpu_configured_threads) * scale_eff / 1000.0;
+        pred.cpu_alu_ms = total_cpu_cycles / std::max(1.0, effective_cyc_per_ms);
+    }
+    pred.cpu_ms = std::max(pred.cpu_bw_ms, pred.cpu_alu_ms);
+
     pred.ram_scatter_ms = (hw.thp_scatter.gbps > 0.0)
         ? ((pred.ram_scatter_bytes / (hw.thp_scatter.gbps * 1e9)) * 1000.0)
         : 0.0;
@@ -449,10 +650,20 @@ RooflinePrediction predict_decode_tps(
     pred.pcie_dma_ms = (hw.h2d_dma_gbps > 0.0)
         ? ((pred.pcie_dma_bytes / (hw.h2d_dma_gbps * 1e9)) * 1000.0)
         : 0.0;
-    pred.launch_overhead_ms = (pred.n_dma_transfers * hw.h2d_launch_overhead_us) / 1000.0;
+
+    // Count GPU matrix ops across offloaded layers + output head for real per-kernel dispatch latency.
+    const int gpu_layers_offloaded = std::max<int>(
+        0, static_cast<int>(total_blocks) - static_cast<int>(std::min(i_gpu_start, total_blocks)));
+    const int n_dense_gpu_ops = (output_on_gpu ? 1 : 0) + gpu_layers_offloaded * (desc.is_moe ? 5 : 7);
+    const int n_mmid_gpu_ops  = desc.is_moe ? (gpu_layers_offloaded * 3) : 0;
+    const double gpu_launch_ms =
+        (static_cast<double>(n_dense_gpu_ops) * dense_rate.second +
+         static_cast<double>(n_mmid_gpu_ops)  * mmid_rate.second) / 1000.0;
+    const double dma_launch_ms = (pred.n_dma_transfers * hw.h2d_launch_overhead_us) / 1000.0;
+    pred.launch_overhead_ms = dma_launch_ms + gpu_launch_ms;
 
     pred.step_time_ms =
-        pred.gpu_bw_ms + pred.cpu_bw_ms +
+        pred.gpu_bw_ms + pred.cpu_ms +
         pred.ram_scatter_ms + pred.nvme_scatter_ms +
         pred.pcie_dma_ms + pred.launch_overhead_ms;
 
@@ -464,12 +675,13 @@ RooflinePrediction predict_decode_tps(
     pred.valid = true;
 
     const std::pair<double, const char *> components[] = {
-        {pred.gpu_bw_ms,          "vram_bw"},
+        {pred.gpu_bw_ms,          "gpu_kernel_surface"},
         {pred.cpu_bw_ms,          "host_ddr5_bw"},
+        {pred.cpu_alu_ms,         "cpu_vec_dot_alu"},
         {pred.ram_scatter_ms,     "thp_scatter"},
         {pred.nvme_scatter_ms,    "nvme_cold_scatter"},
         {pred.pcie_dma_ms,        "pcie_h2d_dma"},
-        {pred.launch_overhead_ms, "h2d_launch_overhead"},
+        {pred.launch_overhead_ms, "kernel_and_dma_launch"},
     };
     double max_ms = -1.0;
     for (const auto & c : components) {

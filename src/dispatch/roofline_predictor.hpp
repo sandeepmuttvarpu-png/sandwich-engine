@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace sandwich {
 namespace dispatch {
@@ -17,6 +18,38 @@ struct ScatterBenchMetric {
 
     bool operator==(const ScatterBenchMetric & o) const noexcept {
         return gbps == o.gbps && p50_us == o.p50_us && p95_us == o.p95_us;
+    }
+};
+
+struct CpuQuantAluMetric {
+    std::string quant;                   // "Q4_0", "Q4_K", "Q8_0", "IQ3_XXS", "IQ4_NL"
+    double      cycles_per_value = 0.0;  // Single-threaded L2-resident pure ALU cycles/weight
+    double      l2_1t_gbps       = 0.0;  // 1-thread L2-resident GB/s (informational)
+
+    bool operator==(const CpuQuantAluMetric & o) const noexcept {
+        return quant == o.quant &&
+               cycles_per_value == o.cycles_per_value &&
+               l2_1t_gbps == o.l2_1t_gbps;
+    }
+};
+
+struct GpuKernelSurfacePoint {
+    std::string op;                       // "mul_mat" or "mul_mat_id"
+    std::string quant;                    // "Q4_0", "Q4_K", "IQ3_XXS", "IQ4_NL"
+    int         M                 = 1;
+    int         N                 = 0;
+    int         K                 = 0;
+    int         topk              = 1;
+    int         n_experts         = 1;
+    double      achieved_gbps     = 0.0;  // Active bytes / kernel execution time
+    double      launch_latency_us = 0.0;  // Dispatch latency (us) at this op/graph
+
+    bool operator==(const GpuKernelSurfacePoint & o) const noexcept {
+        return op == o.op && quant == o.quant &&
+               M == o.M && N == o.N && K == o.K &&
+               topk == o.topk && n_experts == o.n_experts &&
+               achieved_gbps == o.achieved_gbps &&
+               launch_latency_us == o.launch_latency_us;
     }
 };
 
@@ -43,7 +76,7 @@ struct HostRooflineKey {
 
 // Host-cached empirical hardware roofline measured by HostRooflineBench (`--rebench`).
 struct HostRooflineProfile {
-    int                schema_version           = 1;
+    int                schema_version           = 2;
     std::string        timestamp;
     HostRooflineKey    key;
 
@@ -55,6 +88,18 @@ struct HostRooflineProfile {
     double             h2d_dma_gbps             = 0.0; // 1d: Pinned H2D DMA asymptotic bandwidth (GB/s)
     double             h2d_launch_overhead_us   = 0.0; // 1d: Per-transfer/batch H2D DMA launch latency (us)
     double             cuda_context_overhead_mb = 0.0; // 1e: Base CUDA context VRAM overhead (MiB)
+
+    // 2a: CPU vec_dot L2-resident ALU surface & multi-thread scaling check
+    double             cpu_pcore_freq_ghz       = 0.0;
+    int                cpu_configured_threads   = 0;
+    double             cpu_measured_scaling_eff = 1.0; // Private L2 parallel / (N * 1T)
+    double             cpu_applied_scaling_eff  = 1.0; // measured if |1 - eff| > 0.20, else 1.0
+    std::string        cpu_scaling_probe_quant  = "IQ3_XXS";
+    std::vector<CpuQuantAluMetric> cpu_alu_metrics;
+
+    // 2b: GPU mul_mat & mul_mat_id efficiency surface over (M, N, K, topk, n_experts, quant)
+    double             gpu_kernel_launch_us     = 0.0;
+    std::vector<GpuKernelSurfacePoint> gpu_kernel_surface;
 
     std::string        nvme_backend             = "pread";
     double             benchmark_duration_ms    = 0.0;
@@ -95,8 +140,13 @@ struct RooflinePrediction {
     double      tier1_cache_bytes      = 0.0;
     double      tier1_hit_rate         = 0.0;
     double      n_dma_transfers        = 0.0;
+    double      gpu_dense_eff_gbps     = 0.0;
+    double      gpu_mmid_eff_gbps      = 0.0;
+    double      cpu_eff_cycles_per_val = 0.0;
     double      gpu_bw_ms              = 0.0;
     double      cpu_bw_ms              = 0.0;
+    double      cpu_alu_ms             = 0.0;
+    double      cpu_ms                 = 0.0;
     double      ram_scatter_ms         = 0.0;
     double      nvme_scatter_ms        = 0.0;
     double      pcie_dma_ms            = 0.0;
