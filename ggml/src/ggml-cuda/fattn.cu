@@ -523,8 +523,24 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
             }
         } break;
         case 256:
-            GGML_ASSERT(V->ne[0] == 256);
-            ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2<256, 256>(ctx, dst);
+            if (V->ne[0] == 128) {
+                // Padded turbo KV cache for 192->256 (V is 128): gqa_ratio is a multiple of 8 or 16.
+                float max_bias = 0.0f;
+                memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
+                const bool use_gqa_opt = mask && max_bias == 0.0f;
+                GGML_ASSERT(use_gqa_opt);
+                GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
+                const int gqa_ratio = Q->ne[2] / K->ne[2];
+                if (gqa_ratio % 16 == 0) {
+                    ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<256, 128, 16>(ctx, dst);
+                } else {
+                    GGML_ASSERT(gqa_ratio % 8 == 0);
+                    ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<256, 128,  8>(ctx, dst);
+                }
+            } else {
+                GGML_ASSERT(V->ne[0] == 256);
+                ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2<256, 256>(ctx, dst);
+            }
             break;
         case 320:
             // For Mistral Small 4, go straight to the ncols1 switch (ncols2=32-only build).
@@ -540,6 +556,22 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
                 GGML_ASSERT(gqa_ratio % 32 == 0);
 
                 ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<320, 256, 32>(ctx, dst);
+            }
+            break;
+        case 384:
+            // Padded turbo KV cache for 320->384 (V is 256, ncols2=32).
+            GGML_ASSERT(V->ne[0] == 256);
+            {
+                float max_bias = 0.0f;
+                memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
+
+                const bool use_gqa_opt = mask && max_bias == 0.0f;
+                GGML_ASSERT(use_gqa_opt);
+                GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
+                const int gqa_ratio = Q->ne[2] / K->ne[2];
+                GGML_ASSERT(gqa_ratio % 32 == 0);
+
+                ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<384, 256, 32>(ctx, dst);
             }
             break;
         case 512:
@@ -601,6 +633,16 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
             } else {
                 ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<576, 512,  4>(ctx, dst);
             }
+        } break;
+        case 640: {
+            // Padded turbo KV cache for 576->640 MLA (V is 512, compiled for ncols2=16).
+            GGML_ASSERT(V->ne[0] == 512);
+            float max_bias = 0.0f;
+            memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
+            const bool use_gqa_opt = mask && max_bias == 0.0f;
+            GGML_ASSERT(use_gqa_opt);
+            GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
+            ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<640, 512, 16>(ctx, dst);
         } break;
         default:
             GGML_ABORT("fatal error");
@@ -975,7 +1017,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_heuristic(
         case 128:
         case 112:
         case 256:
-            if (V->ne[0] != K->ne[0]) {
+            if (V->ne[0] == 128) {
+                if (!gqa_opt_applies || gqa_ratio % 8 != 0) {
+                    return BEST_FATTN_KERNEL_NONE;
+                }
+            } else if (V->ne[0] != K->ne[0]) {
                 return BEST_FATTN_KERNEL_NONE;
             }
             break;
@@ -988,6 +1034,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_heuristic(
             }
             break;
         case 320:
+        case 384:
             if (V->ne[0] != 256 || !gqa_opt_applies) {
                 return BEST_FATTN_KERNEL_NONE;
             }
@@ -1004,6 +1051,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_heuristic(
             }
             break;
         case 576:
+        case 640:
             if (V->ne[0] != 512) {
                 return BEST_FATTN_KERNEL_NONE;
             }
@@ -1024,8 +1072,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_heuristic(
     }
 
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:
-    // 192 satisfies % 64 == 0 but has no vec instance (DKQ != DV); force it onto the MMA path.
-    const bool can_use_vector_kernel = Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
+    // Asymmetric head dims (192->256/128, 320->384/256, 576->640/512) have no vec instance; require DKQ == DV.
+    const bool can_use_vector_kernel = Q->ne[0] == V->ne[0] && Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
 
     // A list of K/V rows (ggml_flash_attn_ext_set_kv_rows()) is gathered by the MMA kernels only, at D = 128 and 256.
     if (dst->src[5] != nullptr) {
@@ -1091,7 +1139,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_heuristic(
         return BEST_FATTN_KERNEL_MMA_F16;
     }
 
-    const int ncols2_max = Q->ne[0] == 320 ? 32 : ((Q->ne[0] == 576 || Q->ne[0] == 192) ? 16 : 8);
+    const int ncols2_max = (Q->ne[0] == 320 || Q->ne[0] == 384) ? 32 :
+        ((Q->ne[0] == 576 || Q->ne[0] == 640 || Q->ne[0] == 192 || (Q->ne[0] == 256 && V->ne[0] == 128)) ? 16 : 8);
     int gqa_ratio_eff = 1;
     while (max_bias == 0.0f && gqa_ratio % (2*gqa_ratio_eff) == 0 && gqa_ratio_eff < ncols2_max) {
         gqa_ratio_eff *= 2;
@@ -1383,4 +1432,8 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
 bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
     return ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
+}
+
+int ggml_backend_cuda_fattn_heuristic_kernel(int device, const struct ggml_tensor * dst) {
+    return static_cast<int>(ggml_cuda_get_best_fattn_kernel_heuristic(device, dst));
 }

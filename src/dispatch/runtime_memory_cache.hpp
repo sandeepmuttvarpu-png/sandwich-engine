@@ -36,6 +36,7 @@ struct RuntimeMemoryEntry {
     double           alloc_post_load_mb  = 0.0;
     double           alloc_peak_mb       = 0.0;
     double           driver_post_load_mb = 0.0;
+    double           free_at_start_mb    = 0.0; // cudaMemGetInfo free VRAM captured before model load
     std::string      timestamp;
 
     bool valid() const noexcept;
@@ -45,7 +46,16 @@ struct RuntimeMemoryEntry {
 // after a model's first clean execution at a given (model_fingerprint, n_ctx, n_ubatch, kv_k, kv_v).
 class RuntimeMemoryCache {
 public:
+    static constexpr double MAX_PLAUSIBLE_DRIVER_OVERHEAD_MB = 1024.0;
+    static constexpr double STARTUP_VRAM_CONTENTION_TOLERANCE_MB = 64.0;
+
     static std::string default_cache_path();
+
+    static bool is_clean_sample(
+        const RuntimeMemoryEntry & entry,
+        double total_vram_mb = 0.0,
+        double base_ctx_mb = 89.0,
+        std::string * reject_reason = nullptr);
 
     static std::optional<RuntimeMemoryEntry> lookup(
         const RuntimeMemoryKey & key,
@@ -53,7 +63,9 @@ public:
 
     static bool upsert(
         const RuntimeMemoryEntry & entry,
-        const std::string & cache_path = default_cache_path());
+        const std::string & cache_path = default_cache_path(),
+        double total_vram_mb = 0.0,
+        double base_ctx_mb = 89.0);
 
     static std::string entry_to_json(const RuntimeMemoryEntry & entry);
     static std::optional<RuntimeMemoryEntry> entry_from_json(const std::string & json_str);

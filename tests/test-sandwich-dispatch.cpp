@@ -2415,6 +2415,70 @@ static void test_runtime_memory_cache_roundtrip_miss_and_ngl_divergence() {
            plan_warm_a.gpu_layers, plan_warm_b.gpu_layers);
 }
 
+static void test_runtime_memory_cache_contended_rejection() {
+    printf("[test_runtime_memory_cache_contended_rejection] Starting...\n");
+
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir = fs::temp_directory_path() / "sandwich_test_mem_cache_contended";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+    const fs::path cache_file = tmp_dir / "runtime_memory_cache.json";
+
+    constexpr double TOTAL_VRAM_MB = 7680.0;
+    constexpr double BASE_CTX_MB   = 93.0;
+
+    sandwich::dispatch::RuntimeMemoryEntry clean;
+    clean.key.model_fingerprint = "fnv1a64:deadbeefcafebabe";
+    clean.key.n_ctx             = 4096;
+    clean.key.n_ubatch          = 512;
+    clean.key.kv_type_k         = "turbo4";
+    clean.key.kv_type_v         = "turbo4";
+    clean.lazy_vmm_commit_mb    = 10.0;
+    clean.driver_overhead_mb    = 140.57;
+    clean.alloc_post_load_mb    = 6800.0;
+    clean.alloc_peak_mb         = 6810.0;
+    clean.driver_post_load_mb   = 6940.57;
+    clean.free_at_start_mb      = 7580.0; // clean: >= 7680 - 93 - 64 = 7523.0
+
+    SANDWICH_TEST_CHECK(sandwich::dispatch::RuntimeMemoryCache::is_clean_sample(clean, TOTAL_VRAM_MB, BASE_CTX_MB));
+    SANDWICH_TEST_CHECK(sandwich::dispatch::RuntimeMemoryCache::upsert(clean, cache_file.string(), TOTAL_VRAM_MB, BASE_CTX_MB));
+
+    // (a) Contended VRAM at start (another process holds ~3.4 GiB -> free_at_start < total - base_ctx - 64)
+    auto contended_free = clean;
+    contended_free.free_at_start_mb   = 4100.0;
+    contended_free.driver_overhead_mb = 500.0;
+    SANDWICH_TEST_CHECK(!sandwich::dispatch::RuntimeMemoryCache::is_clean_sample(contended_free, TOTAL_VRAM_MB, BASE_CTX_MB));
+    SANDWICH_TEST_CHECK(!sandwich::dispatch::RuntimeMemoryCache::upsert(contended_free, cache_file.string(), TOTAL_VRAM_MB, BASE_CTX_MB));
+
+    // (b) Implausible driver overhead (> 1024 MiB, e.g. observed 7221.77 MiB under contention, or < 0)
+    auto contended_oh_high = clean;
+    contended_oh_high.driver_overhead_mb = 7221.77;
+    SANDWICH_TEST_CHECK(!sandwich::dispatch::RuntimeMemoryCache::is_clean_sample(contended_oh_high, TOTAL_VRAM_MB, BASE_CTX_MB));
+    SANDWICH_TEST_CHECK(!sandwich::dispatch::RuntimeMemoryCache::upsert(contended_oh_high, cache_file.string(), TOTAL_VRAM_MB, BASE_CTX_MB));
+
+    auto negative_oh = clean;
+    negative_oh.driver_overhead_mb = -1.0;
+    SANDWICH_TEST_CHECK(!sandwich::dispatch::RuntimeMemoryCache::is_clean_sample(negative_oh, TOTAL_VRAM_MB, BASE_CTX_MB));
+    SANDWICH_TEST_CHECK(!sandwich::dispatch::RuntimeMemoryCache::upsert(negative_oh, cache_file.string(), TOTAL_VRAM_MB, BASE_CTX_MB));
+
+    // (c) Allocator peak below allocator post-load
+    auto bad_peak = clean;
+    bad_peak.alloc_peak_mb = clean.alloc_post_load_mb - 1.0;
+    SANDWICH_TEST_CHECK(!sandwich::dispatch::RuntimeMemoryCache::is_clean_sample(bad_peak, TOTAL_VRAM_MB, BASE_CTX_MB));
+    SANDWICH_TEST_CHECK(!sandwich::dispatch::RuntimeMemoryCache::upsert(bad_peak, cache_file.string(), TOTAL_VRAM_MB, BASE_CTX_MB));
+
+    // Clean entry MUST remain intact and un-overwritten, preserving free_at_start_mb provenance
+    const auto reloaded = sandwich::dispatch::RuntimeMemoryCache::lookup(clean.key, cache_file.string());
+    SANDWICH_TEST_CHECK(reloaded.has_value());
+    SANDWICH_TEST_CHECK(std::abs(reloaded->driver_overhead_mb - 140.57) < 1e-6);
+    SANDWICH_TEST_CHECK(std::abs(reloaded->alloc_peak_mb - 6810.0) < 1e-6);
+    SANDWICH_TEST_CHECK(std::abs(reloaded->free_at_start_mb - 7580.0) < 1e-6);
+
+    fs::remove_all(tmp_dir, ec);
+    printf("  [PASS] test_runtime_memory_cache_contended_rejection (clean entry preserved across 4 rejections)\n");
+}
+
 static void test_roofline_predictor_pure_and_monotone() {
     printf("[test_roofline_predictor_pure_and_monotone] Starting...\n");
 
@@ -2501,6 +2565,7 @@ int main() {
     test_autotune_array_heads_across_five_archs();
     test_host_roofline_profile_json_roundtrip_and_invalidation();
     test_runtime_memory_cache_roundtrip_miss_and_ngl_divergence();
+    test_runtime_memory_cache_contended_rejection();
     test_roofline_predictor_pure_and_monotone();
     printf("=== All Sandwich Dispatch Tests Passed Successfully! ===\n");
     return 0;

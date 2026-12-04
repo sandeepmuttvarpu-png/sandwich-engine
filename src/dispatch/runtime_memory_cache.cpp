@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -135,6 +136,7 @@ json entry_to_json_obj(const RuntimeMemoryEntry & e) {
         {"alloc_post_load_mb",  e.alloc_post_load_mb},
         {"alloc_peak_mb",       e.alloc_peak_mb},
         {"driver_post_load_mb", e.driver_post_load_mb},
+        {"free_at_start_mb",    e.free_at_start_mb},
         {"timestamp",           e.timestamp},
     };
 }
@@ -150,6 +152,7 @@ std::optional<RuntimeMemoryEntry> entry_from_json_obj(const json & j) {
     e.alloc_post_load_mb  = j.value("alloc_post_load_mb", 0.0);
     e.alloc_peak_mb       = j.value("alloc_peak_mb", 0.0);
     e.driver_post_load_mb = j.value("driver_post_load_mb", 0.0);
+    e.free_at_start_mb    = j.value("free_at_start_mb", 0.0);
     e.timestamp           = j.value("timestamp", "");
     if (!e.valid()) {
         return std::nullopt;
@@ -236,7 +239,51 @@ bool RuntimeMemoryKey::valid() const noexcept {
 }
 
 bool RuntimeMemoryEntry::valid() const noexcept {
-    return key.valid() && lazy_vmm_commit_mb >= 0.0 && driver_overhead_mb >= 0.0;
+    return key.valid() &&
+           std::isfinite(lazy_vmm_commit_mb)  && lazy_vmm_commit_mb >= 0.0 &&
+           std::isfinite(driver_overhead_mb)  && driver_overhead_mb >= 0.0 &&
+           driver_overhead_mb <= RuntimeMemoryCache::MAX_PLAUSIBLE_DRIVER_OVERHEAD_MB &&
+           std::isfinite(alloc_post_load_mb)  && alloc_post_load_mb >= 0.0 &&
+           std::isfinite(alloc_peak_mb)       && alloc_peak_mb >= alloc_post_load_mb &&
+           std::isfinite(driver_post_load_mb) && driver_post_load_mb >= 0.0 &&
+           std::isfinite(free_at_start_mb)    && free_at_start_mb >= 0.0;
+}
+
+bool RuntimeMemoryCache::is_clean_sample(
+    const RuntimeMemoryEntry & entry,
+    double total_vram_mb,
+    double base_ctx_mb,
+    std::string * reject_reason) {
+
+    auto fail = [&](const std::string & msg) {
+        if (reject_reason) {
+            *reject_reason = msg;
+        }
+        return false;
+    };
+
+    if (!entry.key.valid()) {
+        return fail("invalid cache key");
+    }
+    if (!std::isfinite(entry.driver_overhead_mb) ||
+        entry.driver_overhead_mb < 0.0 ||
+        entry.driver_overhead_mb > MAX_PLAUSIBLE_DRIVER_OVERHEAD_MB) {
+        return fail("implausible driver_overhead_mb");
+    }
+    if (!std::isfinite(entry.alloc_post_load_mb) || !std::isfinite(entry.alloc_peak_mb) ||
+        entry.alloc_peak_mb < entry.alloc_post_load_mb) {
+        return fail("allocator_peak < allocator_post_load");
+    }
+    if (!std::isfinite(entry.lazy_vmm_commit_mb) || entry.lazy_vmm_commit_mb < 0.0) {
+        return fail("negative lazy_vmm_commit_mb");
+    }
+    if (total_vram_mb > 0.0) {
+        const double min_clean_free_mb = total_vram_mb - std::max(0.0, base_ctx_mb) - STARTUP_VRAM_CONTENTION_TOLERANCE_MB;
+        if (!std::isfinite(entry.free_at_start_mb) || entry.free_at_start_mb < min_clean_free_mb) {
+            return fail("contended free_at_start_mb below clean baseline");
+        }
+    }
+    return true;
 }
 
 std::string RuntimeMemoryCache::default_cache_path() {
@@ -278,9 +325,11 @@ std::optional<RuntimeMemoryEntry> RuntimeMemoryCache::lookup(
 
 bool RuntimeMemoryCache::upsert(
     const RuntimeMemoryEntry & entry,
-    const std::string & cache_path) {
+    const std::string & cache_path,
+    double total_vram_mb,
+    double base_ctx_mb) {
 
-    if (!entry.valid() || cache_path.empty()) {
+    if (!entry.valid() || !is_clean_sample(entry, total_vram_mb, base_ctx_mb) || cache_path.empty()) {
         return false;
     }
 

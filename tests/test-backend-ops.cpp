@@ -12892,6 +12892,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(192, 128, 8, {8, 1}, 4096, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {20, 1}, 512, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
 
+    // FLASH_ATTN_EXT MMA: turbo4 padded asymmetric head dims (576->640/512, 192->256/128, 320->384/256)
+    test_cases.emplace_back(new test_flash_attn_ext(640, 512, 1, {20, 1}, 512,  1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0, {0, 1, 2, 3}, true, true));
+    test_cases.emplace_back(new test_flash_attn_ext(640, 512, 1, {20, 1}, 512, 16, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0, {0, 1, 2, 3}, true, true));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 128, 4, { 8, 1}, 512,  1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0));
+    test_cases.emplace_back(new test_flash_attn_ext(384, 256, 2, {32, 1}, 512,  1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0));
+
     // FLASH_ATTN_EXT MMA, swizzled K/V tiles, power-of-two stride: nbatch_K2 = 32, 64, 128, 256.
     test_cases.emplace_back(new test_flash_attn_ext( 64,  64, 8, {8, 1}, 4096,  4, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {4, 1}, 4096,  8, true,  true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
@@ -13914,6 +13920,205 @@ static bool run_fa_vec_slice(ggml_backend_t backend, ggml_backend_t backend_cpu,
     return n_fail == 0;
 }
 
+// Verify turbo4 padded-dim FA (K hd=576 padded to 640, V hd=512 view of K) against unpadded F16 at hd=576,
+// isolating padding/stride/V-view correctness from quant noise, and explicitly asserting that
+// padded turbo4 blocks with zeroed scale (even with non-zero nibble bytes) dequantize to exact zero.
+static bool run_fa_turbo4_padding_isolation(ggml_backend_t backend, ggml_backend_t backend_cpu, const char * op_names_filter) {
+    if (!op_names_filter_selects(op_names_filter, "FLASH_ATTN_EXT")) {
+        return true;
+    }
+    if (ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return true;
+    }
+
+    struct block_turbo4_layout {
+        ggml_fp16_t norm;
+        uint8_t     qs[64];
+    };
+    static_assert(sizeof(block_turbo4_layout) == 66, "block_turbo4_0 size mismatch");
+    const ggml_type_traits * turbo4_traits = ggml_get_type_traits(GGML_TYPE_TURBO4_0);
+    if (!turbo4_traits || !turbo4_traits->to_float || !ggml_quantize_requires_imatrix(GGML_TYPE_TURBO4_0) == false) {
+        // ggml_quantize_chunk dispatches GGML_TYPE_TURBO4_0 without imatrix
+    }
+    if (!turbo4_traits || !turbo4_traits->to_float) {
+        printf("  FAIL fa_turbo4_padding_isolation: missing GGML_TYPE_TURBO4_0 traits\n");
+        return false;
+    }
+
+    // Part 1: verify padded block dequantizes to exact zero when scale=0 even if qs nibbles are non-zero (0xFF),
+    // and that quantization of zeroed lanes produces norm=0 -> exact 0.0f on dequant.
+    {
+        std::vector<float> zero_block_in(128, 0.0f);
+        std::vector<block_turbo4_layout> blk(1);
+        blk[0].norm = ggml_fp32_to_fp16(1.25f);
+        std::memset(blk[0].qs, 0xFF, sizeof(blk[0].qs));
+        ggml_quantize_chunk(GGML_TYPE_TURBO4_0, zero_block_in.data(), blk.data(), 0, 1, 128, nullptr);
+        std::vector<float> deq(128, -999.0f);
+        turbo4_traits->to_float(blk.data(), deq.data(), 128);
+        float max_zero_deq = 0.0f;
+        for (float v : deq) {
+            max_zero_deq = std::max(max_zero_deq, std::abs(v));
+        }
+        if (max_zero_deq != 0.0f) {
+            printf("  FAIL fa_turbo4_padding_isolation: quantized zero block dequant max=%g != 0\n", max_zero_deq);
+            return false;
+        }
+        // Explicitly set stale non-zero nibbles with norm=0 and assert dequantize stays 0.0f
+        blk[0].norm = ggml_fp32_to_fp16(0.0f);
+        std::memset(blk[0].qs, 0xFF, sizeof(blk[0].qs));
+        turbo4_traits->to_float(blk.data(), deq.data(), 128);
+        for (float v : deq) {
+            if (v != 0.0f) {
+                printf("  FAIL fa_turbo4_padding_isolation: norm=0 with qs=0xFF dequantized to %g\n", v);
+                return false;
+            }
+        }
+    }
+
+    // Part 2: Run CUDA FLASH_ATTN_EXT with K hd=576->640 TURBO4_0, V=512 view of K vs unpadded CPU F16 at hd=576,
+    // plus verify zeroed tail blocks (norm=0, qs=0xFF) contribute identically 0 even with large non-zero Q[512..639].
+    const int64_t hsk_unpadded = 576;
+    const int64_t hsk_padded   = 640;
+    const int64_t hsv          = 512;
+    const int64_t nh           = 1;
+    const int64_t gqa          = 20;
+    const int64_t kv           = 512;
+    const float   scale        = 1.0f / std::sqrt((float) hsk_padded);
+
+    float overall_max_abs_err = 0.0f;
+    float zero_scale_probe_diff = 0.0f;
+
+    for (int64_t nb : {1, 16}) {
+        std::mt19937 rng(1337 + (uint32_t) nb);
+        std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+        std::vector<float> q_pad_data(hsk_padded * nb * nh * gqa, 0.0f);
+        std::vector<float> q_ref_data(hsk_unpadded * nb * nh * gqa, 0.0f);
+        for (int64_t r = 0; r < nb * nh * gqa; ++r) {
+            for (int64_t d = 0; d < hsk_unpadded; ++d) {
+                const float val = dist(rng);
+                q_pad_data[r * hsk_padded + d]   = val;
+                q_ref_data[r * hsk_unpadded + d] = val;
+            }
+        }
+
+        // Quantize K (hd=576 zero-padded to 640) into TURBO4_0, and also build zero-tail variant to test lanes 512..639
+        std::vector<float> k_f32_padded(hsk_padded * kv * nh, 0.0f);
+        for (int64_t r = 0; r < kv * nh; ++r) {
+            for (int64_t d = 0; d < hsk_unpadded; ++d) {
+                k_f32_padded[r * hsk_padded + d] = dist(rng);
+            }
+        }
+        std::vector<block_turbo4_layout> k_turbo((hsk_padded / 128) * kv * nh);
+        ggml_quantize_chunk(GGML_TYPE_TURBO4_0, k_f32_padded.data(), k_turbo.data(), 0, kv * nh, hsk_padded, nullptr);
+
+        // Build unpadded F16 K(576) and V(512) directly from dequant(k_turbo) so quantization noise is 0 and
+        // any error isolates padding, stride, V-view slicing, and F16 tensor-core accumulation.
+        std::vector<float> k_deq_padded(hsk_padded * kv * nh, 0.0f);
+        turbo4_traits->to_float(k_turbo.data(), k_deq_padded.data(), hsk_padded * kv * nh);
+
+        std::vector<ggml_fp16_t> k_ref_f16(hsk_unpadded * kv * nh);
+        std::vector<ggml_fp16_t> v_ref_f16(hsv * kv * nh);
+        for (int64_t r = 0; r < kv * nh; ++r) {
+            for (int64_t d = 0; d < hsk_unpadded; ++d) {
+                k_ref_f16[r * hsk_unpadded + d] = ggml_fp32_to_fp16(k_deq_padded[r * hsk_padded + d]);
+            }
+            for (int64_t d = 0; d < hsv; ++d) {
+                v_ref_f16[r * hsv + d] = ggml_fp32_to_fp16(k_deq_padded[r * hsk_padded + d]);
+            }
+        }
+
+        std::vector<ggml_fp16_t> mask_f16(kv * nb);
+        for (int64_t j = 0; j < nb; ++j) {
+            for (int64_t i = 0; i < kv; ++i) {
+                mask_f16[j * kv + i] = ggml_fp32_to_fp16(i <= j + (kv - nb) ? 0.0f : -INFINITY);
+            }
+        }
+
+        auto eval_graph = [&](ggml_backend_t b, int64_t hsk_g, ggml_type t_kv, bool v_view,
+                              const void * q_ptr, const void * k_ptr, const void * v_ptr) -> std::vector<float> {
+            ggml_init_params p = { 32 * 1024 * 1024, nullptr, true };
+            ggml_context * ctx = ggml_init(p);
+            ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk_g, nb, nh * gqa, 1);
+            ggml_tensor * k = ggml_new_tensor_4d(ctx, t_kv,          hsk_g, kv, nh,       1);
+            ggml_tensor * v = v_view
+                ? ggml_view_4d(ctx, k, hsv, kv, nh, 1, k->nb[1], k->nb[2], k->nb[3], 0)
+                : ggml_new_tensor_4d(ctx, t_kv, hsv, kv, nh, 1);
+            ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, 1);
+            ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, scale, 0.0f, 0.0f);
+            ggml_prec_set_acc(out, GGML_PREC_F32);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, out);
+
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, b);
+            ggml_backend_tensor_set(q, q_ptr, 0, ggml_nbytes(q));
+            ggml_backend_tensor_set(k, k_ptr, 0, ggml_nbytes(k));
+            if (!v_view) {
+                ggml_backend_tensor_set(v, v_ptr, 0, ggml_nbytes(v));
+            }
+            ggml_backend_tensor_set(m, mask_f16.data(), 0, ggml_nbytes(m));
+            ggml_backend_graph_compute(b, gf);
+            std::vector<float> res(ggml_nelements(out));
+            ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return res;
+        };
+
+        const std::vector<float> out_cuda = eval_graph(backend,     hsk_padded,   GGML_TYPE_TURBO4_0, true,
+                                                       q_pad_data.data(), k_turbo.data(),   nullptr);
+        const std::vector<float> out_ref  = eval_graph(backend_cpu, hsk_unpadded, GGML_TYPE_F16,      false,
+                                                       q_ref_data.data(), k_ref_f16.data(), v_ref_f16.data());
+
+        float max_abs_err = 0.0f;
+        for (size_t i = 0; i < out_cuda.size(); ++i) {
+            if (!std::isfinite(out_cuda[i]) || !std::isfinite(out_ref[i])) {
+                printf("  FAIL fa_turbo4_padding_isolation: non-finite output at nb=%lld idx=%zu\n", (long long) nb, i);
+                return false;
+            }
+            max_abs_err = std::max(max_abs_err, std::abs(out_cuda[i] - out_ref[i]));
+        }
+        overall_max_abs_err = std::max(overall_max_abs_err, max_abs_err);
+        if (max_abs_err > 5e-3f) {
+            printf("  FAIL fa_turbo4_padding_isolation: nb=%lld max_abs_err=%g > 5e-3\n", (long long) nb, max_abs_err);
+            return false;
+        }
+
+        // Also assert that when a padded tail block [512..639] has norm=0 and stale qs=0xFF,
+        // probing lanes 576..639 with Q=+50.0f produces bit-identical GPU output to Q[576..639]=0.0f.
+        if (nb == 1) {
+            std::vector<block_turbo4_layout> k_zero_tail = k_turbo;
+            for (int64_t r = 0; r < kv * nh; ++r) {
+                block_turbo4_layout & tail_blk = k_zero_tail[r * (hsk_padded / 128) + 4];
+                tail_blk.norm = ggml_fp32_to_fp16(0.0f);
+                std::memset(tail_blk.qs, 0xFF, sizeof(tail_blk.qs));
+            }
+            std::vector<float> q_probe = q_pad_data;
+            for (int64_t r = 0; r < nb * nh * gqa; ++r) {
+                for (int64_t d = hsk_unpadded; d < hsk_padded; ++d) {
+                    q_probe[r * hsk_padded + d] = 50.0f;
+                }
+            }
+            const std::vector<float> out_z0 = eval_graph(backend, hsk_padded, GGML_TYPE_TURBO4_0, true,
+                                                         q_pad_data.data(), k_zero_tail.data(), nullptr);
+            const std::vector<float> out_zp = eval_graph(backend, hsk_padded, GGML_TYPE_TURBO4_0, true,
+                                                         q_probe.data(),    k_zero_tail.data(), nullptr);
+            for (size_t i = 0; i < out_z0.size(); ++i) {
+                zero_scale_probe_diff = std::max(zero_scale_probe_diff, std::abs(out_z0[i] - out_zp[i]));
+            }
+            if (zero_scale_probe_diff != 0.0f) {
+                printf("  FAIL fa_turbo4_padding_isolation: zero-scale padded block leaked into output (diff=%g)\n",
+                       zero_scale_probe_diff);
+                return false;
+            }
+        }
+    }
+
+    printf("  PASS fa_turbo4_padding_isolation: (640,512) TURBO4_0 vs unpadded (576,512) F16 max_abs_err=%.6g, zero_scale_probe_diff=%.6g\n",
+           overall_max_abs_err, zero_scale_probe_diff);
+    return true;
+}
+
 static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mode mode, const char * op_names_filter, const char * params_filter,
                          printer * output_printer, const char * test_file_path, int parallel_workers) {
     auto filter_test_cases = [](std::vector<std::unique_ptr<test_case>> & test_cases, const char * params_filter) {
@@ -14052,8 +14257,9 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
         output_printer->print_failed_tests(failed_tests);
 
         const bool slice_ok = run_fa_vec_slice(backend, backend_cpu.get(), op_names_filter);
+        const bool turbo_pad_ok = run_fa_turbo4_padding_isolation(backend, backend_cpu.get(), op_names_filter);
 
-        return n_ok == tests_run && slice_ok;
+        return n_ok == tests_run && slice_ok && turbo_pad_ok;
     }
 
     if (mode == MODE_GRAD) {

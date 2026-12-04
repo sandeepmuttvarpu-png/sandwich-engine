@@ -1,6 +1,8 @@
 #include "arg.h"
 #include "common.h"
+#include "hardware_profiler.hpp"
 #include "log.h"
+#include "roofline_predictor.hpp"
 #include "runtime_memory_cache.hpp"
 
 #include "cli-context.h"
@@ -65,6 +67,14 @@ int llama_cli(int argc, char ** argv) {
 
     cli_context ctx_cli(params);
 
+#ifdef GGML_USE_CUDA
+    size_t   pre_load_free_b  = 0;
+    size_t   pre_load_total_b = 0;
+    if (ggml_backend_cuda_get_device_count() > 0) {
+        ggml_backend_cuda_get_device_memory(0, &pre_load_free_b, &pre_load_total_b);
+    }
+#endif
+
     const bool init_ok = ctx_cli.init();
 #ifdef GGML_USE_CUDA
     size_t   post_load_free_b  = 0;
@@ -123,7 +133,31 @@ int llama_cli(int argc, char ** argv) {
             mem_entry.alloc_post_load_mb    = static_cast<double>(post_load_alloc_b) / (1024.0 * 1024.0);
             mem_entry.alloc_peak_mb         = static_cast<double>(peak_b) / (1024.0 * 1024.0);
             mem_entry.driver_post_load_mb   = static_cast<double>(post_used_b) / (1024.0 * 1024.0);
-            (void) sandwich::dispatch::RuntimeMemoryCache::upsert(mem_entry);
+            mem_entry.free_at_start_mb      = static_cast<double>(pre_load_free_b) / (1024.0 * 1024.0);
+
+            const double total_vram_mb = static_cast<double>(pre_load_total_b > 0 ? pre_load_total_b : post_load_total_b) / (1024.0 * 1024.0);
+            double base_ctx_mb = static_cast<double>(sandwich::dispatch::BASE_CUDA_CONTEXT_OVERHEAD_MB);
+            if (const auto cached_hw = sandwich::dispatch::HostRooflineProfile::load_cached();
+                cached_hw && cached_hw->cuda_context_overhead_mb > 0.0) {
+                base_ctx_mb = cached_hw->cuda_context_overhead_mb;
+            }
+            std::string reject_reason;
+            if (sandwich::dispatch::RuntimeMemoryCache::is_clean_sample(mem_entry, total_vram_mb, base_ctx_mb, &reject_reason)) {
+                (void) sandwich::dispatch::RuntimeMemoryCache::upsert(
+                    mem_entry,
+                    sandwich::dispatch::RuntimeMemoryCache::default_cache_path(),
+                    total_vram_mb,
+                    base_ctx_mb);
+            } else {
+                fprintf(stderr,
+                        "[RUNTIME_MEM_CACHE] skipped persisting contended/implausible sample (%s): free_at_start=%.2f MiB total=%.2f MiB driver_overhead=%.2f MiB alloc_post_load=%.2f MiB alloc_peak=%.2f MiB\n",
+                        reject_reason.c_str(),
+                        mem_entry.free_at_start_mb,
+                        total_vram_mb,
+                        mem_entry.driver_overhead_mb,
+                        mem_entry.alloc_post_load_mb,
+                        mem_entry.alloc_peak_mb);
+            }
         }
     }
 #endif

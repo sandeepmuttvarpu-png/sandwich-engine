@@ -289,6 +289,43 @@ int main(int argc, char ** argv) {
     ggml_backend_buffer_free(path_b.buf);
     ggml_free(path_b.ctx);
 
+    // Step 4 Gate: Regression guard for turbo4 padded-head-dim FA dispatch predicate
+    {
+        struct PaddedCase {
+            int64_t hsk;
+            int64_t hsv;
+            int64_t gqa;
+            bool    v_view;
+        };
+        const PaddedCase cases[] = {
+            {640, 512, 20, true},  // 576->640 MLA (GLM-4.7-Flash)
+            {256, 128,  8, false}, // 192->256 GQA=8
+            {256, 128, 16, false}, // 192->256 GQA=16
+            {384, 256, 32, false}, // 320->384 GQA=32 (Mistral Small 4)
+        };
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        for (const auto & pc : cases) {
+            struct ggml_init_params params = { 4 * 1024 * 1024, nullptr, true };
+            ggml_context * ctx = ggml_init(params);
+            ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32,      pc.hsk, 1, pc.gqa, 1);
+            ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_TURBO4_0, pc.hsk, 256, 1,    1);
+            ggml_tensor * v = pc.v_view
+                ? ggml_view_4d(ctx, k, pc.hsv, 256, 1, 1, k->nb[1], k->nb[2], k->nb[3], 0)
+                : ggml_new_tensor_4d(ctx, GGML_TYPE_TURBO4_0, pc.hsv, 256, 1, 1);
+            ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16,      256, 1, 1, 1);
+            ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f / sqrtf((float) pc.hsk), 0.0f, 0.0f);
+            const int heuristic_kernel = ggml_backend_cuda_fattn_heuristic_kernel(0, out);
+            const bool dev_supported   = ggml_backend_dev_supports_op(dev, out);
+            printf("[Padded FA Dispatch] (%lld,%lld) gqa=%lld TURBO4_0 -> heuristic_kernel=%d supported=%d\n",
+                   (long long) pc.hsk, (long long) pc.hsv, (long long) pc.gqa,
+                   heuristic_kernel, (int) dev_supported);
+            assert(heuristic_kernel != 0 && "ggml_cuda_get_best_fattn_kernel_heuristic returned BEST_FATTN_KERNEL_NONE for padded turbo4 dims!");
+            assert(dev_supported && "ggml_backend_dev_supports_op returned false for padded turbo4 dims!");
+            ggml_free(ctx);
+        }
+        printf("[RESULT] PADDED TURBO4 FA DISPATCH PREDICATE REGRESSION GUARD PASSED (4/4).\n");
+    }
+
     ggml_backend_free(backend);
 
     printf("\n[RESULT] ALL 3 PATHS (A, B, C) PASSED ZERO-STATE-BLEED REGRESSION GATE.\n");
