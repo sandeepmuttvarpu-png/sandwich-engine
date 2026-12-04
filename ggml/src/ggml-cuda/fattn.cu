@@ -1014,22 +1014,23 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_heuristic(
         case  72:
         case  80:
         case  96:
-        case 128:
         case 112:
+            if (V->ne[0] != K->ne[0]) {
+                return BEST_FATTN_KERNEL_NONE;
+            }
+            break;
+        case 128:
+            if (V->ne[0] != K->ne[0] || !gqa_opt_applies || gqa_ratio % 8 != 0) {
+                return BEST_FATTN_KERNEL_NONE;
+            }
+            break;
         case 256:
-            if (V->ne[0] == 128) {
-                if (!gqa_opt_applies || gqa_ratio % 8 != 0) {
-                    return BEST_FATTN_KERNEL_NONE;
-                }
-            } else if (V->ne[0] != K->ne[0]) {
+            if (V->ne[0] != 128 && V->ne[0] != K->ne[0]) {
                 return BEST_FATTN_KERNEL_NONE;
             }
             break;
         case 192:
-            if (V->ne[0] != 128 || !gqa_opt_applies) {
-                return BEST_FATTN_KERNEL_NONE;
-            }
-            if (gqa_ratio % 8 != 0) {
+            if (V->ne[0] != 128) {
                 return BEST_FATTN_KERNEL_NONE;
             }
             break;
@@ -1097,6 +1098,12 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_heuristic(
             return BEST_FATTN_KERNEL_MMA_NATIVE;
         }
         return BEST_FATTN_KERNEL_MMA_F16;
+    }
+
+    // (192,128) and padded (256,128) without gqa_opt_applies or with gqa_ratio % 8 != 0
+    // (including gqa_ratio == 1) route additively to fattn-tile (ncols2 = {4,2,1}).
+    if ((K->ne[0] == 192 || (K->ne[0] == 256 && V->ne[0] == 128)) && (!gqa_opt_applies || gqa_ratio % 8 != 0)) {
+        return BEST_FATTN_KERNEL_TILE;
     }
 
     // If Turing tensor cores are available, use them:
@@ -1239,6 +1246,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(
         case BEST_FATTN_KERNEL_TILE:
             return BEST_FATTN_KERNEL_TILE;
         case BEST_FATTN_KERNEL_MMA_F16:
+            if (heuristic == BEST_FATTN_KERNEL_TILE && (Q->ne[0] == 192 || (Q->ne[0] == 256 && V->ne[0] == 128))) {
+                return heuristic;
+            }
             return BEST_FATTN_KERNEL_MMA_F16;
         case BEST_FATTN_KERNEL_VEC:
             // The vector kernel only exists for some (head_dim, K, V) triples.
@@ -1436,4 +1446,124 @@ bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
 
 int ggml_backend_cuda_fattn_heuristic_kernel(int device, const struct ggml_tensor * dst) {
     return static_cast<int>(ggml_cuda_get_best_fattn_kernel_heuristic(device, dst));
+}
+
+int ggml_backend_cuda_fattn_heuristic_ncols2(int device, const struct ggml_tensor * dst) {
+    int native_ncols1 = 0;
+    int native_ncols2 = 0;
+    const best_fattn_kernel k = ggml_cuda_get_best_fattn_kernel_heuristic(device, dst, &native_ncols1, &native_ncols2);
+    if (k == BEST_FATTN_KERNEL_NONE) {
+        return 0;
+    }
+    if (k == BEST_FATTN_KERNEL_VEC) {
+        return 1;
+    }
+    if (k == BEST_FATTN_KERNEL_MMA_NATIVE) {
+        return native_ncols2;
+    }
+
+    const ggml_tensor * KQV  = dst;
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+
+    float max_bias = 0.0f;
+    memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
+
+    const int cc        = ggml_cuda_info().devices[device].cc;
+    const int gqa_ratio = (int) (Q->ne[2] / K->ne[2]);
+    const int64_t DKQ   = Q->ne[0];
+    const int64_t DV    = V->ne[0];
+
+    if (k == BEST_FATTN_KERNEL_MMA_F16) {
+        if (DKQ == 192 || (DKQ == 256 && DV == 128)) {
+            return (gqa_ratio % 16 == 0) ? 16 : 8;
+        }
+        if (DKQ == 320 || DKQ == 384) {
+            return 32;
+        }
+        if (DKQ == 576) {
+            if (gqa_ratio == 20 && GGML_CUDA_CC_IS_NVIDIA(cc)) {
+                if (cc >= GGML_CUDA_CC_DGX_SPARK) {
+                    return Q->ne[1] <= 8 ? 16 : 4;
+                }
+                if (cc >= GGML_CUDA_CC_BLACKWELL) {
+                    return (Q->ne[1] <= 4 && K->ne[1] >= 65536) ? 16 : 4;
+                }
+                if (cc >= GGML_CUDA_CC_ADA_LOVELACE) {
+                    return Q->ne[1] <= 4 ? 16 : 4;
+                }
+                if (cc >= GGML_CUDA_CC_TURING) {
+                    return Q->ne[1] <= 4 ? (K->ne[1] <= 16384 ? 16 : 32) : 4;
+                }
+                return 4;
+            }
+            return (gqa_ratio % 16 == 0) ? 16 : 4;
+        }
+        if (DKQ == 640) {
+            return 16;
+        }
+        bool use_gqa_opt = mask && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
+        for (const ggml_tensor * t : {Q, K, V, mask}) {
+            if (t == nullptr || ggml_is_quantized(t->type)) {
+                continue;
+            }
+            for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
+                if (t->nb[i] % 16 != 0) {
+                    use_gqa_opt = false;
+                    break;
+                }
+            }
+        }
+        if (cc == GGML_CUDA_CC_VOLTA) {
+            if (use_gqa_opt && gqa_ratio % 8 == 0) { return 8; }
+            if (use_gqa_opt && gqa_ratio % 4 == 0) { return 4; }
+            if (DKQ <= 256) {
+                if (use_gqa_opt && gqa_ratio % 2 == 0) { return 2; }
+                return 1;
+            }
+            return 0;
+        }
+        if (amd_wmma_available(cc)) {
+            if (use_gqa_opt && gqa_ratio % 8 == 0) { return 8; }
+            if (use_gqa_opt && gqa_ratio % 4 == 0) { return 4; }
+            if (use_gqa_opt && gqa_ratio % 2 == 0) { return 2; }
+        }
+        if (use_gqa_opt && gqa_ratio > 4) { return 8; }
+        if (use_gqa_opt && gqa_ratio > 2) { return 4; }
+        if (use_gqa_opt && gqa_ratio > 1) { return 2; }
+        return DKQ <= 256 ? 1 : 0;
+    }
+
+    // BEST_FATTN_KERNEL_TILE
+    const bool nvidia      = GGML_CUDA_CC_IS_NVIDIA(cc);
+    const int  gqa_limit   = nvidia && gqa_ratio <= 4 && DV <= 256 ? 16 : INT_MAX;
+    const bool use_gqa_opt = mask && max_bias == 0.0f && Q->ne[1] <= gqa_limit && K->ne[1] % FATTN_KQ_STRIDE == 0;
+    if (DKQ == 320 || DKQ == 384) {
+#ifdef GGML_USE_HIP
+        return (use_gqa_opt && gqa_ratio % 32 == 0) ? 32 : 0;
+#else
+        return (use_gqa_opt && gqa_ratio % 16 == 0) ? 16 : 0;
+#endif
+    }
+    if (DKQ == 576 || DKQ == 640) {
+        if (use_gqa_opt && gqa_ratio % 16 == 0) { return 16; }
+        if (use_gqa_opt && gqa_ratio %  4 == 0) { return  4; }
+        return 0;
+    }
+    if (DKQ == 192 || (DKQ == 256 && DV == 128)) {
+        if (use_gqa_opt && gqa_ratio % 16 == 0) { return 16; }
+        if (use_gqa_opt && gqa_ratio %  8 == 0) { return  8; }
+        if (use_gqa_opt && gqa_ratio %  4 == 0) { return  4; }
+        if (use_gqa_opt && gqa_ratio %  2 == 0) { return  2; }
+        return 1;
+    }
+    if (DKQ <= 512) {
+        if (use_gqa_opt && gqa_ratio % 8 == 0) { return 8; }
+        if (use_gqa_opt && gqa_ratio % 4 == 0) { return 4; }
+        if (use_gqa_opt && gqa_ratio % 2 == 0) { return 2; }
+        if (DV <= 256) { return 1; }
+    }
+    return 0;
 }

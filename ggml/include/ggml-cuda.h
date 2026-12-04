@@ -45,6 +45,7 @@ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cuda_reg(void);
 
 GGML_BACKEND_API int64_t ggml_backend_cuda_fattn_native_count(void);
 GGML_BACKEND_API int     ggml_backend_cuda_fattn_heuristic_kernel(int device, const struct ggml_tensor * dst);
+GGML_BACKEND_API int     ggml_backend_cuda_fattn_heuristic_ncols2(int device, const struct ggml_tensor * dst);
 
 // Internal per-device VRAM allocator high-water mark and live allocated bytes (zero-overhead accounting).
 GGML_BACKEND_API uint64_t ggml_backend_cuda_get_peak_allocated_bytes(int device);

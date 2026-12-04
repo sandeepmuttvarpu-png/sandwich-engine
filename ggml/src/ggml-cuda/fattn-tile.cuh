@@ -1335,7 +1335,8 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
     }
 
     if constexpr (DKQ == 192 || (DKQ == 256 && DV == 128)) {
-        // MiMo-V2.5 / V2.5-Pro / V2-Flash (192 or padded 256): gqa_ratio is 8 (SWA) or 16 (full attn)
+        // MiMo-V2.5 / V2.5-Pro / V2-Flash (192 or padded 256): gqa_ratio is 8 (SWA) or 16 (full attn).
+        // Non-8-multiple / gqa_ratio=1 falls through to ncols2={4,2,1} below.
         if (use_gqa_opt && gqa_ratio % 16 == 0) {
             launch_fattn_tile_switch_ncols1<DKQ, DV, 16, use_logit_softcap>(ctx, dst);
             return;
@@ -1344,13 +1345,14 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
             launch_fattn_tile_switch_ncols1<DKQ, DV,  8, use_logit_softcap>(ctx, dst);
             return;
         }
-        GGML_ABORT("flash-attn tile (192/128): expected GQA ratio multiple of 8");
     }
 
-    if constexpr (DKQ <= 512 && DKQ != 320 && DKQ != 384 && DKQ != 192 && !(DKQ == 256 && DV == 128)) {
-        if (use_gqa_opt && gqa_ratio % 8 == 0) {
-            launch_fattn_tile_switch_ncols1<DKQ, DV, 8, use_logit_softcap>(ctx, dst);
-            return;
+    if constexpr (DKQ <= 512 && DKQ != 320 && DKQ != 384) {
+        if constexpr (DKQ != 192 && !(DKQ == 256 && DV == 128)) {
+            if (use_gqa_opt && gqa_ratio % 8 == 0) {
+                launch_fattn_tile_switch_ncols1<DKQ, DV, 8, use_logit_softcap>(ctx, dst);
+                return;
+            }
         }
 
         if (use_gqa_opt && gqa_ratio % 4 == 0) {

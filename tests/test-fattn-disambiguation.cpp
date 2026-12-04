@@ -315,15 +315,146 @@ int main(int argc, char ** argv) {
             ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16,      256, 1, 1, 1);
             ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f / sqrtf((float) pc.hsk), 0.0f, 0.0f);
             const int heuristic_kernel = ggml_backend_cuda_fattn_heuristic_kernel(0, out);
+            const int ncols2           = ggml_backend_cuda_fattn_heuristic_ncols2(0, out);
             const bool dev_supported   = ggml_backend_dev_supports_op(dev, out);
-            printf("[Padded FA Dispatch] (%lld,%lld) gqa=%lld TURBO4_0 -> heuristic_kernel=%d supported=%d\n",
+            printf("[Padded FA Dispatch] (%lld,%lld) gqa=%lld TURBO4_0 -> heuristic_kernel=%d ncols2=%d supported=%d\n",
                    (long long) pc.hsk, (long long) pc.hsv, (long long) pc.gqa,
-                   heuristic_kernel, (int) dev_supported);
-            assert(heuristic_kernel != 0 && "ggml_cuda_get_best_fattn_kernel_heuristic returned BEST_FATTN_KERNEL_NONE for padded turbo4 dims!");
-            assert(dev_supported && "ggml_backend_dev_supports_op returned false for padded turbo4 dims!");
+                   heuristic_kernel, ncols2, (int) dev_supported);
+            if (heuristic_kernel == 0 || !dev_supported) {
+                fprintf(stderr, "FAIL: padded FA dispatch guard failed for (%lld,%lld) gqa=%lld (kernel=%d supported=%d)\n",
+                        (long long) pc.hsk, (long long) pc.hsv, (long long) pc.gqa,
+                        heuristic_kernel, (int) dev_supported);
+                ggml_free(ctx);
+                ggml_backend_free(backend);
+                return 1;
+            }
             ggml_free(ctx);
         }
         printf("[RESULT] PADDED TURBO4 FA DISPATCH PREDICATE REGRESSION GUARD PASSED (4/4).\n");
+
+        // Part 1b: Existing supported dims kernel + ncols2 invariance matrix
+        struct ExistingDimCase {
+            int64_t   hsk;
+            int64_t   hsv;
+            int64_t   gqa;
+            int64_t   nb;
+            int64_t   kv;
+            ggml_type kv_type;
+            bool      v_view;
+        };
+        const ExistingDimCase existing_cases[] = {
+            { 64,  64,  1, 1, 256, GGML_TYPE_F16,      false},
+            { 64,  64,  8, 1, 256, GGML_TYPE_F16,      false},
+            { 64,  64,  8, 8, 256, GGML_TYPE_Q8_0,     false},
+            { 80,  80,  4, 1, 256, GGML_TYPE_F16,      false},
+            { 96,  96,  4, 1, 256, GGML_TYPE_F16,      false},
+            {112, 112,  4, 1, 256, GGML_TYPE_F16,      false},
+            {128, 128,  1, 1, 256, GGML_TYPE_F16,      false},
+            {128, 128,  1, 8, 256, GGML_TYPE_TURBO4_0, false},
+            {128, 128,  8, 1, 256, GGML_TYPE_Q8_0,     false},
+            {128, 128,  8, 8, 256, GGML_TYPE_F16,      false},
+            {192, 128,  8, 1, 256, GGML_TYPE_F16,      false},
+            {192, 128, 16, 1, 256, GGML_TYPE_Q8_0,     false},
+            {192, 128, 16, 8, 256, GGML_TYPE_F16,      false},
+            {256, 128,  8, 1, 256, GGML_TYPE_TURBO4_0, false},
+            {256, 128, 16, 1, 256, GGML_TYPE_TURBO4_0, true},
+            {256, 256,  1, 1, 256, GGML_TYPE_F16,      false},
+            {256, 256,  8, 1, 256, GGML_TYPE_TURBO4_0, false},
+            {320, 256, 32, 1, 256, GGML_TYPE_F16,      false},
+            {384, 256, 32, 1, 256, GGML_TYPE_TURBO4_0, false},
+            {512, 512,  4, 1, 256, GGML_TYPE_F16,      false},
+            {512, 512,  8, 1, 256, GGML_TYPE_Q8_0,     false},
+            {576, 512,  4, 1, 256, GGML_TYPE_F16,      true},
+            {576, 512, 16, 1, 256, GGML_TYPE_F16,      true},
+            {576, 512, 20, 1, 256, GGML_TYPE_Q8_0,     true},
+            {576, 512, 20, 8, 256, GGML_TYPE_F16,      true},
+            {640, 512, 20, 1, 256, GGML_TYPE_TURBO4_0, true},
+            {640, 512, 20, 8, 256, GGML_TYPE_TURBO4_0, true},
+        };
+        for (const auto & ec : existing_cases) {
+            struct ggml_init_params params = { 4 * 1024 * 1024, nullptr, true };
+            ggml_context * ctx = ggml_init(params);
+            ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ec.hsk, ec.nb, ec.gqa, 1);
+            ggml_tensor * k = ggml_new_tensor_4d(ctx, ec.kv_type,   ec.hsk, ec.kv, 1,      1);
+            ggml_tensor * v = ec.v_view
+                ? ggml_view_4d(ctx, k, ec.hsv, ec.kv, 1, 1, k->nb[1], k->nb[2], k->nb[3], 0)
+                : ggml_new_tensor_4d(ctx, ec.kv_type, ec.hsv, ec.kv, 1, 1);
+            ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, ec.kv, ec.nb, 1, 1);
+            ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f / sqrtf((float) ec.hsk), 0.0f, 0.0f);
+            const int heuristic_kernel = ggml_backend_cuda_fattn_heuristic_kernel(0, out);
+            const int ncols2           = ggml_backend_cuda_fattn_heuristic_ncols2(0, out);
+            const bool dev_supported   = ggml_backend_dev_supports_op(dev, out);
+            printf("[Existing FA Matrix] (%3lld,%3lld) gqa=%2lld nb=%lld kv=%3lld type=%-8s v_view=%d -> kernel=%3d ncols2=%2d supported=%d\n",
+                   (long long) ec.hsk, (long long) ec.hsv, (long long) ec.gqa, (long long) ec.nb,
+                   (long long) ec.kv, ggml_type_name(ec.kv_type), (int) ec.v_view,
+                   heuristic_kernel, ncols2, (int) dev_supported);
+            const bool expect_supported = !(ec.hsk == 128 && ec.gqa == 1);
+            if ((dev_supported != expect_supported) || (expect_supported && heuristic_kernel == 0)) {
+                fprintf(stderr, "FAIL: unexpected matrix result for (%lld,%lld) gqa=%lld\n",
+                        (long long) ec.hsk, (long long) ec.hsv, (long long) ec.gqa);
+                ggml_free(ctx);
+                ggml_backend_free(backend);
+                return 1;
+            }
+            ggml_free(ctx);
+        }
+
+        // Part 2d: Additive gqa_ratio=1 / non-8-multiple TILE routing regression guard + preserved MMA_F16 checks
+        struct TileGqaCase {
+            int64_t   hsk;
+            int64_t   hsv;
+            int64_t   gqa;
+            int64_t   nb;
+            ggml_type kv_type;
+            bool      v_view;
+            int       expected_kernel;
+            int       expected_ncols2;
+        };
+        const TileGqaCase tile_cases[] = {
+            {192, 128, 1,  1, GGML_TYPE_F16,      false, 200,  1},
+            {192, 128, 1,  1, GGML_TYPE_F16,      true,  200,  1},
+            {192, 128, 1, 16, GGML_TYPE_Q8_0,     true,  200,  1},
+            {256, 128, 1,  1, GGML_TYPE_TURBO4_0, true,  200,  1},
+            {256, 128, 1, 16, GGML_TYPE_TURBO4_0, false, 200,  1},
+            {256, 128, 1,  1, GGML_TYPE_Q8_0,     true,  200,  1},
+            {256, 128, 1,  1, GGML_TYPE_F16,      true,  200,  1},
+            {192, 128, 4,  1, GGML_TYPE_Q8_0,     true,  200,  4},
+            {256, 128, 4,  1, GGML_TYPE_TURBO4_0, true,  200,  4},
+            // Preserved MMA_F16 regression guards:
+            {640, 512, 20, 1, GGML_TYPE_TURBO4_0, true,  400, 16},
+            {256, 128,  8, 1, GGML_TYPE_TURBO4_0, false, 400,  8},
+            {256, 128, 16, 1, GGML_TYPE_TURBO4_0, false, 400, 16},
+            {384, 256, 32, 1, GGML_TYPE_TURBO4_0, false, 400, 32},
+        };
+        int tile_passed = 0;
+        for (const auto & tc : tile_cases) {
+            struct ggml_init_params params = { 4 * 1024 * 1024, nullptr, true };
+            ggml_context * ctx = ggml_init(params);
+            ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, tc.hsk, tc.nb, 4 * tc.gqa, 1);
+            ggml_tensor * k = ggml_new_tensor_4d(ctx, tc.kv_type,   tc.hsk, 256,   4,          1);
+            ggml_tensor * v = tc.v_view
+                ? ggml_view_4d(ctx, k, tc.hsv, 256, 4, 1, k->nb[1], k->nb[2], k->nb[3], 0)
+                : ggml_new_tensor_4d(ctx, tc.kv_type, tc.hsv, 256, 4, 1);
+            ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 256, tc.nb, 1, 1);
+            ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f / sqrtf((float) tc.hsk), 0.0f, 0.0f);
+            const int heuristic_kernel = ggml_backend_cuda_fattn_heuristic_kernel(0, out);
+            const int ncols2           = ggml_backend_cuda_fattn_heuristic_ncols2(0, out);
+            const bool dev_supported   = ggml_backend_dev_supports_op(dev, out);
+            printf("[Tile/MMA FA Dispatch] (%3lld,%3lld) gqa=%2lld nb=%2lld type=%-8s v_view=%d -> kernel=%3d (exp=%d) ncols2=%2d (exp=%d) supported=%d\n",
+                   (long long) tc.hsk, (long long) tc.hsv, (long long) tc.gqa, (long long) tc.nb,
+                   ggml_type_name(tc.kv_type), (int) tc.v_view,
+                   heuristic_kernel, tc.expected_kernel, ncols2, tc.expected_ncols2, (int) dev_supported);
+            if (!dev_supported || heuristic_kernel != tc.expected_kernel || ncols2 != tc.expected_ncols2) {
+                fprintf(stderr, "FAIL: dispatch expectation mismatch!\n");
+                ggml_free(ctx);
+                ggml_backend_free(backend);
+                return 1;
+            }
+            ++tile_passed;
+            ggml_free(ctx);
+        }
+        printf("[RESULT] GQA=1 TILE ROUTING + PRESERVED MMA_F16 GUARD PASSED (%d/%d).\n",
+               tile_passed, (int) (sizeof(tile_cases) / sizeof(tile_cases[0])));
     }
 
     ggml_backend_free(backend);
