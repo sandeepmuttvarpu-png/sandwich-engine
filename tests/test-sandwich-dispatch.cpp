@@ -1987,6 +1987,60 @@ static void test_model_capability_descriptor_and_kv_parity() {
             {16384, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0});
     }
 
+        // 6b. Explicitly verify QSA indexer byte contribution and pinned_ring separation:
+        // QSA indexer allocates K+scores pool (`indexer_head_size * indexer_kpool_row`) on indexed FULL_KV layer 3.
+        // Removing the indexer flag drops kv_budget_bytes by exact indexer bytes while preserving recurrent/KV state.
+        SANDWICH_TEST_CHECK(desc.indexer_head_size == 64 && desc.indexer_kpool_row == 2);
+        auto desc_no_idx = desc;
+        desc_no_idx.layers[3].has_indexer = false;
+        const uint64_t expected_idx_4096_f16 =
+            static_cast<uint64_t>(ggml_row_size(GGML_TYPE_F16, 64 * 2)) * 4096ULL;
+        const uint64_t expected_idx_16384_turbo4 =
+            static_cast<uint64_t>(ggml_row_size(GGML_TYPE_F16, 64 * 2)) * 16384ULL;
+        SANDWICH_TEST_CHECK(desc.kv_budget_bytes(4096, GGML_TYPE_F16, GGML_TYPE_F16) -
+                            desc_no_idx.kv_budget_bytes(4096, GGML_TYPE_F16, GGML_TYPE_F16) == expected_idx_4096_f16);
+        SANDWICH_TEST_CHECK(desc.kv_budget_bytes(16384, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0) -
+                            desc_no_idx.kv_budget_bytes(16384, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0) == expected_idx_16384_turbo4);
+
+        // Verify llama_moe_cache::pinned_ring (64 MiB CUDA_Host when active on GPU) is separate from KV/indexer memory:
+        // under no_alloc=true, CUDA_Host context is 0 and CPU context == kv_budget_bytes (exact 0 B diff).
+        {
+            struct gguf_init_params gp = { /* .no_alloc = */ true, /* .ctx = */ nullptr };
+            std::unique_ptr<struct gguf_context, decltype(&gguf_free)> g_read(
+                gguf_init_from_file(p.c_str(), gp), &gguf_free);
+            SANDWICH_TEST_CHECK(g_read != nullptr);
+            llama_model_params mp = llama_model_default_params();
+            mp.no_alloc = true;
+            mp.n_gpu_layers = 0;
+            llama_model_ptr m(llama_model_init_from_user(g_read.get(), noop_set_tensor_data, nullptr, mp));
+            SANDWICH_TEST_CHECK(m != nullptr);
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx = 4096;
+            cp.n_batch = 2048;
+            cp.n_ubatch = 512;
+            cp.n_seq_max = 1;
+            cp.n_rs_seq = 0;
+            cp.type_k = GGML_TYPE_TURBO4_0;
+            cp.type_v = GGML_TYPE_TURBO4_0;
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cp.kv_unified = false;
+            llama_context_ptr c(llama_init_from_model(m.get(), cp));
+            SANDWICH_TEST_CHECK(c != nullptr);
+            uint64_t cpu_ctx_bytes = 0;
+            uint64_t cuda_host_ctx_bytes = 0;
+            for (const auto & kv : llama_get_memory_breakdown(c.get())) {
+                const std::string buft_name = kv.first ? ggml_backend_buft_name(kv.first) : "";
+                if (buft_name == "CUDA_Host") {
+                    cuda_host_ctx_bytes += static_cast<uint64_t>(kv.second.context);
+                } else {
+                    cpu_ctx_bytes += static_cast<uint64_t>(kv.second.context);
+                }
+            }
+            SANDWICH_TEST_CHECK(cuda_host_ctx_bytes == 0);
+            SANDWICH_TEST_CHECK(cpu_ctx_bytes == desc.kv_budget_bytes(4096, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0));
+        }
+    }
+
     // 7. Unknown architecture produces explicit UNKNOWN fields (never silent 32 layers)
     {
         std::unique_ptr<struct gguf_context, decltype(&gguf_free)> g(gguf_init_empty(), &gguf_free);
