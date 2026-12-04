@@ -1985,7 +1985,6 @@ static void test_model_capability_descriptor_and_kv_parity() {
         assert_kv_points("Qwen4Exp-FlashNext", desc, p,
             {4096, GGML_TYPE_F16, GGML_TYPE_F16},
             {16384, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0});
-    }
 
         // 6b. Explicitly verify QSA indexer byte contribution and pinned_ring separation:
         // QSA indexer allocates K+scores pool (`indexer_head_size * indexer_kpool_row`) on indexed FULL_KV layer 3.
@@ -2665,6 +2664,98 @@ static void test_roofline_predictor_pure_and_monotone() {
            pred_low.predicted_tps, pred_high.predicted_tps);
 }
 
+static void test_real_fleet_kv_parity_15_models() {
+    namespace fs = std::filesystem;
+    printf("[test_real_fleet_kv_parity_15_models] Starting...\n");
+
+    // 15 loadable fleet models (the 2 excluded local models are unsupported arches: dory and inkling2_loop)
+    const char * paths[] = {
+        "/home/sandeep/ai-models/dense/Supra2.5-Pro-Instruct/Supra2.5-65M.F16.gguf",
+        "/home/sandeep/ai-models/dense/Bonsai-27B-GGUF/Bonsai-27B-Q1_0.gguf",
+        "/home/sandeep/ai-models/dense/Muse-Glimmer-30B-GGUF/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf",
+        "/home/sandeep/ai-models/dense/NVIDIA-Nemotron-3-Nano-4B-GGUF/NVIDIA-Nemotron-3-Nano-4B-Q6_K.gguf",
+        "/home/sandeep/ai-models/dense/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-IQ3_XXS.gguf",
+        "/home/sandeep/ai-models/dense/c4ai-command-r-08-2024-GGUF/c4ai-command-r-08-2024-IQ3_XS.gguf",
+        "/home/sandeep/ai-models/dense/dolphin-2.8-mistral-7b-v02-GGUF/dolphin-2.8-mistral-7b-v02-Q4_K_S.gguf",
+        "/home/sandeep/ai-models/dense/gemma-4-31B-it-QAT-GGUF/gemma-4-31B-it-QAT-Q4_0.gguf",
+        "/home/sandeep/ai-models/moe/DeepSeek-Coder-V2-Lite-Instruct-GGUF/DeepSeek-Coder-V2-Lite-Instruct-IQ3_XXS.gguf",
+        "/home/sandeep/ai-models/moe/GLM-4.7-Flash-GGUF/GLM-4.7-Flash-UD-IQ3_XXS.gguf",
+        "/home/sandeep/ai-models/moe/LFM2-8B-A1B-Instruct-Quantum-IQ1C-Qwen3.6-35B-A3B-DISTILL-i1-GGUF/LFM2-8B-A1B-Instruct-Quantum-IQ1C-Qwen3.6-35B-A3B-DISTILL.i1-IQ2_XXS.gguf",
+        "/home/sandeep/ai-models/moe/Nemotron-3-Nano-30B-A3B-GGUF/Nemotron-3-Nano-30B-A3B-UD-IQ3_XXS.gguf",
+        "/home/sandeep/ai-models/moe/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf",
+        "/home/sandeep/ai-models/moe/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_XXS-00001-of-00002.gguf",
+        "/home/sandeep/ai-models/moe/flint-GGUF/flint-UD-IQ3_XXS.gguf",
+    };
+
+    int tested = 0;
+    for (const char * p : paths) {
+        std::error_code ec;
+        if (!fs::exists(p, ec)) {
+            continue;
+        }
+        const auto desc = sandwich::dispatch::ModelCapabilityDescriptor::from_gguf(p);
+        SANDWICH_TEST_CHECK(desc.valid && !desc.unknown_architecture);
+
+        llama_model_params mparams = llama_model_default_params();
+        mparams.n_gpu_layers = 0;
+        mparams.load_mtp     = true;
+
+        std::unique_ptr<gguf_context, decltype(&gguf_free)> g(nullptr, &gguf_free);
+        llama_model_ptr model(nullptr);
+        if (desc.shard_count <= 1) {
+            mparams.no_alloc = true;
+            struct gguf_init_params gip = { /* .no_alloc = */ true, /* .ctx = */ nullptr };
+            g.reset(gguf_init_from_file(p, gip));
+            SANDWICH_TEST_CHECK(g != nullptr);
+            model.reset(llama_model_init_from_user(g.get(), noop_set_tensor_data, nullptr, mparams));
+        } else {
+            mparams.no_alloc = false;
+            model.reset(llama_model_load_from_file(p, mparams));
+        }
+        SANDWICH_TEST_CHECK(model != nullptr);
+
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx           = 4096;
+        cparams.n_batch         = 2048;
+        cparams.n_ubatch        = 512;
+        cparams.n_seq_max       = 1;
+        cparams.n_rs_seq        = 0;
+        cparams.type_k          = GGML_TYPE_TURBO4_0;
+        cparams.type_v          = GGML_TYPE_TURBO4_0;
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cparams.swa_full        = false;
+        cparams.kv_unified      = false;
+        cparams.moe_3tier       = false;
+        cparams.moe_cache_size  = 0;
+
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+        SANDWICH_TEST_CHECK(ctx != nullptr);
+
+        uint64_t kv_ctx_bytes = 0;
+        for (const auto & kv : llama_get_memory_breakdown(ctx.get())) {
+            kv_ctx_bytes += static_cast<uint64_t>(kv.second.context);
+        }
+        const uint64_t pred_bytes = desc.kv_budget_bytes(
+            4096, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0, 512, 1, 0, false, true, false, true);
+        if (kv_ctx_bytes != pred_bytes) {
+            fprintf(stderr, "  [FAIL] Fleet KV mismatch for %s (%s): desc=%llu alloc=%llu diff=%lld\n",
+                    desc.architecture.c_str(), p,
+                    (unsigned long long) pred_bytes,
+                    (unsigned long long) kv_ctx_bytes,
+                    (long long) pred_bytes - (long long) kv_ctx_bytes);
+            SANDWICH_TEST_CHECK(kv_ctx_bytes == pred_bytes);
+        }
+        ++tested;
+    }
+
+    if (tested == 0) {
+        printf("  [SKIP] test_real_fleet_kv_parity_15_models (no local fleet GGUFs present)\n");
+    } else {
+        SANDWICH_TEST_CHECK(tested == 15);
+        printf("  [PASS] test_real_fleet_kv_parity_15_models (%d/15 models at exact 0 B diff)\n", tested);
+    }
+}
+
 int main() {
     printf("=== Running sandwich.cpp Dispatch Subsystem Unit Tests ===\n");
     test_ram_estimator();
@@ -2693,6 +2784,7 @@ int main() {
     test_runtime_memory_cache_roundtrip_miss_and_ngl_divergence();
     test_runtime_memory_cache_contended_rejection();
     test_roofline_predictor_pure_and_monotone();
+    test_real_fleet_kv_parity_15_models();
     printf("=== All Sandwich Dispatch Tests Passed Successfully! ===\n");
     return 0;
 }
