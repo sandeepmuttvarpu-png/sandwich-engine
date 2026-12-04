@@ -885,8 +885,13 @@ ModelCapabilityDescriptor ModelCapabilityDescriptor::from_gguf_context(
         const bool pure_ffn_or_no_attn =
             desc.has_tensor_inventory && !L.has_attn_tensors && !L.has_recurrent_tensors;
 
-        if (structurally_recurrent || (!desc.has_tensor_inventory && kv_says_recurrent) ||
-            (kv_says_recurrent && !L.has_attn_k_or_out)) {
+        if (pure_ffn_or_no_attn) {
+            // Interleaved FFN-only / MoE-only layers (e.g. nemotron_h / nemotron_h_moe)
+            // have neither attention nor recurrent state; check before kv_says_recurrent
+            // so ssm_r_elems > 0 && n_head_kv == 0 never charges false state bytes.
+            L.attn_kind = LayerAttentionKind::NONE;
+        } else if (structurally_recurrent || (!desc.has_tensor_inventory && kv_says_recurrent) ||
+                   (kv_says_recurrent && !L.has_attn_k_or_out)) {
             L.attn_kind = LayerAttentionKind::RECURRENT_STATE;
             L.n_head_kv = 0;
             const uint32_t r_e = desc.ssm_r_elems;
@@ -894,7 +899,7 @@ ModelCapabilityDescriptor ModelCapabilityDescriptor::from_gguf_context(
             const uint32_t p_e = L.is_ple_recurrent ? desc.ple_conv_elems : 0;
             L.fixed_state_bytes = (static_cast<uint64_t>(r_e) + s_e + p_e) * sizeof(float);
             desc.has_recurrent  = true;
-        } else if (pure_ffn_or_no_attn || (!desc.has_tensor_inventory && L.n_head_kv == 0 && L.n_head == 0)) {
+        } else if (!desc.has_tensor_inventory && L.n_head_kv == 0 && L.n_head == 0) {
             L.attn_kind = LayerAttentionKind::NONE;
         } else {
             const bool is_swa_layer =
