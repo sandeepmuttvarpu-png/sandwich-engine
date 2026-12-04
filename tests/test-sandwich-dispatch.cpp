@@ -2041,6 +2041,78 @@ static void test_model_capability_descriptor_and_kv_parity() {
         }
     }
 
+    // 6c. Nemotron-H with interleaved FFN-only layers must classify FFN-only layers as NONE (0 state bytes)
+    {
+        std::unique_ptr<struct gguf_context, decltype(&gguf_free)> g(gguf_init_empty(), &gguf_free);
+        auto gc = make_ggml_ctx();
+        gguf_set_val_str(g.get(), "general.architecture", "nemotron_h");
+        gguf_set_val_u32(g.get(), "nemotron_h.block_count", 6);
+        gguf_set_val_u32(g.get(), "nemotron_h.context_length", 131072);
+        gguf_set_val_u32(g.get(), "nemotron_h.embedding_length", 256);
+        const uint32_t ffn_lens[6] = { 0, 512, 0, 0, 512, 0 };
+        gguf_set_arr_data(g.get(), "nemotron_h.feed_forward_length", GGUF_TYPE_UINT32, ffn_lens, 6);
+        gguf_set_val_u32(g.get(), "nemotron_h.attention.head_count", 8);
+        const uint32_t kv_heads[6] = { 0, 0, 4, 0, 0, 4 };
+        gguf_set_arr_data(g.get(), "nemotron_h.attention.head_count_kv", GGUF_TYPE_UINT32, kv_heads, 6);
+        gguf_set_val_u32(g.get(), "nemotron_h.attention.key_length", 64);
+        gguf_set_val_u32(g.get(), "nemotron_h.attention.value_length", 64);
+        gguf_set_val_f32(g.get(), "nemotron_h.attention.layer_norm_epsilon", 1e-5f);
+        gguf_set_val_f32(g.get(), "nemotron_h.attention.layer_norm_rms_epsilon", 1e-5f);
+        gguf_set_val_u32(g.get(), "nemotron_h.rope.dimension_count", 64);
+        gguf_set_val_u32(g.get(), "nemotron_h.ssm.conv_kernel", 4);
+        gguf_set_val_u32(g.get(), "nemotron_h.ssm.state_size", 64);
+        gguf_set_val_u32(g.get(), "nemotron_h.ssm.group_count", 4);
+        gguf_set_val_u32(g.get(), "nemotron_h.ssm.inner_size", 256);
+        gguf_set_val_u32(g.get(), "nemotron_h.ssm.time_step_rank", 8);
+        gguf_set_val_str(g.get(), "tokenizer.ggml.model", "llama");
+        const char * toks[2] = { "<unk>", "<s>" };
+        gguf_set_arr_str(g.get(), "tokenizer.ggml.tokens", toks, 2);
+
+        add_dummy_tensor(g.get(), gc.get(), "token_embd.weight", GGML_TYPE_Q4_K, {256, 2});
+        add_dummy_tensor(g.get(), gc.get(), "output_norm.weight", GGML_TYPE_F32, {256});
+        add_dummy_tensor(g.get(), gc.get(), "output.weight", GGML_TYPE_Q6_K, {256, 2});
+        for (int i = 0; i < 6; ++i) {
+            const std::string b = "blk." + std::to_string(i) + ".";
+            add_dummy_tensor(g.get(), gc.get(), b + "attn_norm.weight", GGML_TYPE_F32, {256});
+            if (i == 0 || i == 3) {
+                // Mamba/SSM recurrent layers
+                add_dummy_tensor(g.get(), gc.get(), b + "ssm_in.weight", GGML_TYPE_Q4_K, {256, 656});
+                add_dummy_tensor(g.get(), gc.get(), b + "ssm_conv1d.weight", GGML_TYPE_F32, {4, 768});
+                add_dummy_tensor(g.get(), gc.get(), b + "ssm_conv1d.bias", GGML_TYPE_F32, {768});
+                add_dummy_tensor(g.get(), gc.get(), b + "ssm_dt.bias", GGML_TYPE_F32, {8});
+                add_dummy_tensor(g.get(), gc.get(), b + "ssm_a", GGML_TYPE_F32, {8});
+                add_dummy_tensor(g.get(), gc.get(), b + "ssm_d", GGML_TYPE_F32, {8});
+                add_dummy_tensor(g.get(), gc.get(), b + "ssm_norm.weight", GGML_TYPE_F32, {256});
+                add_dummy_tensor(g.get(), gc.get(), b + "ssm_out.weight", GGML_TYPE_Q4_K, {256, 256});
+            } else if (i == 1 || i == 4) {
+                // Interleaved FFN-only layers (no attn_*, no ssm_*) -> NONE
+                add_dummy_tensor(g.get(), gc.get(), b + "ffn_up.weight", GGML_TYPE_Q4_K, {256, 512});
+                add_dummy_tensor(g.get(), gc.get(), b + "ffn_down.weight", GGML_TYPE_Q4_K, {512, 256});
+            } else {
+                // Attention layers (i == 2 || i == 5)
+                add_dummy_tensor(g.get(), gc.get(), b + "attn_q.weight", GGML_TYPE_Q4_K, {256, 512});
+                add_dummy_tensor(g.get(), gc.get(), b + "attn_k.weight", GGML_TYPE_Q4_K, {256, 256});
+                add_dummy_tensor(g.get(), gc.get(), b + "attn_v.weight", GGML_TYPE_Q4_K, {256, 256});
+                add_dummy_tensor(g.get(), gc.get(), b + "attn_output.weight", GGML_TYPE_Q4_K, {512, 256});
+            }
+        }
+
+        const fs::path p = finalize_gguf(g.get(), "fixture_nemotron_h_interleaved.gguf");
+        const auto desc = sandwich::dispatch::ModelCapabilityDescriptor::from_gguf(p.string());
+        SANDWICH_TEST_CHECK(desc.valid && desc.is_hybrid && desc.has_recurrent);
+        SANDWICH_TEST_CHECK(desc.count_layers(sandwich::dispatch::LayerAttentionKind::RECURRENT_STATE) == 2);
+        SANDWICH_TEST_CHECK(desc.count_layers(sandwich::dispatch::LayerAttentionKind::FULL_KV) == 2);
+        SANDWICH_TEST_CHECK(desc.count_layers(sandwich::dispatch::LayerAttentionKind::NONE) == 2);
+        SANDWICH_TEST_CHECK(desc.layers[1].attn_kind == sandwich::dispatch::LayerAttentionKind::NONE &&
+                            desc.layers[1].fixed_state_bytes == 0);
+        SANDWICH_TEST_CHECK(desc.layers[4].attn_kind == sandwich::dispatch::LayerAttentionKind::NONE &&
+                            desc.layers[4].fixed_state_bytes == 0);
+
+        assert_kv_points("Nemotron-H-Interleaved", desc, p,
+            {4096, GGML_TYPE_F16, GGML_TYPE_F16},
+            {16384, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0});
+    }
+
     // 7. Unknown architecture produces explicit UNKNOWN fields (never silent 32 layers)
     {
         std::unique_ptr<struct gguf_context, decltype(&gguf_free)> g(gguf_init_empty(), &gguf_free);
