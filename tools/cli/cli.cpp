@@ -108,7 +108,9 @@ int llama_cli(int argc, char ** argv) {
     const int res = ctx_cli.run();
 #ifdef GGML_USE_CUDA
     if (getenv("SANDWICH_LOG_FATTN_COUNT") != nullptr) {
-        fprintf(stderr, "[FATTN_TELEMETRY] fattn_native_count = %ld\n", (long)ggml_backend_cuda_fattn_native_count());
+        const ggml_cuda_fattn_kernel_counts fc = ggml_backend_cuda_fattn_kernel_counts();
+        fprintf(stderr, "[FATTN_TELEMETRY] vec=%ld tile=%ld mma_f16=%ld mma_native=%ld\n",
+                (long)fc.vec, (long)fc.tile, (long)fc.mma_f16, (long)fc.mma_native);
     }
 #endif
     if (getenv("SANDWICH_LOG_REALLOC") != nullptr) {
