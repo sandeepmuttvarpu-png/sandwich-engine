@@ -250,8 +250,15 @@ int main(int argc, char ** argv) {
 
     // Path C Interleaved Alternating Run (10 cycles: A -> B -> A -> B ...)
     printf("\n[3/3] Executing Path C (Interleaved 10-iteration A/B cycle)...\n");
-    int64_t initial_native_count = ggml_backend_cuda_fattn_native_count();
-    printf("Initial fattn_native_count: %ld\n", (long)initial_native_count);
+    const ggml_cuda_fattn_kernel_counts init_counts = ggml_backend_cuda_fattn_kernel_counts();
+    const int64_t initial_native_count = ggml_backend_cuda_fattn_native_count();
+    if (init_counts.mma_native != initial_native_count) {
+        fprintf(stderr, "FAIL: init mma_native mismatch (%ld != %ld)\n",
+                (long)init_counts.mma_native, (long)initial_native_count);
+        return 1;
+    }
+    printf("Initial fattn counts: vec=%ld tile=%ld mma_f16=%ld mma_native=%ld\n",
+           (long)init_counts.vec, (long)init_counts.tile, (long)init_counts.mma_f16, (long)init_counts.mma_native);
 
     for (int iter = 0; iter < 10; ++iter) {
         // Step A: Run Path A
@@ -279,8 +286,16 @@ int main(int argc, char ** argv) {
     }
     printf("10 interleaved iterations completed with bit-identical outputs (diff < 1e-5).\n");
 
-    int64_t final_native_count = ggml_backend_cuda_fattn_native_count();
-    printf("Final fattn_native_count: %ld\n", (long)final_native_count);
+    const ggml_cuda_fattn_kernel_counts final_counts = ggml_backend_cuda_fattn_kernel_counts();
+    const int64_t final_native_count = ggml_backend_cuda_fattn_native_count();
+    if (final_counts.mma_native != final_native_count || final_counts.mma_f16 <= init_counts.mma_f16) {
+        fprintf(stderr, "FAIL: unexpected final fattn counts (mma_native=%ld vs %ld, mma_f16=%ld vs init %ld)\n",
+                (long)final_counts.mma_native, (long)final_native_count,
+                (long)final_counts.mma_f16, (long)init_counts.mma_f16);
+        return 1;
+    }
+    printf("Final fattn counts: vec=%ld tile=%ld mma_f16=%ld mma_native=%ld\n",
+           (long)final_counts.vec, (long)final_counts.tile, (long)final_counts.mma_f16, (long)final_counts.mma_native);
 
     // Cleanup
     ggml_backend_buffer_free(path_a.buf);
