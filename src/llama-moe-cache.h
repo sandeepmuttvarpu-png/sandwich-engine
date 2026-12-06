@@ -77,10 +77,20 @@ public:
     int32_t total_cached_slots() const;
 
     // Phase 12: 3-Tier Hierarchical MoE Cache Engine
+    struct warm_group_info {
+        size_t  slot_stride = 0;
+        int32_t n_slots     = 0;
+        int32_t slots_used  = 0;
+        size_t  base_offset = 0;
+        size_t  pool_bytes  = 0;
+    };
     const expert_locator * get_locator(int32_t il, int32_t expert) const;
     moe_tier_level         get_tier(int32_t il, int32_t expert) const;
     size_t                 warm_pool_size() const;
     size_t                 warm_pool_used() const;
+    size_t                 warm_group_count() const;
+    warm_group_info        warm_group_stats(size_t ig) const;
+    const void *           warm_pool_base() const;
     size_t                 cold_fetches() const;
     bool                   is_3tier_enabled() const;
 

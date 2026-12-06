@@ -191,19 +191,108 @@ struct llama_moe_cache::impl {
 #endif
         void * pool_mem = nullptr;
         size_t pool_capacity = 0;
-        size_t slot_stride = 0;
-        int32_t n_warm_slots = 0;
-        int32_t warm_slots_used = 0;
 
         struct warm_slot_meta {
             int32_t il = -1;
             int32_t expert = -1;
         };
-        std::vector<warm_slot_meta> warm_slots;
-        std::vector<int32_t> prev;
-        std::vector<int32_t> next;
-        int32_t head = -1;
-        int32_t tail = -1;
+
+        struct group_warm_pool {
+            uint8_t * base        = nullptr;
+            size_t    base_offset = 0;
+            size_t    slot_stride = 0;
+            size_t    pool_bytes  = 0;
+            int32_t   n_slots     = 0;
+            int32_t   slots_used  = 0;
+
+            std::vector<warm_slot_meta> warm_slots;
+            std::vector<int32_t> prev;
+            std::vector<int32_t> next;
+            int32_t head = -1;
+            int32_t tail = -1;
+
+            void init_lru(uint8_t * seg_base, size_t seg_offset, size_t stride, int32_t slots) {
+                base        = seg_base;
+                base_offset = seg_offset;
+                slot_stride = stride;
+                n_slots     = slots;
+                pool_bytes  = (size_t)slots * stride;
+                slots_used  = 0;
+                warm_slots.assign(slots, { -1, -1 });
+                prev.resize(slots);
+                next.resize(slots);
+                for (int32_t s = 0; s < slots; ++s) {
+                    prev[s] = s - 1;
+                    next[s] = s + 1 < slots ? s + 1 : -1;
+                }
+                head = slots > 0 ? 0 : -1;
+                tail = slots > 0 ? slots - 1 : -1;
+            }
+
+            void touch_warm(int32_t s) {
+                if (s < 0 || s >= n_slots || s == tail) return;
+                if (prev[s] >= 0) {
+                    next[prev[s]] = next[s];
+                } else {
+                    head = next[s];
+                }
+                if (next[s] >= 0) {
+                    prev[next[s]] = prev[s];
+                }
+                prev[s] = tail;
+                next[s] = -1;
+                if (tail >= 0) {
+                    next[tail] = s;
+                }
+                tail = s;
+                if (head < 0) {
+                    head = s;
+                }
+            }
+
+            int32_t alloc_warm_slot(int32_t il, int32_t expert, std::vector<std::vector<expert_locator>> & locs) {
+                int32_t s = -1;
+                if (slots_used < n_slots) {
+                    s = slots_used++;
+                    touch_warm(s);
+                } else {
+                    s = head;
+                    if (s >= 0 && s < n_slots) {
+                        const auto & old_meta = warm_slots[s];
+                        if (old_meta.il >= 0 && old_meta.expert >= 0 &&
+                            (size_t)old_meta.il < locs.size() && (size_t)old_meta.expert < locs[old_meta.il].size()) {
+                            auto & old_loc = locs[old_meta.il][old_meta.expert];
+                            old_loc.tier = moe_tier_level::TIER_COLD_SSD;
+                            old_loc.ram_ptr = nullptr;
+                            old_loc.warm_slot = -1;
+                        }
+                        touch_warm(s);
+                    }
+                }
+                if (s >= 0 && s < n_slots) {
+                    warm_slots[s] = { il, expert };
+                }
+                return s;
+            }
+
+            uint8_t * slot_ptr(int32_t s) const {
+                GGML_ASSERT(base != nullptr && s >= 0 && s < n_slots);
+                return base + (size_t)s * slot_stride;
+            }
+
+            uint8_t * checked_slot_dst(uint8_t * slot_mem, size_t tensor_off, size_t len) const {
+                const size_t group_slot_stride = slot_stride;
+                GGML_ASSERT(group_slot_stride > 0);
+                GGML_ASSERT(len <= group_slot_stride && tensor_off <= group_slot_stride - len);
+                GGML_ASSERT(tensor_off + len <= group_slot_stride);
+                GGML_ASSERT(base != nullptr && slot_mem >= base);
+                const size_t rel = (size_t)(slot_mem - base);
+                GGML_ASSERT(rel <= pool_bytes && tensor_off + len <= pool_bytes - rel);
+                return slot_mem + tensor_off;
+            }
+        };
+
+        std::vector<group_warm_pool> group_pools;
 
         std::vector<std::vector<expert_locator>> locators;
         std::vector<std::vector<size_t>> group_tensor_offsets;
@@ -222,80 +311,56 @@ struct llama_moe_cache::impl {
         size_t tier3_cold_fetches = 0;
         size_t total_cold_bytes = 0;
 
-        // Technique #59: Exchange Buffer Pointer Rotation (STRATA_EXCHANGE_ROT)
-        bool exchange_rotation_active = true;
-        size_t stat_exchange_rotations = 0;
-
-        void rotate_exchange_slot(int32_t s_promoted, int32_t s_evicted) {
-            if (!exchange_rotation_active || s_promoted < 0 || s_evicted < 0) return;
-            if (s_promoted >= n_warm_slots || s_evicted >= n_warm_slots) return;
-            std::swap(warm_slots[s_promoted], warm_slots[s_evicted]);
-            touch_warm(s_promoted);
-            stat_exchange_rotations++;
+        size_t warm_bytes_used() const {
+            size_t sum = 0;
+            for (const auto & gp : group_pools) {
+                sum += (size_t)gp.slots_used * gp.slot_stride;
+            }
+            return sum;
         }
 
-        void init_lru(int32_t n_slots) {
-            const char * env_rot = std::getenv("STRATA_EXCHANGE_ROT");
-            if (env_rot) {
-                exchange_rotation_active = (std::strcmp(env_rot, "0") != 0);
+        int32_t warm_slots_total() const {
+            int32_t sum = 0;
+            for (const auto & gp : group_pools) {
+                sum += gp.n_slots;
             }
-            n_warm_slots = n_slots;
-            warm_slots_used = 0;
-            warm_slots.assign(n_slots, { -1, -1 });
-            prev.resize(n_slots);
-            next.resize(n_slots);
-            for (int32_t s = 0; s < n_slots; ++s) {
-                prev[s] = s - 1;
-                next[s] = s + 1 < n_slots ? s + 1 : -1;
-            }
-            head = n_slots > 0 ? 0 : -1;
-            tail = n_slots > 0 ? n_slots - 1 : -1;
+            return sum;
         }
 
-        void touch_warm(int32_t s) {
-            if (s < 0 || s >= n_warm_slots || s == tail) return;
-            if (prev[s] >= 0) {
-                next[prev[s]] = next[s];
-            } else {
-                head = next[s];
+        void append_slot_read_ops(
+                const llama_model & model,
+                const layer & l,
+                int32_t e,
+                uint8_t * slot_mem,
+                const group_warm_pool & seg,
+                std::vector<read_op> & out_ops) const {
+            if (l.ig < 0 || (size_t)l.ig >= group_tensor_offsets.size()) {
+                return;
             }
-            if (next[s] >= 0) {
-                prev[next[s]] = prev[s];
-            }
-            prev[s] = tail;
-            next[s] = -1;
-            if (tail >= 0) {
-                next[tail] = s;
-            }
-            tail = s;
-            if (head < 0) {
-                head = s;
-            }
-        }
-
-        int32_t alloc_warm_slot(int32_t il, int32_t expert) {
-            int32_t s = -1;
-            if (warm_slots_used < n_warm_slots) {
-                s = warm_slots_used++;
-                touch_warm(s);
-            } else {
-                s = head;
-                if (s >= 0 && s < n_warm_slots) {
-                    const auto & old_meta = warm_slots[s];
-                    if (old_meta.il >= 0 && old_meta.expert >= 0 &&
-                        (size_t)old_meta.il < locators.size() && (size_t)old_meta.expert < locators[old_meta.il].size()) {
-                        auto & old_loc = locators[old_meta.il][old_meta.expert];
-                        old_loc.tier = moe_tier_level::TIER_COLD_SSD;
-                        old_loc.ram_ptr = nullptr;
-                        old_loc.warm_slot = -1;
-                    }
-                    touch_warm(s);
+            const auto & offs = group_tensor_offsets[l.ig];
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const ggml_tensor * w = l.experts[ip];
+                if (!w || !w->data || ip >= offs.size()) {
+                    continue;
                 }
+                const size_t tensor_len = w->nb[2];
+                const size_t tensor_off = offs[ip];
+                uint8_t * dst_ptr = seg.checked_slot_dst(slot_mem, tensor_off, tensor_len);
+                const void * src_ptr = (const uint8_t *)w->data + (size_t)e * tensor_len;
+
+                int fd = -1;
+                size_t file_offset = 0;
+                if (!model.get_mmap_info(src_ptr, fd, file_offset)) {
+                    fd = model.get_mmap_fd();
+                    const uint8_t * mmap_addr = (const uint8_t *)model.get_mmap_addr();
+                    if (mmap_addr && (const uint8_t *)src_ptr >= mmap_addr) {
+                        file_offset = (const uint8_t *)src_ptr - mmap_addr;
+                    } else {
+                        fd = -1;
+                    }
+                }
+                out_ops.push_back({ fd, dst_ptr, tensor_len, file_offset, src_ptr });
             }
-            if (s >= 0 && s < n_warm_slots) {
-                warm_slots[s] = { il, expert };
-            }
-            return s;
         }
 
         void mark_evicted_from_vram(int32_t il, int32_t expert) {
@@ -308,7 +373,9 @@ struct llama_moe_cache::impl {
         }
 
         void ensure_warm_batch(const llama_model & model, const layer & l, int32_t il, const std::vector<moe_cache_lru::fill> & fills) {
-            if (!enabled || n_warm_slots <= 0) return;
+            if (!enabled || l.ig < 0 || (size_t)l.ig >= group_pools.size()) return;
+            auto & seg = group_pools[l.ig];
+            if (seg.n_slots <= 0 || seg.base == nullptr) return;
 
             cold_reads.clear();
 
@@ -320,41 +387,22 @@ struct llama_moe_cache::impl {
                 auto & loc = locators[il][e];
                 // An expert is genuinely warm ONLY if it has an allocated warm slot and valid ram pointer
                 if (loc.ram_ptr != nullptr && loc.warm_slot >= 0) {
-                    touch_warm(loc.warm_slot);
+                    seg.touch_warm(loc.warm_slot);
                     tier2_ram_hits++;
                     continue;
                 }
 
-                int32_t s = alloc_warm_slot(il, e);
+                int32_t s = seg.alloc_warm_slot(il, e, locators);
                 if (s < 0) {
                     continue;
                 }
-                uint8_t * slot_mem = (uint8_t *)pool_mem + (size_t)s * slot_stride;
+                uint8_t * slot_mem = seg.slot_ptr(s);
                 loc.warm_slot = s;
                 loc.ram_ptr = slot_mem;
                 loc.tier = moe_tier_level::TIER_WARM_RAM;
                 tier3_cold_fetches++;
 
-                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
-                    const ggml_tensor * w = l.experts[ip];
-                    const size_t tensor_len = w->nb[2];
-                    const size_t tensor_off = group_tensor_offsets[l.ig][ip];
-                    uint8_t * dst_ptr = slot_mem + tensor_off;
-                    const void * src_ptr = (const uint8_t *)w->data + e * tensor_len;
-
-                    int fd = -1;
-                    size_t file_offset = 0;
-                    if (!model.get_mmap_info(src_ptr, fd, file_offset)) {
-                        fd = model.get_mmap_fd();
-                        const uint8_t * mmap_addr = (const uint8_t *)model.get_mmap_addr();
-                        if (mmap_addr && (const uint8_t *)src_ptr >= mmap_addr) {
-                            file_offset = (const uint8_t *)src_ptr - mmap_addr;
-                        } else {
-                            fd = -1;
-                        }
-                    }
-                    cold_reads.push_back({ fd, dst_ptr, tensor_len, file_offset, src_ptr });
-                }
+                append_slot_read_ops(model, l, e, slot_mem, seg, cold_reads);
             }
 
             if (cold_reads.empty()) {
@@ -493,8 +541,11 @@ struct llama_moe_cache::impl {
         }
 
         void prefetch_lookahead_warm_layer(const llama_model & model, const layer & l, int32_t il, const int32_t * candidate_ids, size_t n_ids) {
-            if (!enabled || !uring_active || n_warm_slots <= 0 || !candidate_ids || n_ids == 0) return;
+            if (!enabled || !uring_active || !candidate_ids || n_ids == 0) return;
             if (il < 0 || (size_t)il >= locators.size()) return;
+            if (l.ig < 0 || (size_t)l.ig >= group_pools.size()) return;
+            auto & seg = group_pools[l.ig];
+            if (seg.n_slots <= 0 || seg.base == nullptr) return;
 
             std::vector<read_op> async_reads;
             for (size_t i = 0; i < n_ids; ++i) {
@@ -504,35 +555,16 @@ struct llama_moe_cache::impl {
                 auto & loc = locators[il][e];
                 if (loc.ram_ptr != nullptr && loc.warm_slot >= 0) continue;
 
-                int32_t s = alloc_warm_slot(il, e);
+                int32_t s = seg.alloc_warm_slot(il, e, locators);
                 if (s < 0) break;
 
-                uint8_t * slot_mem = (uint8_t *)pool_mem + (size_t)s * slot_stride;
+                uint8_t * slot_mem = seg.slot_ptr(s);
                 loc.warm_slot = s;
                 loc.ram_ptr   = slot_mem;
                 loc.tier      = moe_tier_level::TIER_WARM_RAM;
                 tier3_cold_fetches++;
 
-                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
-                    const ggml_tensor * w = l.experts[ip];
-                    const size_t tensor_len = w->nb[2];
-                    const size_t tensor_off = group_tensor_offsets[l.ig][ip];
-                    uint8_t * dst_ptr = slot_mem + tensor_off;
-                    const void * src_ptr = (const uint8_t *)w->data + e * tensor_len;
-
-                    int fd = -1;
-                    size_t file_offset = 0;
-                    if (!model.get_mmap_info(src_ptr, fd, file_offset)) {
-                        fd = model.get_mmap_fd();
-                        const uint8_t * mmap_addr = (const uint8_t *)model.get_mmap_addr();
-                        if (mmap_addr && (const uint8_t *)src_ptr >= mmap_addr) {
-                            file_offset = (const uint8_t *)src_ptr - mmap_addr;
-                        } else {
-                            fd = -1;
-                        }
-                    }
-                    async_reads.push_back({ fd, dst_ptr, tensor_len, file_offset, src_ptr });
-                }
+                append_slot_read_ops(model, l, e, slot_mem, seg, async_reads);
             }
 
             if (async_reads.empty()) return;
@@ -562,7 +594,7 @@ struct llama_moe_cache::impl {
                 LLAMA_LOG_INFO("%s: Tier 2 WARM DDR5 pool pre-population skipped via env\n", __func__);
                 return;
             }
-            if (!enabled || pool_mem == nullptr || n_warm_slots <= 0) return;
+            if (!enabled || pool_mem == nullptr || warm_slots_total() <= 0) return;
 
             size_t n_moe_layers = 0;
             for (size_t il = 0; il < layers.size(); ++il) {
@@ -572,11 +604,8 @@ struct llama_moe_cache::impl {
             }
             if (n_moe_layers == 0) return;
 
-            int32_t slots_per_layer = n_warm_slots / (int32_t)n_moe_layers;
-            if (slots_per_layer <= 0) slots_per_layer = 1;
-
-            LLAMA_LOG_INFO("%s: [Phase 12] Squeezing ~%.2f GiB warm micro-experts into Tier 2 DDR5 RAM (%d slots/layer across %zu layers)...\n",
-                __func__, (double)pool_capacity / (1024.0 * 1024.0 * 1024.0), slots_per_layer, n_moe_layers);
+            LLAMA_LOG_INFO("%s: [Phase 12] Squeezing ~%.2f GiB warm micro-experts into Tier 2 DDR5 RAM (%d slots across %zu layers, %zu groups)...\n",
+                __func__, (double)pool_capacity / (1024.0 * 1024.0 * 1024.0), warm_slots_total(), n_moe_layers, group_pools.size());
 
             int64_t t0_us = llama_time_us();
             size_t total_prepopulated = 0;
@@ -584,7 +613,7 @@ struct llama_moe_cache::impl {
             const char * env_drop_host = std::getenv("SANDWICH_DROP_GPU_HOST_PAGES");
             const bool drop_page_cache = (env_drop_host == nullptr || std::strcmp(env_drop_host, "0") != 0);
             const size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
-            int32_t current_slot = 0;
+            std::vector<read_op> prepop_ops;
 
             for (size_t il = 0; il < layers.size(); ++il) {
                 if (layers[il].ig < 0 || layers[il].experts.empty() || il >= locators.size()) {
@@ -592,64 +621,55 @@ struct llama_moe_cache::impl {
                 }
                 const layer & l = layers[il];
                 if (l.ig < 0 || (size_t)l.ig >= groups.size() || groups[l.ig].ref.empty()) continue;
+                if ((size_t)l.ig >= group_pools.size()) continue;
+
+                auto & seg = group_pools[l.ig];
+                if (seg.n_slots <= 0 || seg.base == nullptr) continue;
+
+                const int32_t n_layers_in_group = std::max<int32_t>(1, (int32_t)groups[l.ig].layers.size());
+                int32_t slots_per_layer = seg.n_slots / n_layers_in_group;
+                if (slots_per_layer <= 0) slots_per_layer = 1;
+
                 int32_t n_expert = groups[l.ig].ref[0]->ne[2];
                 int32_t to_warm = std::min<int32_t>(n_expert, slots_per_layer);
 
-                for (int32_t e = 0; e < to_warm && current_slot < n_warm_slots; ++e) {
+                for (int32_t e = 0; e < to_warm && seg.slots_used < seg.n_slots; ++e) {
                     if ((size_t)e >= locators[il].size()) break;
                     auto & loc = locators[il][e];
-                    int32_t s = current_slot++;
-                    warm_slots[s] = { (int32_t)il, e };
-                    uint8_t * slot_mem = (uint8_t *)pool_mem + (size_t)s * slot_stride;
+                    int32_t s = seg.slots_used++;
+                    seg.warm_slots[s] = { (int32_t)il, e };
+                    uint8_t * slot_mem = seg.slot_ptr(s);
                     loc.warm_slot = s;
                     loc.ram_ptr   = slot_mem;
                     loc.tier      = moe_tier_level::TIER_WARM_RAM;
 
-                    for (size_t ip = 0; ip < l.experts.size(); ++ip) {
-                        const ggml_tensor * w = l.experts[ip];
-                        if (!w || !w->data) continue;
-                        const size_t tensor_len = w->nb[2];
-                        if ((size_t)l.ig >= group_tensor_offsets.size() || ip >= group_tensor_offsets[l.ig].size()) continue;
-                        const size_t tensor_off = group_tensor_offsets[l.ig][ip];
-                        uint8_t * dst_ptr = slot_mem + tensor_off;
-                        const void * src_ptr = (const uint8_t *)w->data + e * tensor_len;
-
-                        int fd = -1;
-                        size_t file_offset = 0;
-                        if (!model.get_mmap_info(src_ptr, fd, file_offset)) {
-                            fd = model.get_mmap_fd();
-                            const uint8_t * mmap_addr = (const uint8_t *)model.get_mmap_addr();
-                            if (mmap_addr && (const uint8_t *)src_ptr >= mmap_addr) {
-                                file_offset = (const uint8_t *)src_ptr - mmap_addr;
-                            } else {
-                                fd = -1;
-                            }
-                        }
-                        if (fd >= 0) {
-                            ssize_t n = pread(fd, dst_ptr, tensor_len, file_offset);
-                            if (n != (ssize_t)tensor_len) {
-                                std::memcpy(dst_ptr, src_ptr, tensor_len);
+                    prepop_ops.clear();
+                    append_slot_read_ops(model, l, e, slot_mem, seg, prepop_ops);
+                    for (const auto & op : prepop_ops) {
+                        if (op.fd >= 0) {
+                            ssize_t n = pread(op.fd, op.dst, op.len, op.offset);
+                            if (n != (ssize_t)op.len) {
+                                std::memcpy(op.dst, op.fallback_src, op.len);
                             } else if (drop_page_cache) {
                                 // Tier 2 pool_mem now holds the warm copy; drop the duplicate page-cache pages.
-                                const size_t adv_beg = (file_offset + page_size - 1) & ~(page_size - 1);
-                                const size_t adv_end = (file_offset + tensor_len) & ~(page_size - 1);
+                                const size_t adv_beg = (op.offset + page_size - 1) & ~(page_size - 1);
+                                const size_t adv_end = (op.offset + op.len) & ~(page_size - 1);
                                 if (adv_end > adv_beg) {
-                                    posix_fadvise(fd, (off_t)adv_beg, (off_t)(adv_end - adv_beg), POSIX_FADV_DONTNEED);
+                                    posix_fadvise(op.fd, (off_t)adv_beg, (off_t)(adv_end - adv_beg), POSIX_FADV_DONTNEED);
                                     total_fadvise_dropped += (adv_end - adv_beg);
                                 }
                             }
                         } else {
-                            std::memcpy(dst_ptr, src_ptr, tensor_len);
+                            std::memcpy(op.dst, op.fallback_src, op.len);
                         }
                     }
                     total_prepopulated++;
                 }
             }
-            warm_slots_used = current_slot;
             int64_t t1_us = llama_time_us();
             LLAMA_LOG_INFO("%s: [Phase 12] Squeezed %zu warm micro-experts (%.2f GiB) into DDR5 RAM in %.2f s (dropped %.2f GiB duplicate page cache)\n",
                 __func__, total_prepopulated,
-                ((double)total_prepopulated * (double)slot_stride) / (1024.0 * 1024.0 * 1024.0),
+                (double)warm_bytes_used() / (1024.0 * 1024.0 * 1024.0),
                 (t1_us - t0_us) * 1e-6,
                 (double)total_fadvise_dropped / (1024.0 * 1024.0 * 1024.0));
         }
@@ -963,39 +983,75 @@ struct llama_moe_cache::impl {
 
         // Initialize Phase 12: 3-Tier Hierarchical MoE Memory System
         if (moe_3tier && !groups.empty() && !model.no_alloc()) {
-            size_t expert_bytes = 0;
-            for (const ggml_tensor * t : groups[0].ref) {
-                expert_bytes += t->nb[2];
+            std::vector<llama_moe_cache_detail::warm_group_spec> group_specs(groups.size());
+            bool any_active_group = false;
+            for (size_t ig = 0; ig < groups.size(); ++ig) {
+                if (groups[ig].n_slots == 0 || groups[ig].ref.empty()) {
+                    continue;
+                }
+                size_t expert_bytes = 0;
+                for (const ggml_tensor * t : groups[ig].ref) {
+                    expert_bytes += t->nb[2];
+                }
+                if (expert_bytes > 0) {
+                    group_specs[ig].expert_bytes = expert_bytes;
+                    group_specs[ig].host_bytes   = groups[ig].host_bytes;
+                    any_active_group = true;
+                }
             }
-            if (expert_bytes > 0) {
-                tier_engine.slot_stride = (expert_bytes + 4095) & ~((size_t)4095); // 4KB aligned
 
-                size_t target_cap = warm_ram_bytes > 0 ? warm_ram_bytes : 12ULL * 1024 * 1024 * 1024;
+            if (any_active_group) {
+                const size_t configured_cap = warm_ram_bytes > 0 ? warm_ram_bytes : 12ULL * 1024 * 1024 * 1024;
+                const uint64_t mem_avail_b = llama_moe_cache_detail::read_linux_mem_available_bytes();
+                const size_t effective_cap = llama_moe_cache_detail::warm_pool_effective_cap_bytes(configured_cap, mem_avail_b);
+
+                size_t target_cap = effective_cap;
                 void * mem = nullptr;
-                while (target_cap >= 512ULL * 1024 * 1024) {
+                while (target_cap > 0) {
                     int ret = posix_memalign(&mem, 2 * 1024 * 1024, target_cap);
                     if (ret == 0 && mem != nullptr) {
                         break;
                     }
-                    target_cap = target_cap > 1024ULL * 1024 * 1024 ? target_cap - 1024ULL * 1024 * 1024 : 0;
-                }
-                if (mem == nullptr) {
-                    target_cap = 512ULL * 1024 * 1024;
-                    mem = malloc(target_cap);
+                    if (target_cap > 1024ULL * 1024 * 1024) {
+                        target_cap -= 1024ULL * 1024 * 1024;
+                    } else if (target_cap > 64ULL * 1024 * 1024) {
+                        target_cap /= 2;
+                    } else {
+                        mem = malloc(target_cap);
+                        break;
+                    }
                 }
 
                 if (mem != nullptr) {
-                    tier_engine.pool_mem = mem;
+                    const auto plans = llama_moe_cache_detail::partition_warm_pool_groups(group_specs, target_cap);
+                    tier_engine.pool_mem      = mem;
                     tier_engine.pool_capacity = target_cap;
-                    int32_t n_slots = (int32_t)(target_cap / tier_engine.slot_stride);
-                    tier_engine.init_lru(n_slots);
-                    tier_engine.enabled = true;
+                    tier_engine.group_pools.resize(groups.size());
+
+                    int32_t total_slots = 0;
+                    size_t  total_pool_bytes = 0;
+                    for (size_t ig = 0; ig < groups.size(); ++ig) {
+                        const auto & pl = plans[ig];
+                        uint8_t * seg_base = pl.n_slots > 0 ? ((uint8_t *)mem + pl.base_offset) : nullptr;
+                        tier_engine.group_pools[ig].init_lru(seg_base, pl.base_offset, pl.slot_stride, pl.n_slots);
+                        total_slots      += pl.n_slots;
+                        total_pool_bytes += pl.pool_bytes;
+                        if (pl.slot_stride > 0) {
+                            LLAMA_LOG_INFO("%s: Tier 2 WARM group %zu (%zu layers): stride=%zu B, slots=%d, pool=%.2f MiB, offset=%zu\n",
+                                __func__, ig, groups[ig].layers.size(), pl.slot_stride, pl.n_slots,
+                                pl.pool_bytes / 1024.0 / 1024.0, pl.base_offset);
+                        }
+                    }
+                    GGML_ASSERT(total_pool_bytes <= target_cap);
+                    GGML_ASSERT(target_cap <= effective_cap);
+                    tier_engine.enabled = (total_slots > 0);
 
 #ifdef MADV_HUGEPAGE
                     madvise(mem, target_cap, MADV_HUGEPAGE);
 #endif
-                    LLAMA_LOG_INFO("%s: Tier 2 WARM DDR5 pool allocated: %.2f GiB (%d warm slots, 2MB THP-aligned)\n",
-                        __func__, target_cap / 1024.0 / 1024.0 / 1024.0, n_slots);
+                    LLAMA_LOG_INFO("%s: Tier 2 WARM DDR5 pool allocated: %.2f GiB effective cap (%.2f MiB committed across %zu groups, %d total warm slots, 2MB THP-aligned)\n",
+                        __func__, target_cap / 1024.0 / 1024.0 / 1024.0,
+                        total_pool_bytes / 1024.0 / 1024.0, groups.size(), total_slots);
                 }
 
 #ifdef GGML_USE_IO_URING
@@ -1018,12 +1074,13 @@ struct llama_moe_cache::impl {
                 tier_engine.locators.resize(model.layers.size());
                 for (size_t il = 0; il < model.layers.size(); ++il) {
                     if (layers[il].ig >= 0 && !layers[il].experts.empty()) {
-                        int32_t n_expert = groups[layers[il].ig].ref[0]->ne[2];
+                        const int32_t ig = layers[il].ig;
+                        int32_t n_expert = groups[ig].ref[0]->ne[2];
                         tier_engine.locators[il].resize(n_expert);
                         for (int32_t e = 0; e < n_expert; ++e) {
                             auto & loc = tier_engine.locators[il][e];
                             loc.tier = moe_tier_level::TIER_COLD_SSD;
-                            loc.bytes = expert_bytes;
+                            loc.bytes = group_specs[ig].expert_bytes;
                             int dummy_fd = -1;
                             model.get_mmap_info((const uint8_t *)layers[il].experts[0]->data + e * layers[il].experts[0]->nb[2],
                                                 dummy_fd, loc.file_offset);
@@ -1037,6 +1094,9 @@ struct llama_moe_cache::impl {
                     for (const ggml_tensor * t : groups[ig].ref) {
                         offsets.push_back(cur_off);
                         cur_off += t->nb[2];
+                    }
+                    if (!tier_engine.group_pools.empty() && tier_engine.group_pools[ig].slot_stride > 0) {
+                        GGML_ASSERT(cur_off <= tier_engine.group_pools[ig].slot_stride);
                     }
                     tier_engine.group_tensor_offsets.push_back(offsets);
                 }
@@ -1165,11 +1225,11 @@ struct llama_moe_cache::impl {
 
         // large batches only read the cache, so the experts used in generation stay in it
         const int32_t * slots = g.lru.slot_map[b.il];
-        if (slots == nullptr || slots[e] >= g.n_slots) {
+        if (slots == nullptr || slots[e] < 0 || slots[e] >= g.n_slots) {
             return 0;
         }
         int64_t n = 1;
-        while (e + n <= last && slots[e + n] < g.n_slots && slots[e + n] == slots[e] + n) {
+        while (e + n <= last && slots[e + n] >= 0 && slots[e + n] < g.n_slots && slots[e + n] == slots[e] + n) {
             n++;
         }
 
@@ -1270,6 +1330,8 @@ struct llama_moe_cache::impl {
                 ggml_tensor       * bank = g.banks[ip];
                 const size_t expert_size = w->nb[2];
                 const size_t tensor_off  = tier_engine.group_tensor_offsets[l.ig][ip];
+                const size_t group_slot_stride = tier_engine.group_pools[l.ig].slot_stride;
+                GGML_ASSERT(group_slot_stride > 0 && tensor_off + expert_size <= group_slot_stride);
 
                 if (dma_batch) {
                     // [Technique #58] Strata Batched DMA Transfers: Coalesce consecutive slots into contiguous transfers
@@ -1388,7 +1450,7 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_INFO("  Tier 1 (HOT VRAM)  hits: %zu\n", stats_small.hits + stats_large.hits);
             LLAMA_LOG_INFO("  Tier 2 (WARM RAM)  hits: %zu (pool: %.2f GiB / %.2f GiB used)\n",
                 tier_engine.tier2_ram_hits,
-                (tier_engine.warm_slots_used * tier_engine.slot_stride) / 1024.0 / 1024.0 / 1024.0,
+                tier_engine.warm_bytes_used() / 1024.0 / 1024.0 / 1024.0,
                 tier_engine.pool_capacity / 1024.0 / 1024.0 / 1024.0);
             LLAMA_LOG_INFO("  Tier 3 (COLD SSD)  fetches: %zu (streamed: %.2f MiB via %s)\n",
                 tier_engine.tier3_cold_fetches,
@@ -1400,7 +1462,7 @@ struct llama_moe_cache::impl {
             fprintf(stderr, "   Tier 1 (HOT VRAM)  Hits   : %10zu\n", stats_small.hits + stats_large.hits);
             fprintf(stderr, "   Tier 2 (WARM RAM)  Hits   : %10zu (Pool: %.2f / %.2f GiB used)\n",
                 tier_engine.tier2_ram_hits,
-                (tier_engine.warm_slots_used * tier_engine.slot_stride) / 1024.0 / 1024.0 / 1024.0,
+                tier_engine.warm_bytes_used() / 1024.0 / 1024.0 / 1024.0,
                 tier_engine.pool_capacity / 1024.0 / 1024.0 / 1024.0);
             fprintf(stderr, "   Tier 3 (COLD SSD)  Fetches: %10zu (Streamed: %.2f MiB via %s)\n",
                 tier_engine.tier3_cold_fetches,
@@ -1529,7 +1591,29 @@ size_t llama_moe_cache::warm_pool_size() const {
 }
 
 size_t llama_moe_cache::warm_pool_used() const {
-    return pimpl ? (size_t)pimpl->tier_engine.warm_slots_used * pimpl->tier_engine.slot_stride : 0;
+    return pimpl ? pimpl->tier_engine.warm_bytes_used() : 0;
+}
+
+size_t llama_moe_cache::warm_group_count() const {
+    return pimpl ? pimpl->tier_engine.group_pools.size() : 0;
+}
+
+llama_moe_cache::warm_group_info llama_moe_cache::warm_group_stats(size_t ig) const {
+    warm_group_info info;
+    if (!pimpl || ig >= pimpl->tier_engine.group_pools.size()) {
+        return info;
+    }
+    const auto & gp = pimpl->tier_engine.group_pools[ig];
+    info.slot_stride = gp.slot_stride;
+    info.n_slots     = gp.n_slots;
+    info.slots_used  = gp.slots_used;
+    info.base_offset = gp.base_offset;
+    info.pool_bytes  = gp.pool_bytes;
+    return info;
+}
+
+const void * llama_moe_cache::warm_pool_base() const {
+    return pimpl ? pimpl->tier_engine.pool_mem : nullptr;
 }
 
 size_t llama_moe_cache::cold_fetches() const {
