@@ -43,7 +43,16 @@ GGML_BACKEND_API void ggml_backend_cuda_unregister_host_buffer(void * buffer);
 
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cuda_reg(void);
 
+typedef struct ggml_cuda_fattn_kernel_counts {
+    int64_t vec;
+    int64_t tile;
+    int64_t mma_f16;
+    int64_t mma_native;
+    int64_t turbo_mma;
+} ggml_cuda_fattn_kernel_counts;
+
 GGML_BACKEND_API int64_t ggml_backend_cuda_fattn_native_count(void);
+GGML_BACKEND_API ggml_cuda_fattn_kernel_counts ggml_backend_cuda_fattn_kernel_counts(void);
 GGML_BACKEND_API int     ggml_backend_cuda_fattn_heuristic_kernel(int device, const struct ggml_tensor * dst);
 GGML_BACKEND_API int     ggml_backend_cuda_fattn_heuristic_ncols2(int device, const struct ggml_tensor * dst);
 

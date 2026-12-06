@@ -333,14 +333,26 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 }
 
-// Counts the FlashAttention nodes that took the quantized-native route. Route
-// selection is otherwise only observable through allocation size or throughput,
-// which are incidental; test-backend-ops reads this to assert which path a case
-// actually ran.
-static std::atomic<int64_t> fattn_native_count{0};
+// Per-kernel FlashAttention dispatch counters. Keeps MMA_NATIVE strictly separate
+// from VEC (which may still read quantized KV), TILE, MMA_F16, and turbo_mma.
+static std::atomic<int64_t> fattn_vec_count{0};
+static std::atomic<int64_t> fattn_tile_count{0};
+static std::atomic<int64_t> fattn_mma_f16_count{0};
+static std::atomic<int64_t> fattn_mma_native_count{0};
+static std::atomic<int64_t> fattn_turbo_mma_count{0};
 
 int64_t ggml_backend_cuda_fattn_native_count(void) {
-    return fattn_native_count.load(std::memory_order_relaxed);
+    return fattn_mma_native_count.load(std::memory_order_relaxed);
+}
+
+ggml_cuda_fattn_kernel_counts ggml_backend_cuda_fattn_kernel_counts(void) {
+    return ggml_cuda_fattn_kernel_counts{
+        /* .vec        = */ fattn_vec_count.load(std::memory_order_relaxed),
+        /* .tile       = */ fattn_tile_count.load(std::memory_order_relaxed),
+        /* .mma_f16    = */ fattn_mma_f16_count.load(std::memory_order_relaxed),
+        /* .mma_native = */ fattn_mma_native_count.load(std::memory_order_relaxed),
+        /* .turbo_mma  = */ fattn_turbo_mma_count.load(std::memory_order_relaxed),
+    };
 }
 
 template <int DKQ, int DV, int ncols2>
@@ -1387,15 +1399,15 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             if (Q->ne[0] == 128) {
                 switch (K->type) {
                     case GGML_TYPE_TURBO4_0:
-                        fattn_native_count.fetch_add(1, std::memory_order_relaxed);
+                        fattn_turbo_mma_count.fetch_add(1, std::memory_order_relaxed);
                         ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<128, 128, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0>(ctx, dst);
                         return;
                     case GGML_TYPE_TURBO3_0:
-                        fattn_native_count.fetch_add(1, std::memory_order_relaxed);
+                        fattn_turbo_mma_count.fetch_add(1, std::memory_order_relaxed);
                         ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<128, 128, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO3_0>(ctx, dst);
                         return;
                     case GGML_TYPE_TURBO2_0:
-                        fattn_native_count.fetch_add(1, std::memory_order_relaxed);
+                        fattn_turbo_mma_count.fetch_add(1, std::memory_order_relaxed);
                         ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<128, 128, GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO2_0>(ctx, dst);
                         return;
                     default: break;
@@ -1404,11 +1416,11 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             if (Q->ne[0] == 256) {
                 switch (K->type) {
                     case GGML_TYPE_TURBO4_0:
-                        fattn_native_count.fetch_add(1, std::memory_order_relaxed);
+                        fattn_turbo_mma_count.fetch_add(1, std::memory_order_relaxed);
                         ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<256, 256, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0>(ctx, dst);
                         return;
                     case GGML_TYPE_TURBO3_0:
-                        fattn_native_count.fetch_add(1, std::memory_order_relaxed);
+                        fattn_turbo_mma_count.fetch_add(1, std::memory_order_relaxed);
                         ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<256, 256, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO3_0>(ctx, dst);
                         return;
                     default: break;
@@ -1422,19 +1434,19 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");
         case BEST_FATTN_KERNEL_TILE:
+            fattn_tile_count.fetch_add(1, std::memory_order_relaxed);
             ggml_cuda_flash_attn_ext_tile(ctx, dst);
             break;
         case BEST_FATTN_KERNEL_VEC:
-            if (ggml_is_quantized(dst->src[1]->type) || ggml_is_quantized(dst->src[2]->type)) {
-                fattn_native_count.fetch_add(1, std::memory_order_relaxed);
-            }
+            fattn_vec_count.fetch_add(1, std::memory_order_relaxed);
             ggml_cuda_flash_attn_ext_vec(ctx, dst);
             break;
         case BEST_FATTN_KERNEL_MMA_F16:
+            fattn_mma_f16_count.fetch_add(1, std::memory_order_relaxed);
             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
             break;
         case BEST_FATTN_KERNEL_MMA_NATIVE:
-            fattn_native_count.fetch_add(1, std::memory_order_relaxed);
+            fattn_mma_native_count.fetch_add(1, std::memory_order_relaxed);
             ggml_cuda_flash_attn_ext_mma_quant(ctx, dst, ncols1, ncols2);
             break;
     }
