@@ -157,11 +157,20 @@ def run_parity_check(bin_path, model_path, stack="baseline", prompt_file=DEFAULT
     stdout = result.stdout
     stderr = result.stderr
 
-    # Extract fattn_native_count
-    fattn_native_count = 0
-    m_native = re.search(r'\[FATTN_TELEMETRY\]\s+fattn_native_count\s*=\s*(\d+)', stdout + "\n" + stderr)
-    if m_native:
-        fattn_native_count = int(m_native.group(1))
+    # Extract per-kernel FlashAttention dispatch counts
+    fattn_counts = {"vec": 0, "tile": 0, "mma_f16": 0, "mma_native": 0}
+    m_counts = re.search(
+        r'\[FATTN_TELEMETRY\]\s+vec=(\d+)\s+tile=(\d+)\s+mma_f16=(\d+)\s+mma_native=(\d+)',
+        stdout + "\n" + stderr,
+    )
+    if m_counts:
+        fattn_counts = {
+            "vec": int(m_counts.group(1)),
+            "tile": int(m_counts.group(2)),
+            "mma_f16": int(m_counts.group(3)),
+            "mma_native": int(m_counts.group(4)),
+        }
+    fattn_native_count = fattn_counts["mma_native"]
 
     # Extract realloc telemetry
     realloc_count = 0
@@ -198,7 +207,7 @@ def run_parity_check(bin_path, model_path, stack="baseline", prompt_file=DEFAULT
     print("--------------------------------\n")
     print(f"Execution Elapsed Time   : {elapsed_sec:.2f} s")
     print(f"Peak VRAM                : {peak_vram} MiB")
-    print(f"fattn_native_count       : {fattn_native_count}")
+    print(f"fattn_kernel_counts      : vec={fattn_counts['vec']} tile={fattn_counts['tile']} mma_f16={fattn_counts['mma_f16']} mma_native={fattn_counts['mma_native']}")
     print(f"realloc_count            : {realloc_count}")
     print(f"realloc_total_ms         : {realloc_total_ms:.3f} ms")
     print(f"Pure Token Text SHA256   : {pure_sha}")
@@ -214,6 +223,7 @@ def run_parity_check(bin_path, model_path, stack="baseline", prompt_file=DEFAULT
         "stack": stack,
         "elapsed_sec": elapsed_sec,
         "peak_vram_mib": peak_vram,
+        "fattn_kernel_counts": fattn_counts,
         "fattn_native_count": fattn_native_count,
         "realloc_count": realloc_count,
         "realloc_total_ms": realloc_total_ms,
