@@ -7,6 +7,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <algorithm>
+#include <climits>
+#include <cstdio>
 #include <functional>
 #include <stdexcept>
 
@@ -139,7 +141,7 @@ struct moe_cache_lru {
         int32_t slot;
     };
 
-    std::vector<int32_t *> slot_map; // [n_layer] data of the slot maps, -1 if the expert is not cached
+    std::vector<int32_t *> slot_map; // [n_layer] data of the slot maps, empty (n_slots) or < 0 if not cached
     std::vector<slot_key>  key_of;   // [n_slots] layer and expert key, {-1, -1} if empty
     int32_t empty = 0;               // slot of the experts that are not cached (PR #30966)
 
@@ -495,7 +497,7 @@ struct moe_cache_lru {
                 const int32_t s = head;
                 if (key_of[s].il >= 0 && key_of[s].expert >= 0) {
                     evictions.push_back({ key_of[s].il, key_of[s].expert, s });
-                    slot_map[key_of[s].il][key_of[s].expert] = -1;
+                    slot_map[key_of[s].il][key_of[s].expert] = empty;
                 }
                 key_of[s] = { il, e };
                 slots[e] = s;
@@ -545,7 +547,7 @@ struct moe_cache_lru {
             const bool was_in_a1in = (queue_of[s] == moe_slot_queue::QUEUE_A1IN);
             if (key_of[s].il >= 0 && key_of[s].expert >= 0) {
                 evictions.push_back({ key_of[s].il, key_of[s].expert, s });
-                slot_map[key_of[s].il][key_of[s].expert] = -1;
+                slot_map[key_of[s].il][key_of[s].expert] = empty;
                 if (was_in_a1in) {
                     add_ghost(key_of[s].il, key_of[s].expert);
                     stat_pollution_quarantined++;
@@ -574,5 +576,157 @@ struct moe_cache_lru {
         return plan(il, ids, n_ids, 1, (int32_t)n_ids, 0, [](size_t) -> size_t { return 0; }, fills, dummy_cpu, evictions, n_hit);
     }
 };
+
+constexpr size_t WARM_POOL_HOST_RESERVE_BYTES = 2048ULL * 1024ULL * 1024ULL;
+
+inline uint64_t read_linux_mem_available_bytes() {
+#if defined(__linux__)
+    if (FILE * fmem = std::fopen("/proc/meminfo", "r")) {
+        char line[256];
+        uint64_t avail_bytes = 0;
+        while (std::fgets(line, sizeof(line), fmem)) {
+            unsigned long long kb = 0;
+            if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                avail_bytes = (uint64_t) kb * 1024ULL;
+                break;
+            }
+        }
+        std::fclose(fmem);
+        return avail_bytes;
+    }
+#endif
+    return 0;
+}
+
+// Dynamic warm RAM cap: min(configured_bytes, MemAvailable - reserve)
+inline size_t warm_pool_effective_cap_bytes(
+        size_t   configured_bytes,
+        uint64_t mem_available_bytes,
+        size_t   reserve_bytes = WARM_POOL_HOST_RESERVE_BYTES) {
+    if (mem_available_bytes == 0) {
+        return configured_bytes;
+    }
+    const uint64_t runtime_cap = (mem_available_bytes > reserve_bytes)
+        ? (mem_available_bytes - reserve_bytes)
+        : (mem_available_bytes / 2);
+    return (size_t) std::min<uint64_t>(configured_bytes, runtime_cap);
+}
+
+struct warm_group_spec {
+    size_t  expert_bytes = 0; // sum of w->nb[2] across expert projections in group
+    size_t  host_bytes   = 0; // total host bytes belonging to this group
+};
+
+struct warm_group_plan {
+    size_t  slot_stride = 0; // 4KB-aligned per-group slot stride
+    int32_t n_slots     = 0;
+    size_t  base_offset = 0; // byte offset inside the single pool_mem allocation
+    size_t  pool_bytes  = 0; // (size_t)n_slots * slot_stride
+};
+
+// Partition cap_bytes across size groups so that:
+//   - a single active group (uniform-quant MoE) degenerates identically to 1 group at offset 0 with cap_bytes/stride slots
+//   - multiple groups receive proportional partitions summing to <= cap_bytes (no N independent full-size pools)
+inline std::vector<warm_group_plan> partition_warm_pool_groups(
+        const std::vector<warm_group_spec> & specs,
+        size_t                               cap_bytes) {
+    std::vector<warm_group_plan> plans(specs.size());
+    std::vector<size_t> active_indices;
+    active_indices.reserve(specs.size());
+
+    for (size_t i = 0; i < specs.size(); ++i) {
+        if (specs[i].expert_bytes > 0) {
+            plans[i].slot_stride = (specs[i].expert_bytes + 4095) & ~((size_t)4095);
+            active_indices.push_back(i);
+        }
+    }
+
+    if (active_indices.empty() || cap_bytes == 0) {
+        return plans;
+    }
+
+    if (active_indices.size() == 1) {
+        const size_t idx = active_indices[0];
+        const size_t stride = plans[idx].slot_stride;
+        const size_t raw_slots = stride > 0 ? (cap_bytes / stride) : 0;
+        plans[idx].n_slots     = (int32_t) std::min<size_t>(raw_slots, (size_t) INT32_MAX);
+        plans[idx].base_offset = 0;
+        plans[idx].pool_bytes  = (size_t) plans[idx].n_slots * stride;
+        return plans;
+    }
+
+    // Weight proportionally by host_bytes when available, else equal weight per active group
+    std::vector<size_t> weights(specs.size(), 0);
+    long double total_weight = 0.0L;
+    for (size_t idx : active_indices) {
+        weights[idx] = specs[idx].host_bytes > 0 ? specs[idx].host_bytes : plans[idx].slot_stride;
+        total_weight += (long double) weights[idx];
+    }
+
+    std::vector<size_t> group_budgets(specs.size(), 0);
+    size_t used_bytes = 0;
+    for (size_t idx : active_indices) {
+        const size_t stride = plans[idx].slot_stride;
+        const size_t share = (total_weight > 0.0L)
+            ? (size_t) std::floor((long double) cap_bytes * ((long double) weights[idx] / total_weight))
+            : 0;
+        const size_t bounded_share = std::min<size_t>(share, cap_bytes);
+        group_budgets[idx] = bounded_share;
+        const size_t raw_slots = stride > 0 ? (bounded_share / stride) : 0;
+        const size_t max_rem_slots = (stride > 0 && cap_bytes > used_bytes)
+            ? ((cap_bytes - used_bytes) / stride)
+            : 0;
+        plans[idx].n_slots = (int32_t) std::min<size_t>(std::min<size_t>(raw_slots, max_rem_slots), (size_t) INT32_MAX);
+        used_bytes += (size_t) plans[idx].n_slots * stride;
+    }
+
+    size_t rem_bytes = cap_bytes > used_bytes ? (cap_bytes - used_bytes) : 0;
+
+    // Guarantee at least 1 slot for small groups if capacity permits
+    for (size_t idx : active_indices) {
+        if (plans[idx].n_slots == 0 && plans[idx].slot_stride > 0 && plans[idx].slot_stride <= rem_bytes) {
+            plans[idx].n_slots = 1;
+            rem_bytes -= plans[idx].slot_stride;
+        }
+    }
+
+    // Greedily assign leftover rounding bytes to groups with highest unallocated share without exceeding cap_bytes
+    bool assigned = true;
+    while (assigned && rem_bytes > 0) {
+        assigned = false;
+        size_t best_idx = specs.size();
+        size_t best_deficit = 0;
+        for (size_t idx : active_indices) {
+            const size_t stride = plans[idx].slot_stride;
+            if (stride == 0 || stride > rem_bytes || plans[idx].n_slots >= INT32_MAX) {
+                continue;
+            }
+            const size_t alloc = (size_t) plans[idx].n_slots * stride;
+            const size_t deficit = group_budgets[idx] > alloc ? (group_budgets[idx] - alloc) : 0;
+            if (best_idx == specs.size() || deficit > best_deficit) {
+                best_idx = idx;
+                best_deficit = deficit;
+            }
+        }
+        if (best_idx < specs.size() && best_deficit > 0) {
+            plans[best_idx].n_slots += 1;
+            rem_bytes -= plans[best_idx].slot_stride;
+            assigned = true;
+        }
+    }
+
+    size_t cur_offset = 0;
+    for (size_t i = 0; i < plans.size(); ++i) {
+        if (plans[i].n_slots > 0) {
+            plans[i].base_offset = cur_offset;
+            plans[i].pool_bytes  = (size_t) plans[i].n_slots * plans[i].slot_stride;
+            cur_offset += plans[i].pool_bytes;
+        } else {
+            plans[i].base_offset = 0;
+            plans[i].pool_bytes  = 0;
+        }
+    }
+    return plans;
+}
 
 } // namespace llama_moe_cache_detail
