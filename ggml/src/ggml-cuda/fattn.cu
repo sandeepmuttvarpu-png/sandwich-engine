@@ -1032,7 +1032,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_heuristic(
             }
             break;
         case 128:
-            if (V->ne[0] != K->ne[0] || !gqa_opt_applies || gqa_ratio % 8 != 0) {
+            if (V->ne[0] != K->ne[0] || gqa_ratio < 2) {
                 return BEST_FATTN_KERNEL_NONE;
             }
             break;
@@ -1112,9 +1112,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_heuristic(
         return BEST_FATTN_KERNEL_MMA_F16;
     }
 
-    // (192,128) and padded (256,128) without gqa_opt_applies or with gqa_ratio % 8 != 0
-    // (including gqa_ratio == 1) route additively to fattn-tile (ncols2 = {4,2,1}).
-    if ((K->ne[0] == 192 || (K->ne[0] == 256 && V->ne[0] == 128)) && (!gqa_opt_applies || gqa_ratio % 8 != 0)) {
+    // (192,128), padded (256,128), and gqa>=2 (128,128) without gqa_opt_applies or with gqa_ratio % 8 != 0
+    // route additively to fattn-tile (ncols2 = {4,2,1}).
+    if ((K->ne[0] == 192 || (K->ne[0] == 256 && V->ne[0] == 128) || (K->ne[0] == 128 && V->ne[0] == 128)) &&
+            (!gqa_opt_applies || gqa_ratio % 8 != 0)) {
         return BEST_FATTN_KERNEL_TILE;
     }
 
@@ -1258,7 +1259,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(
         case BEST_FATTN_KERNEL_TILE:
             return BEST_FATTN_KERNEL_TILE;
         case BEST_FATTN_KERNEL_MMA_F16:
-            if (heuristic == BEST_FATTN_KERNEL_TILE && (Q->ne[0] == 192 || (Q->ne[0] == 256 && V->ne[0] == 128))) {
+            if (heuristic == BEST_FATTN_KERNEL_TILE &&
+                    (Q->ne[0] == 192 || (Q->ne[0] == 256 && V->ne[0] == 128) || (Q->ne[0] == 128 && V->ne[0] == 128))) {
                 return heuristic;
             }
             return BEST_FATTN_KERNEL_MMA_F16;
