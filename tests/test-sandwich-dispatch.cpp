@@ -969,6 +969,15 @@ static void test_dynamic_vram_ceiling_occupied() {
     SANDWICH_TEST_CHECK(plan_idle.vram_ceiling_mb == 7800);
     SANDWICH_TEST_CHECK(plan_idle.vram_runtime_available_mb == 7765 - 351);
     SANDWICH_TEST_CHECK(plan_idle.gpu_layers == 99);
+    SANDWICH_TEST_CHECK(plan_idle.flash_attn_native_quants == true);
+    SANDWICH_TEST_CHECK(llama_context_default_params().flash_attn_native_quants == true);
+
+    sandwich::dispatch::DispatchRequest req_no_gpu = req_idle;
+    req_no_gpu.override_total_vram_mb = 0;
+    req_no_gpu.override_free_vram_mb  = 0;
+    const auto plan_no_gpu = sandwich::dispatch::plan_auto_dispatch(req_no_gpu);
+    SANDWICH_TEST_CHECK(plan_no_gpu.valid);
+    SANDWICH_TEST_CHECK(plan_no_gpu.flash_attn_native_quants == false);
 
     // 2. 6,130 MiB occupied by external process (e.g. LM Studio) -> free = 1,635 MiB
     //    runtime_available = min(7800, 1635 - 351) = 1,284 MiB -> planner MUST reduce offload, not OOM
