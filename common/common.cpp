@@ -1570,6 +1570,11 @@ void sandwich_auto_dispatch(common_params & params) {
             params.n_gpu_layers, params.cpuparams.n_threads,
             ggml_type_name(params.cache_type_k), ggml_type_name(params.cache_type_v),
             params.moe_warm_ram_mb);
+    if (params.flash_attn_native_quants) {
+        LOG_INF("   FA Native Quants:  enabled (-fanq; FP16 KQ accum on sm_120 trades ~5e-3..1e-2 max_abs precision for quantized KV throughput; pass -nofanq for FP32)\n");
+    } else {
+        LOG_INF("   FA Native Quants:  disabled (-nofanq; FP32 KQ accumulation)\n");
+    }
 
     std::ostringstream _cmd;
     _cmd << "./build/bin/llama-cli -m \"" << params.model.path << "\""
@@ -1593,6 +1598,8 @@ void sandwich_auto_dispatch(common_params & params) {
     if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED) {
         _cmd << " -fa";
     }
+    if (params.flash_attn_native_quants) _cmd << " -fanq";
+    else _cmd << " -nofanq";
     if (params.moe_2q) _cmd << " --moe-2q";
     if (params.moe_3tier) _cmd << " --io-uring";
     if (params.turbo_mma) _cmd << " --turbo-mma";
