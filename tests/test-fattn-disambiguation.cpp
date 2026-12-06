@@ -347,7 +347,7 @@ int main(int argc, char ** argv) {
         }
         printf("[RESULT] PADDED TURBO4 FA DISPATCH PREDICATE REGRESSION GUARD PASSED (4/4).\n");
 
-        // Part 1b: Existing supported dims kernel + ncols2 invariance matrix
+        // Part 1b: Existing supported dims kernel + ncols2 invariance matrix (exact 27-config 0-diff assertion)
         struct ExistingDimCase {
             int64_t   hsk;
             int64_t   hsv;
@@ -356,36 +356,40 @@ int main(int argc, char ** argv) {
             int64_t   kv;
             ggml_type kv_type;
             bool      v_view;
+            int       exp_kernel;
+            int       exp_ncols2;
+            bool      exp_supported;
         };
         const ExistingDimCase existing_cases[] = {
-            { 64,  64,  1, 1, 256, GGML_TYPE_F16,      false},
-            { 64,  64,  8, 1, 256, GGML_TYPE_F16,      false},
-            { 64,  64,  8, 8, 256, GGML_TYPE_Q8_0,     false},
-            { 80,  80,  4, 1, 256, GGML_TYPE_F16,      false},
-            { 96,  96,  4, 1, 256, GGML_TYPE_F16,      false},
-            {112, 112,  4, 1, 256, GGML_TYPE_F16,      false},
-            {128, 128,  1, 1, 256, GGML_TYPE_F16,      false},
-            {128, 128,  1, 8, 256, GGML_TYPE_TURBO4_0, false},
-            {128, 128,  8, 1, 256, GGML_TYPE_Q8_0,     false},
-            {128, 128,  8, 8, 256, GGML_TYPE_F16,      false},
-            {192, 128,  8, 1, 256, GGML_TYPE_F16,      false},
-            {192, 128, 16, 1, 256, GGML_TYPE_Q8_0,     false},
-            {192, 128, 16, 8, 256, GGML_TYPE_F16,      false},
-            {256, 128,  8, 1, 256, GGML_TYPE_TURBO4_0, false},
-            {256, 128, 16, 1, 256, GGML_TYPE_TURBO4_0, true},
-            {256, 256,  1, 1, 256, GGML_TYPE_F16,      false},
-            {256, 256,  8, 1, 256, GGML_TYPE_TURBO4_0, false},
-            {320, 256, 32, 1, 256, GGML_TYPE_F16,      false},
-            {384, 256, 32, 1, 256, GGML_TYPE_TURBO4_0, false},
-            {512, 512,  4, 1, 256, GGML_TYPE_F16,      false},
-            {512, 512,  8, 1, 256, GGML_TYPE_Q8_0,     false},
-            {576, 512,  4, 1, 256, GGML_TYPE_F16,      true},
-            {576, 512, 16, 1, 256, GGML_TYPE_F16,      true},
-            {576, 512, 20, 1, 256, GGML_TYPE_Q8_0,     true},
-            {576, 512, 20, 8, 256, GGML_TYPE_F16,      true},
-            {640, 512, 20, 1, 256, GGML_TYPE_TURBO4_0, true},
-            {640, 512, 20, 8, 256, GGML_TYPE_TURBO4_0, true},
+            { 64,  64,  1, 1, 256, GGML_TYPE_F16,      false, 100,  1, true },
+            { 64,  64,  8, 1, 256, GGML_TYPE_F16,      false, 100,  1, true },
+            { 64,  64,  8, 8, 256, GGML_TYPE_Q8_0,     false, 400,  8, true },
+            { 80,  80,  4, 1, 256, GGML_TYPE_F16,      false, 400,  4, true },
+            { 96,  96,  4, 1, 256, GGML_TYPE_F16,      false, 400,  4, true },
+            {112, 112,  4, 1, 256, GGML_TYPE_F16,      false, 400,  4, true },
+            {128, 128,  1, 1, 256, GGML_TYPE_F16,      false,   0,  0, false},
+            {128, 128,  1, 8, 256, GGML_TYPE_TURBO4_0, false,   0,  0, false},
+            {128, 128,  8, 1, 256, GGML_TYPE_Q8_0,     false, 100,  1, true },
+            {128, 128,  8, 8, 256, GGML_TYPE_F16,      false, 400,  8, true },
+            {192, 128,  8, 1, 256, GGML_TYPE_F16,      false, 400,  8, true },
+            {192, 128, 16, 1, 256, GGML_TYPE_Q8_0,     false, 400, 16, true },
+            {192, 128, 16, 8, 256, GGML_TYPE_F16,      false, 400, 16, true },
+            {256, 128,  8, 1, 256, GGML_TYPE_TURBO4_0, false, 400,  8, true },
+            {256, 128, 16, 1, 256, GGML_TYPE_TURBO4_0, true,  400, 16, true },
+            {256, 256,  1, 1, 256, GGML_TYPE_F16,      false, 100,  1, true },
+            {256, 256,  8, 1, 256, GGML_TYPE_TURBO4_0, false, 100,  1, true },
+            {320, 256, 32, 1, 256, GGML_TYPE_F16,      false, 400, 32, true },
+            {384, 256, 32, 1, 256, GGML_TYPE_TURBO4_0, false, 400, 32, true },
+            {512, 512,  4, 1, 256, GGML_TYPE_F16,      false, 400,  4, true },
+            {512, 512,  8, 1, 256, GGML_TYPE_Q8_0,     false, 400,  8, true },
+            {576, 512,  4, 1, 256, GGML_TYPE_F16,      true,  400,  4, true },
+            {576, 512, 16, 1, 256, GGML_TYPE_F16,      true,  400, 16, true },
+            {576, 512, 20, 1, 256, GGML_TYPE_Q8_0,     true,  400,  4, true },
+            {576, 512, 20, 8, 256, GGML_TYPE_F16,      true,  400,  4, true },
+            {640, 512, 20, 1, 256, GGML_TYPE_TURBO4_0, true,  400, 16, true },
+            {640, 512, 20, 8, 256, GGML_TYPE_TURBO4_0, true,  400, 16, true },
         };
+        int matrix_diffs = 0;
         for (const auto & ec : existing_cases) {
             struct ggml_init_params params = { 4 * 1024 * 1024, nullptr, true };
             ggml_context * ctx = ggml_init(params);
@@ -399,58 +403,75 @@ int main(int argc, char ** argv) {
             const int heuristic_kernel = ggml_backend_cuda_fattn_heuristic_kernel(0, out);
             const int ncols2           = ggml_backend_cuda_fattn_heuristic_ncols2(0, out);
             const bool dev_supported   = ggml_backend_dev_supports_op(dev, out);
+            const bool row_match = (heuristic_kernel == ec.exp_kernel && ncols2 == ec.exp_ncols2 && dev_supported == ec.exp_supported);
             printf("[Existing FA Matrix] (%3lld,%3lld) gqa=%2lld nb=%lld kv=%3lld type=%-8s v_view=%d -> kernel=%3d ncols2=%2d supported=%d\n",
                    (long long) ec.hsk, (long long) ec.hsv, (long long) ec.gqa, (long long) ec.nb,
                    (long long) ec.kv, ggml_type_name(ec.kv_type), (int) ec.v_view,
                    heuristic_kernel, ncols2, (int) dev_supported);
-            const bool expect_supported = !(ec.hsk == 128 && ec.gqa == 1);
-            if ((dev_supported != expect_supported) || (expect_supported && heuristic_kernel == 0)) {
-                fprintf(stderr, "FAIL: unexpected matrix result for (%lld,%lld) gqa=%lld\n",
-                        (long long) ec.hsk, (long long) ec.hsv, (long long) ec.gqa);
+            if (!row_match) {
+                ++matrix_diffs;
+                fprintf(stderr, "FAIL: 27-config matrix diff at (%lld,%lld) gqa=%lld expected=(%d,%d,%d) got=(%d,%d,%d)\n",
+                        (long long) ec.hsk, (long long) ec.hsv, (long long) ec.gqa,
+                        ec.exp_kernel, ec.exp_ncols2, (int) ec.exp_supported,
+                        heuristic_kernel, ncols2, (int) dev_supported);
                 ggml_free(ctx);
                 ggml_backend_free(backend);
                 return 1;
             }
             ggml_free(ctx);
         }
+        printf("[RESULT] 27-CONFIG EXISTING FA MATRIX INVARIANCE PASSED (%zu/%zu, %d DIFFS).\n",
+               sizeof(existing_cases) / sizeof(existing_cases[0]),
+               sizeof(existing_cases) / sizeof(existing_cases[0]), matrix_diffs);
 
-        // Part 2d: Additive gqa_ratio=1 / non-8-multiple TILE routing regression guard + preserved MMA_F16 checks
+        // Part 2d: Additive gqa_ratio=1 (192/256,128) & non-8-multiple / short-KV (128,128) TILE routing guard
         struct TileGqaCase {
             int64_t   hsk;
             int64_t   hsv;
             int64_t   gqa;
             int64_t   nb;
+            int64_t   kv;
             ggml_type kv_type;
             bool      v_view;
             int       expected_kernel;
             int       expected_ncols2;
         };
         const TileGqaCase tile_cases[] = {
-            {192, 128, 1,  1, GGML_TYPE_F16,      false, 200,  1},
-            {192, 128, 1,  1, GGML_TYPE_F16,      true,  200,  1},
-            {192, 128, 1, 16, GGML_TYPE_Q8_0,     true,  200,  1},
-            {256, 128, 1,  1, GGML_TYPE_TURBO4_0, true,  200,  1},
-            {256, 128, 1, 16, GGML_TYPE_TURBO4_0, false, 200,  1},
-            {256, 128, 1,  1, GGML_TYPE_Q8_0,     true,  200,  1},
-            {256, 128, 1,  1, GGML_TYPE_F16,      true,  200,  1},
-            {192, 128, 4,  1, GGML_TYPE_Q8_0,     true,  200,  4},
-            {256, 128, 4,  1, GGML_TYPE_TURBO4_0, true,  200,  4},
+            {192, 128, 1,  1, 256, GGML_TYPE_F16,      false, 200,  1},
+            {192, 128, 1,  1, 256, GGML_TYPE_F16,      true,  200,  1},
+            {192, 128, 1, 16, 256, GGML_TYPE_Q8_0,     true,  200,  1},
+            {256, 128, 1,  1, 256, GGML_TYPE_TURBO4_0, true,  200,  1},
+            {256, 128, 1, 16, 256, GGML_TYPE_TURBO4_0, false, 200,  1},
+            {256, 128, 1,  1, 256, GGML_TYPE_Q8_0,     true,  200,  1},
+            {256, 128, 1,  1, 256, GGML_TYPE_F16,      true,  200,  1},
+            {192, 128, 4,  1, 256, GGML_TYPE_Q8_0,     true,  200,  4},
+            {256, 128, 4,  1, 256, GGML_TYPE_TURBO4_0, true,  200,  4},
+            // (128,128) non-8-multiple GQA (dolphin gqa=4, Nemotron-3-Nano-4B prime gqa=5) & short-KV TILE routing:
+            {128, 128, 4,  1, 256, GGML_TYPE_F16,      false, 200,  4},
+            {128, 128, 4,  4, 256, GGML_TYPE_Q8_0,     true,  200,  4},
+            {128, 128, 4,  8, 256, GGML_TYPE_TURBO4_0, true,  200,  4},
+            {128, 128, 4,  1,  64, GGML_TYPE_Q8_0,     false, 200,  1}, // short KV -> ncols2=1
+            {128, 128, 5,  1, 256, GGML_TYPE_F16,      false, 200,  1}, // prime gqa=5 -> ncols2=1 fallthrough
+            {128, 128, 5,  4, 256, GGML_TYPE_Q8_0,     true,  200,  1},
+            {128, 128, 5,  8, 256, GGML_TYPE_TURBO4_0, true,  200,  1},
+            {128, 128, 3,  1, 256, GGML_TYPE_F16,      false, 200,  1}, // prime gqa=3 -> ncols2=1
+            {128, 128, 2,  1, 256, GGML_TYPE_Q8_0,     false, 200,  2},
             // Preserved MMA_F16 regression guards:
-            {640, 512, 20, 1, GGML_TYPE_TURBO4_0, true,  400, 16},
-            {256, 128,  8, 1, GGML_TYPE_TURBO4_0, false, 400,  8},
-            {256, 128, 16, 1, GGML_TYPE_TURBO4_0, false, 400, 16},
-            {384, 256, 32, 1, GGML_TYPE_TURBO4_0, false, 400, 32},
+            {640, 512, 20, 1, 256, GGML_TYPE_TURBO4_0, true,  400, 16},
+            {256, 128,  8, 1, 256, GGML_TYPE_TURBO4_0, false, 400,  8},
+            {256, 128, 16, 1, 256, GGML_TYPE_TURBO4_0, false, 400, 16},
+            {384, 256, 32, 1, 256, GGML_TYPE_TURBO4_0, false, 400, 32},
         };
         int tile_passed = 0;
         for (const auto & tc : tile_cases) {
             struct ggml_init_params params = { 4 * 1024 * 1024, nullptr, true };
             ggml_context * ctx = ggml_init(params);
             ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, tc.hsk, tc.nb, 4 * tc.gqa, 1);
-            ggml_tensor * k = ggml_new_tensor_4d(ctx, tc.kv_type,   tc.hsk, 256,   4,          1);
+            ggml_tensor * k = ggml_new_tensor_4d(ctx, tc.kv_type,   tc.hsk, tc.kv, 4,          1);
             ggml_tensor * v = tc.v_view
-                ? ggml_view_4d(ctx, k, tc.hsv, 256, 4, 1, k->nb[1], k->nb[2], k->nb[3], 0)
-                : ggml_new_tensor_4d(ctx, tc.kv_type, tc.hsv, 256, 4, 1);
-            ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 256, tc.nb, 1, 1);
+                ? ggml_view_4d(ctx, k, tc.hsv, tc.kv, 4, 1, k->nb[1], k->nb[2], k->nb[3], 0)
+                : ggml_new_tensor_4d(ctx, tc.kv_type, tc.hsv, tc.kv, 4, 1);
+            ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, tc.kv, tc.nb, 1, 1);
             ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f / sqrtf((float) tc.hsk), 0.0f, 0.0f);
             const int heuristic_kernel = ggml_backend_cuda_fattn_heuristic_kernel(0, out);
             const int ncols2           = ggml_backend_cuda_fattn_heuristic_ncols2(0, out);
