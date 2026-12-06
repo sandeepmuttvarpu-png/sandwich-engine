@@ -491,6 +491,37 @@ int main(int argc, char ** argv) {
         }
         printf("[RESULT] GQA=1 TILE ROUTING + PRESERVED MMA_F16 GUARD PASSED (%d/%d).\n",
                tile_passed, (int) (sizeof(tile_cases) / sizeof(tile_cases[0])));
+
+        // Regression guard for case 128 shared-block regression introduced in 421503c49:
+        // Commit 421503c49 added `if (V->ne[0] == 128) { if (!gqa_opt_applies || gqa_ratio % 8 != 0) return BEST_FATTN_KERNEL_NONE; }`
+        // inside the shared `case 128: case 112: case 256:` switch, silently rejecting hd=128 at gqa=4 (e.g. dolphin) and gqa=5 (Nemotron-3-Nano-4B).
+        // Assert hd=128 with gqa=4 AND gqa=5 always reach a CUDA FA kernel (!= BEST_FATTN_KERNEL_NONE) across F16, Q8_0, and TURBO4_0.
+        const ggml_type kv_types_128[] = { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_TURBO4_0 };
+        const int64_t gqas_128[] = { 4, 5 };
+        int guard128_passed = 0;
+        for (int64_t gqa : gqas_128) {
+            for (ggml_type kv_t : kv_types_128) {
+                struct ggml_init_params params = { 4 * 1024 * 1024, nullptr, true };
+                ggml_context * ctx = ggml_init(params);
+                ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 1, 4 * gqa, 1);
+                ggml_tensor * k = ggml_new_tensor_4d(ctx, kv_t,          128, 512, 4, 1);
+                ggml_tensor * v = ggml_new_tensor_4d(ctx, kv_t,          128, 512, 4, 1);
+                ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 512, 1, 1, 1);
+                ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f / sqrtf(128.0f), 0.0f, 0.0f);
+                const int heuristic_kernel = ggml_backend_cuda_fattn_heuristic_kernel(0, out);
+                const bool dev_supported   = ggml_backend_dev_supports_op(dev, out);
+                if (heuristic_kernel == 0 || !dev_supported) {
+                    fprintf(stderr, "FAIL: case 128 regression guard (origin 421503c49) failed for gqa=%lld type=%s (kernel=%d supported=%d)\n",
+                            (long long) gqa, ggml_type_name(kv_t), heuristic_kernel, (int) dev_supported);
+                    ggml_free(ctx);
+                    ggml_backend_free(backend);
+                    return 1;
+                }
+                ++guard128_passed;
+                ggml_free(ctx);
+            }
+        }
+        printf("[RESULT] CASE 128 (hd=128, gqa={4,5}) NON-NONE REGRESSION GUARD PASSED (%d/6).\n", guard128_passed);
     }
 
     ggml_backend_free(backend);
