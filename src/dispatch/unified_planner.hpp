@@ -15,7 +15,7 @@ struct DispatchRequest {
     int32_t     n_ctx                    = 0;
     int32_t     n_threads                = -1;
     std::string vram_guard;
-    bool        sandwich_predict         = true;
+    bool        sandwich_predict         = false;
     bool        explicit_non_model_spec  = false;
     std::string explicit_drafter_path;
     int32_t     drafter_gpu_layers       = -1;
