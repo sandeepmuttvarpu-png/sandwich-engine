@@ -2860,25 +2860,56 @@ static void test_qwen4exp_auto_kv_guard_narrow_scope() {
                plan.kv_guard_reason.empty() ? "<none>" : plan.kv_guard_reason.c_str());
     }
 
-    // Long context (>= 48k): qwen4exp stays guarded at f16/f16; qwen35moe still routes to turbo2/turbo2
+    // Long context (>= 32k / >= 48k):
+    // - qwen4exp stays guarded at f16/f16 with GPU placement even if sandwich_predict=true
+    // - qwen35moe stays safe at turbo4/turbo4 by default (sandwich_predict=false), while keeping
+    //   long-context host placement (no_kv_offload=true) and reporting the suppression reason;
+    //   turbo3 (32k) and turbo2 (49k) activate ONLY on explicit opt-in (sandwich_predict=true).
     {
         const fs::path pq4 = tmp_dir / "neutral-model-name.gguf";
         const fs::path pq3 = tmp_dir / "qwen35moe-control.gguf";
         sandwich::dispatch::DispatchRequest rq4;
         rq4.model.path              = pq4.string();
         rq4.n_ctx                   = 49152;
+        rq4.sandwich_predict        = true;
         rq4.explicit_non_model_spec = true;
         rq4.override_total_vram_mb  = 7767;
         rq4.override_free_vram_mb   = 7674;
         const auto pq4_long = sandwich::dispatch::plan_auto_dispatch(rq4);
         SANDWICH_TEST_CHECK(pq4_long.kv_type_k == "f16" && pq4_long.kv_type_v == "f16");
+        SANDWICH_TEST_CHECK(!pq4_long.no_kv_offload);
         SANDWICH_TEST_CHECK(!pq4_long.kv_guard_reason.empty());
+        SANDWICH_TEST_CHECK(pq4_long.kv_guard_reason.find("qwen4exp turbo4 correctness guard") != std::string::npos);
 
-        sandwich::dispatch::DispatchRequest rq3 = rq4;
-        rq3.model.path = pq3.string();
-        const auto pq3_long = sandwich::dispatch::plan_auto_dispatch(rq3);
-        SANDWICH_TEST_CHECK(pq3_long.kv_type_k == "turbo2" && pq3_long.kv_type_v == "turbo2");
-        SANDWICH_TEST_CHECK(pq3_long.kv_guard_reason.empty());
+        // Default (sandwich_predict = false): qwen35moe at 49152 uses safe turbo4/turbo4 + host placement
+        sandwich::dispatch::DispatchRequest rq3_default;
+        rq3_default.model.path              = pq3.string();
+        rq3_default.n_ctx                   = 49152;
+        rq3_default.explicit_non_model_spec = true;
+        rq3_default.override_total_vram_mb  = 7767;
+        rq3_default.override_free_vram_mb   = 7674;
+        SANDWICH_TEST_CHECK(!rq3_default.sandwich_predict);
+        const auto pq3_default = sandwich::dispatch::plan_auto_dispatch(rq3_default);
+        SANDWICH_TEST_CHECK(pq3_default.kv_type_k == "turbo4" && pq3_default.kv_type_v == "turbo4");
+        SANDWICH_TEST_CHECK(pq3_default.no_kv_offload);
+        SANDWICH_TEST_CHECK(pq3_default.kv_guard_reason.find("low-bit ladder opt-in only") != std::string::npos);
+
+        // Opt-in (sandwich_predict = true) at 32768 -> turbo3/turbo3 + host placement
+        sandwich::dispatch::DispatchRequest rq3_opt32 = rq3_default;
+        rq3_opt32.n_ctx            = 32768;
+        rq3_opt32.sandwich_predict = true;
+        const auto pq3_opt32 = sandwich::dispatch::plan_auto_dispatch(rq3_opt32);
+        SANDWICH_TEST_CHECK(pq3_opt32.kv_type_k == "turbo3" && pq3_opt32.kv_type_v == "turbo3");
+        SANDWICH_TEST_CHECK(pq3_opt32.no_kv_offload);
+        SANDWICH_TEST_CHECK(pq3_opt32.kv_guard_reason.empty());
+
+        // Opt-in (sandwich_predict = true) at 49152 -> turbo2/turbo2 + host placement
+        sandwich::dispatch::DispatchRequest rq3_opt49 = rq3_default;
+        rq3_opt49.sandwich_predict = true;
+        const auto pq3_opt49 = sandwich::dispatch::plan_auto_dispatch(rq3_opt49);
+        SANDWICH_TEST_CHECK(pq3_opt49.kv_type_k == "turbo2" && pq3_opt49.kv_type_v == "turbo2");
+        SANDWICH_TEST_CHECK(pq3_opt49.no_kv_offload);
+        SANDWICH_TEST_CHECK(pq3_opt49.kv_guard_reason.empty());
     }
 
     fs::remove_all(tmp_dir);
@@ -3216,6 +3247,133 @@ static void test_synthetic_architecture_structural_coverage() {
     printf("  [PASS] test_synthetic_architecture_structural_coverage (5/5 fixtures verified)\n");
 }
 
+static void test_kv_budget_matches_final_types() {
+    namespace fs = std::filesystem;
+    printf("Testing KV budget/type ordering (VRAM projection matches FINAL kv_type_k/v)...\n");
+
+    const fs::path tmp_dir = fs::temp_directory_path() / ("sandwich_kv_budget_" + std::to_string(static_cast<int>(getpid())));
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir);
+
+    auto make_model = [&](const char * fname, bool is_moe, uint64_t size_gb = 256) -> fs::path {
+        const fs::path p = tmp_dir / fname;
+        struct gguf_context * g = gguf_init_empty();
+        SANDWICH_TEST_CHECK(g != nullptr);
+        const std::string arch = is_moe ? "qwen35moe" : "llama";
+        gguf_set_val_str(g, "general.architecture", arch.c_str());
+        gguf_set_val_u32(g, (arch + ".block_count").c_str(), 32);
+        gguf_set_val_u32(g, (arch + ".context_length").c_str(), 131072);
+        gguf_set_val_u32(g, (arch + ".embedding_length").c_str(), 4096);
+        gguf_set_val_u32(g, (arch + ".attention.head_count").c_str(), 32);
+        gguf_set_val_u32(g, (arch + ".attention.head_count_kv").c_str(), 8);
+        gguf_set_val_u32(g, (arch + ".attention.key_length").c_str(), 128);
+        gguf_set_val_u32(g, (arch + ".attention.value_length").c_str(), 128);
+        if (is_moe) {
+            gguf_set_val_u32(g, "general.expert_count", 128);
+            gguf_set_val_u32(g, (arch + ".expert_count").c_str(), 128);
+            gguf_set_val_u32(g, (arch + ".expert_used_count").c_str(), 8);
+        }
+        gguf_set_val_str(g, "tokenizer.ggml.model", "llama");
+        const char * toks[2] = { "<unk>", "<s>" };
+        gguf_set_arr_str(g, "tokenizer.ggml.tokens", toks, 2);
+        SANDWICH_TEST_CHECK(gguf_write_to_file(g, p.c_str(), true));
+        gguf_free(g);
+        // Sparse oversized model so dense uses asymmetric split or partial offload (0 actual bytes used)
+        fs::resize_file(p, size_gb * 1024ULL * 1024ULL * 1024ULL);
+        return p;
+    };
+
+    auto ceil_mib = [](uint64_t b) -> int64_t {
+        return static_cast<int64_t>((b + (1024ULL * 1024ULL) - 1ULL) / (1024ULL * 1024ULL));
+    };
+
+    // (1) Dense asym-squeeze + sandwich_predict at 49152 (split-KV path, gpu_layers == 0):
+    // Previously budgeted (TURBO2_0, TURBO2_0) at :789-801/:818-830 before :861-864 swapped K -> turbo4!
+    {
+        const fs::path p = make_model("dense_asym_budget.gguf", false);
+        const auto desc = sandwich::dispatch::ModelCapabilityDescriptor::from_gguf(p.string());
+        const uint64_t bytes_t2_t2 = desc.kv_budget_bytes(
+            49152, GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO2_0, 512, 1, 0, false, true, false, true);
+        const uint64_t bytes_t4_t2 = desc.kv_budget_bytes(
+            49152, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO2_0, 512, 1, 0, false, true, false, true);
+        SANDWICH_TEST_CHECK(bytes_t4_t2 > bytes_t2_t2);
+
+        sandwich::dispatch::DispatchRequest req;
+        req.model.path                    = p.string();
+        req.n_ctx                         = 49152;
+        req.sandwich_predict              = true;
+        req.asym_kv_squeeze               = true;
+        req.explicit_non_model_spec       = true;
+        // Force opt_layers=0 (split_kv=true, GPU holds KV) without needing a giant output head tensor
+        req.override_total_vram_mb        = 7767;
+        req.override_free_vram_mb         = 7674;
+        req.vram_guard                    = "400M";
+        const auto plan = sandwich::dispatch::plan_auto_dispatch(req);
+        SANDWICH_TEST_CHECK(plan.valid);
+        SANDWICH_TEST_CHECK(plan.gpu_layers == 0 && plan.use_split_kv && !plan.no_kv_offload);
+        SANDWICH_TEST_CHECK(plan.kv_type_k == "turbo4" && plan.kv_type_v == "turbo2");
+        SANDWICH_TEST_CHECK(plan.projected_device_kv_vram_mb == ceil_mib(bytes_t4_t2));
+        SANDWICH_TEST_CHECK(plan.projected_device_kv_vram_mb > ceil_mib(bytes_t2_t2));
+        SANDWICH_TEST_CHECK(plan.runtime_mem_cache_key.find("|turbo4|turbo2") != std::string::npos);
+        printf("  [PASS] Dense asym-squeeze@49152: final=turbo4/turbo2 proj_kv=%lld MiB (matches %llu B; old turbo2/turbo2 under-budgeted by %llu B)\n",
+               (long long) plan.projected_device_kv_vram_mb,
+               (unsigned long long) bytes_t4_t2,
+               (unsigned long long) (bytes_t4_t2 - bytes_t2_t2));
+
+        // Partial offload (~64 GiB = 2 GiB/layer -> gpu_layers > 1) at n_ctx=4096 with asym_kv_squeeze:
+        // projected_device_kv_vram_mb matches active GPU layers at (TURBO4, TURBO2)
+        const fs::path p_part = make_model("dense_partial_asym.gguf", false, 64);
+        sandwich::dispatch::DispatchRequest req_part;
+        req_part.model.path              = p_part.string();
+        req_part.n_ctx                   = 4096;
+        req_part.asym_kv_squeeze         = true;
+        req_part.explicit_non_model_spec = true;
+        req_part.override_total_vram_mb  = 7767;
+        req_part.override_free_vram_mb   = 7674;
+        const auto plan_part = sandwich::dispatch::plan_auto_dispatch(req_part);
+        SANDWICH_TEST_CHECK(plan_part.valid && plan_part.gpu_layers > 1 && !plan_part.no_kv_offload);
+        SANDWICH_TEST_CHECK(plan_part.kv_type_k == "turbo4" && plan_part.kv_type_v == "turbo2");
+        const int64_t gpu_layers_active = std::max<int64_t>(0, 32 - std::max<int64_t>(0, 32 + 1 - plan_part.gpu_layers));
+        SANDWICH_TEST_CHECK(gpu_layers_active > 0);
+        const uint64_t full_4k_t4_t2 = desc.kv_budget_bytes(
+            4096, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO2_0, 512, 1, 0, false, true, false, true);
+        const uint64_t gpu_4k_t4_t2 = (full_4k_t4_t2 * static_cast<uint64_t>(gpu_layers_active)) / 32ULL;
+        SANDWICH_TEST_CHECK(plan_part.projected_device_kv_vram_mb == ceil_mib(gpu_4k_t4_t2));
+    }
+
+    // (2) MoE asym-squeeze at 49152: kv_planned_bytes matches FINAL (TURBO4_0, TURBO2_0), not TURBO4_0/TURBO4_0
+    {
+        const fs::path p = make_model("moe_asym_budget.gguf", true);
+        const auto desc = sandwich::dispatch::ModelCapabilityDescriptor::from_gguf(p.string());
+        const uint64_t bytes_t4_t4 = desc.kv_budget_bytes(
+            49152, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0, 512, 1, 0, false, true, false, true);
+        const uint64_t bytes_t4_t2 = desc.kv_budget_bytes(
+            49152, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO2_0, 512, 1, 0, false, true, false, true);
+        SANDWICH_TEST_CHECK(bytes_t4_t4 > bytes_t4_t2);
+
+        sandwich::dispatch::DispatchRequest req;
+        req.model.path              = p.string();
+        req.n_ctx                   = 49152;
+        req.sandwich_predict        = true;
+        req.asym_kv_squeeze         = true;
+        req.explicit_non_model_spec = true;
+        req.override_total_vram_mb  = 7767;
+        req.override_free_vram_mb   = 7674;
+        const auto plan = sandwich::dispatch::plan_auto_dispatch(req);
+        SANDWICH_TEST_CHECK(plan.valid && plan.is_moe);
+        SANDWICH_TEST_CHECK(plan.kv_type_k == "turbo4" && plan.kv_type_v == "turbo2");
+        SANDWICH_TEST_CHECK(plan.projected_device_kv_vram_mb == ceil_mib(bytes_t4_t2));
+        SANDWICH_TEST_CHECK(plan.projected_device_kv_vram_mb < ceil_mib(bytes_t4_t4));
+        printf("  [PASS] MoE asym-squeeze@49152: final=turbo4/turbo2 proj_kv=%lld MiB (matches %llu B; old turbo4/turbo4 delta=%llu B)\n",
+               (long long) plan.projected_device_kv_vram_mb,
+               (unsigned long long) bytes_t4_t2,
+               (unsigned long long) (bytes_t4_t4 - bytes_t4_t2));
+    }
+
+    fs::remove_all(tmp_dir, ec);
+}
+
 int main() {
     printf("=== Running sandwich.cpp Dispatch Subsystem Unit Tests ===\n");
     test_ram_estimator();
@@ -3247,6 +3405,7 @@ int main() {
     test_real_fleet_kv_parity_15_models();
     test_qwen4exp_auto_kv_guard_narrow_scope();
     test_synthetic_architecture_structural_coverage();
+    test_kv_budget_matches_final_types();
     printf("=== All Sandwich Dispatch Tests Passed Successfully! ===\n");
     return 0;
 }
