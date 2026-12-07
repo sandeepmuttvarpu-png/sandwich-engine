@@ -768,5 +768,99 @@ Verified exact numerical parity against sequential reference in `tests/test_flas
 - **5. Open Diagnosis TODO (`DO NOT INVESTIGATE YET` — Prerequisite for `turbo2`/`turbo3` Ladder):**
   - `qwen4exp`'s QSA indexer has `indexer_head_size = 64` (`src/dispatch/model_descriptor.cpp:817`). `turbo4`'s 128-alignment padding (`src/llama-kv-cache.cpp:236-262`) would pad `64 -> 128` (`head_k_eff`), and if `build_attn_qsa` / indexer dot products (`src/models/qwen4exp.cpp:947-1004`) read the unpadded lane layout, index selection scores are corrupted — producing fluent, confident, off-topic repetition rather than `NaN`. Also track the FA dispatch split (`vec=72, mma_f16=72` on `turbo4` vs uniform `mma_f16=192`/`156` on `f16`) and the fact that the `vec` kernel case table has no `TURBO` instances. Must be resolved before `turbo2`/`turbo3` ladder rollout (shared WHT + padding machinery).
 
+### 8.20 Zero-GPU KV Ladder Audit, CUDA FA Dispatch-Surface Matrix (`5,632` Configs), Synthetic Structural Coverage & Uniformity Triage (`NO INFERENCE RUNS`)
+
+- **0. Scope & Gate Policy (Zero-GPU Audit Pass):**
+  - *Thermal / Scope Constraint:* Zero inference runs, zero model downloads, zero production runtime/kernel edits, and zero KV policy changes performed (`main` runtime untouched since `1c720d30c66af69c592045949ba4da4fcc07877c`).
+  - *Explicit Full-Gate Deferral Justification:* Full `ctest` (`81/81` including heavy runtime/download tests) and live GPU `C4` SHA parity are **EXPLICITLY DEFERRED** for this zero-GPU pass because zero production engine or kernel files changed since `1c720d30c6`; verification runs all fast/zero-GPU unit & matrix CTests (`test-fattn-disambiguation`, `test-fattn-dispatch-matrix`, `test-sandwich-dispatch`, `test-sandwich-dispatch-parity`, `test-moe-cache-shares`) plus `validate_ledger.py` and zero-warning delta compilation.
+- **1. KV Ladder Audit (`turbo2` / `turbo3` / `asym_kv_squeeze` — Report Only):**
+  - *Every Site Selecting `turbo2` or `turbo3`:*
+    - `common/arg.cpp:2975-2977`: `--[no-]sandwich-predict` (`default: enabled`); `common/common.h:645, 674` & `src/dispatch/unified_planner.hpp:18, 33, 35`: `bool sandwich_predict = true;`, `bool asym_kv_squeeze = false;`, `bool kv_is_turbo2_v = false;`.
+    - `common/arg.cpp:4671-4679` (`--asym-kv-squeeze` / `LLAMA_ARG_ASYM_KV_SQUEZE`): sets `params.asym_kv_squeeze = true`, `params.cache_type_k = GGML_TYPE_TURBO4_0`, `params.cache_type_v = GGML_TYPE_TURBO2_0`.
+    - `common/arg.cpp:311-318`, `common/common.cpp:1372-1373, 1387, 1405-1407`, `tools/llama-bench/llama-bench.cpp:527-531`, `src/dispatch/model_descriptor.cpp:586-587`, `src/dispatch/router.cpp:302`, `src/dispatch/runtime_memory_cache.cpp:185-186`: explicit `-ctk`/`-ctv` parsing and `DispatchRequest` forwarding (`asym_kv_squeeze`, `kv_is_turbo4_k`, `kv_is_turbo2_v`).
+    - `src/dispatch/unified_planner.cpp:524-540` (`RuntimeMemoryKey` lookup): unless `qwen4exp_turbo4_guard`, sets `turbo4/turbo2` when `req.asym_kv_squeeze || (req.kv_is_turbo4_k && req.kv_is_turbo2_v)`; else `turbo2/turbo2` at **`plan.n_ctx_eval >= 48000`**; else `turbo3/turbo3` at **`plan.n_ctx_eval >= 32768`**; else `turbo4/turbo4`. Note `:509-513` still computes MoE `kv_turbo4_bytes` using `turbo4` even when `:725-732` switches `plan.no_kv_offload = true`.
+    - `src/dispatch/unified_planner.cpp:721-737` (MoE auto branch): unless `qwen4exp_turbo4_guard`, `req.sandwich_predict && plan.n_ctx_eval >= 48000` -> `no_kv_offload = true, kv_type_k = "turbo2", kv_type_v = "turbo2"`; `>= 32768` -> `no_kv_offload = true, kv_type_k = "turbo3", kv_type_v = "turbo3"`.
+    - `src/dispatch/unified_planner.cpp:759-768` (Dense auto branch): unless `qwen4exp_turbo4_guard`, `req.sandwich_predict && plan.n_ctx_eval >= 48000` -> `route_kv_to_host = true, kv_t = "turbo2"`; `>= 32768` -> `route_kv_to_host = true, kv_t = "turbo3"`.
+    - `src/dispatch/unified_planner.cpp:856, 861-864` (Shared post-branch `asym_kv_squeeze` override): enables `turboquant_varn` for `turbo2`/`turbo3`/`turbo4`, and overrides `plan.kv_type_k = "turbo4"; plan.kv_type_v = "turbo2";` whenever `!qwen4exp_turbo4_guard && (req.asym_kv_squeeze || (req.kv_is_turbo4_k && req.kv_is_turbo2_v))`. (Note: in dense partial/full offload, `opt_layers` / `chosen_proj` at `:789-801` already sized VRAM for `turbo3`/`turbo2` BEFORE `:861-864` swaps `kv_type_k` to `turbo4`.)
+    - `src/dispatch/hardware_profiler.cpp:550-551`: `calculate_tiering(..., kv_quant == "turbo2")` emits `"-ctk turbo2 -ctv turbo2 "` (no internal caller auto-passes `"turbo2"`). (`common/sandwich-peer.hpp:30` `SANDWICH_PEER_QUANT_TURBO2` is inter-node activation streaming only, separate from KV.)
+  - *Reconciling `#44` (`RETIRED`) with Auto `49,152` `turbo2`:* Technique `#44` (`Asymmetric KV Outlier Channelling`, `edb46c79d`, `--asym-kv-squeeze` -> `turbo4/turbo2`) was **RETIRED (`score 0.00`)** after paired `wikitext-2-raw` perplexity showed **`+7.43%`** (`6.2143` vs `5.7989`, `t = 8.37, p = 1.6e-9`) at 512 ctx and `+5.48%` at 2048 ctx (`CONFIDENCE_v4.9.md` Section 3 & Cycle 6). However, neither the default-enabled `sandwich_predict = true` long-context KV ladder (`>= 32768` -> `turbo3/turbo3`, `>= 48000` -> `turbo2/turbo2`) nor `--asym-kv-squeeze` (`unified_planner.cpp:861-864`) was disabled when `#44` was retired; only `qwen4exp` was exempted (`### 8.19`).
+  - *Live Exposure Verdict (`Qwen3.6-35B-A3B` / `qwen35moe` at `>= 48k`):* Certified `C4` anchor `qwen35moe` receives **`turbo3/turbo3`** at `32,768..47,999` and **`turbo2/turbo2`** at `48,000+` under `--sandwich-auto` (`tests/test-sandwich-dispatch.cpp:2879`). Status: **`turbo2` is KNOWN-DEGRADED on PPL (`+7.43%` at 512 ctx, `+5.48%` at 2048 ctx) and UNVALIDATED at `49k+` (NIAH Section 3 covered `Turbo2` ONLY at `4,096`; the `32,768` NIAH tests used `Turbo4` and `Q8_0` only); `turbo3` is COMPLETELY UNVALIDATED (zero PPL or NIAH data in ledger).**
+- **2. CUDA FlashAttention Dispatch-Surface Matrix (`tests/test-fattn-dispatch-matrix.cpp`, `tests/CMakeLists.txt`):**
+  - *CTest Count Update:* Registered `test-fattn-dispatch-matrix` (`LABEL "main behavior backend" LINK ggml`) -> CTest count **`80 -> 81`**. Zero GPU graph execution (`no_alloc = true` metadata heuristic queries `ggml_backend_cuda_fattn_heuristic_kernel(0, out)` + `ggml_backend_dev_supports_op(dev, out)` at `nb = 1`, cross-checked `nb = 8`, `n_kv = 512`, `mask = F16` non-null, plus MLA `V`-view invariance).
+  - *Dimensions Enumerated (`16 * 32 * 11 = 5,632` rows):* `10` symmetric `(D,D)` (`64, 80, 96, 112, 128, 192, 256, 320, 512, 576`), `6` asymmetric MLA (`(192,128), (256,128), (320,256), (384,256), (576,512), (640,512)`), `gqa in 1..32`, `11` KV types (`f32, f16, bf16, q4_0, q4_1, q5_0, q5_1, q8_0, turbo4, turbo3, turbo2`), with `llama-kv-cache.cpp:236-262` 128-alignment padding applied to `turbo*` (`eff_k = pad128(raw_k)`; `eff_v = (!is_mla) ? pad128(raw_v) : raw_v`).
+  - *Global Totals (`5,632` configs, `0` heuristic/support/prefill/v-view mismatches):* **`NONE = 1,698`**, **`VEC = 712`**, **`TILE = 1,237`**, **`MMA_F16 = 1,985`**, **`MMA_NATIVE = 0`** (at `nb=1`; note prefill `nb=8` matched `NONE` vs supported on all `5,632` rows).
+  - *Per-Shape Summary Table (`STD` = `8` non-turbo types [`256`/shape]; `TRB` = `3` turbo types padded by `%128` [`96`/shape]):*
+
+| `raw(K,V)` | Mode | `pad` | `eff(K,V)` | `NONE` | `VEC` | `TILE` | `MMA_F16` | `MMA_NATIVE` | Total |
+|---|---|---|---|---:|---:|---:|---:|---:|---:|
+| `(64,64)` | SYM | STD | `(64,64)` | 0 | 256 | 0 | 0 | 0 | 256 |
+| `(64,64)` | SYM | TRB | `(128,128)` | 3 | 12 | 81 | 0 | 0 | 96 |
+| `(80,80)` | SYM | STD | `(80,80)` | 0 | 0 | 0 | 256 | 0 | 256 |
+| `(80,80)` | SYM | TRB | `(128,128)` | 3 | 12 | 81 | 0 | 0 | 96 |
+| `(96,96)` | SYM | STD | `(96,96)` | 0 | 0 | 0 | 256 | 0 | 256 |
+| `(96,96)` | SYM | TRB | `(128,128)` | 3 | 12 | 81 | 0 | 0 | 96 |
+| `(112,112)` | SYM | STD | `(112,112)` | 0 | 0 | 0 | 256 | 0 | 256 |
+| `(112,112)` | SYM | TRB | `(128,128)` | 3 | 12 | 81 | 0 | 0 | 96 |
+| `(128,128)` | SYM | STD | `(128,128)` | 8 | 32 | 216 | 0 | 0 | 256 |
+| `(128,128)` | SYM | TRB | `(128,128)` | 3 | 12 | 81 | 0 | 0 | 96 |
+| `(192,192)` | SYM | STD | `(192,192)` | 256 | 0 | 0 | 0 | 0 | 256 |
+| `(192,192)` | SYM | TRB | `(256,256)` | 0 | 96 | 0 | 0 | 0 | 96 |
+| `(256,256)` | SYM | STD | `(256,256)` | 0 | 172 | 0 | 84 | 0 | 256 |
+| `(256,256)` | SYM | TRB | `(256,256)` | 0 | 96 | 0 | 0 | 0 | 96 |
+| `(320,320)` | SYM | STD | `(320,320)` | 256 | 0 | 0 | 0 | 0 | 256 |
+| `(320,320)` | SYM | TRB | `(384,384)` | 96 | 0 | 0 | 0 | 0 | 96 |
+| `(512,512)` | SYM | STD | `(512,512)` | 8 | 0 | 0 | 248 | 0 | 256 |
+| `(512,512)` | SYM | TRB | `(512,512)` | 3 | 0 | 0 | 93 | 0 | 96 |
+| `(576,576)` | SYM | STD | `(576,576)` | 256 | 0 | 0 | 0 | 0 | 256 |
+| `(576,576)` | SYM | TRB | `(640,640)` | 96 | 0 | 0 | 0 | 0 | 96 |
+| `(192,128)` | MLA | STD | `(192,128)` | 0 | 0 | 224 | 32 | 0 | 256 |
+| `(192,128)` | MLA | TRB | `(256,128)` | 0 | 0 | 84 | 12 | 0 | 96 |
+| `(256,128)` | MLA | STD | `(256,128)` | 0 | 0 | 224 | 32 | 0 | 256 |
+| `(256,128)` | MLA | TRB | `(256,128)` | 0 | 0 | 84 | 12 | 0 | 96 |
+| `(320,256)` | MLA | STD | `(320,256)` | 248 | 0 | 0 | 8 | 0 | 256 |
+| `(320,256)` | MLA | TRB | `(384,256)` | 93 | 0 | 0 | 3 | 0 | 96 |
+| `(384,256)` | MLA | STD | `(384,256)` | 248 | 0 | 0 | 8 | 0 | 256 |
+| `(384,256)` | MLA | TRB | `(384,256)` | 93 | 0 | 0 | 3 | 0 | 96 |
+| `(576,512)` | MLA | STD | `(576,512)` | 8 | 0 | 0 | 248 | 0 | 256 |
+| `(576,512)` | MLA | TRB | `(640,512)` | 3 | 0 | 0 | 93 | 0 | 96 |
+| `(640,512)` | MLA | STD | `(640,512)` | 8 | 0 | 0 | 248 | 0 | 256 |
+| `(640,512)` | MLA | TRB | `(640,512)` | 3 | 0 | 0 | 93 | 0 | 96 |
+
+  - *FULL `NONE` Table (Exhaustive `1,698` Unsupported Rows — Raw & Effective Dims, GQA Range, KV Types, Exact Row Count):*
+
+| `raw(K,V)` | `eff(K,V)` | KV Types (`#types`) | Rejected `gqa` | `NONE` Rows | Heuristic Reason (`ggml/src/ggml-cuda/fattn.cu`) |
+|---|---|---|---|---:|---|
+| `(64,64)` | `(128,128)` | `turbo4, turbo3, turbo2` (`3`) | `1` | 3 | Turbo 128-pad pushes `64->128`; `case 128` (`:1035`) rejects `gqa < 2` |
+| `(80,80)` | `(128,128)` | `turbo4, turbo3, turbo2` (`3`) | `1` | 3 | Turbo 128-pad pushes `80->128`; `case 128` rejects `gqa < 2` |
+| `(96,96)` | `(128,128)` | `turbo4, turbo3, turbo2` (`3`) | `1` | 3 | Turbo 128-pad pushes `96->128`; `case 128` rejects `gqa < 2` |
+| `(112,112)` | `(128,128)` | `turbo4, turbo3, turbo2` (`3`) | `1` | 3 | Turbo 128-pad pushes `112->128`; `case 128` rejects `gqa < 2` |
+| `(128,128)` | `(128,128)` | All `11` (`f32..q8_0, turbo4/3/2`) | `1` | 11 | `case 128` (`:1035`) rejects `gqa < 2` |
+| `(192,192)` | `(192,192)` | `f32, f16, bf16, q4_0, q4_1, q5_0, q5_1, q8_0` (`8`) | `1..32` | 256 | `case 192` (`:1045`) requires `V == 128`; turbo pads to `(256,256)` (`VEC`) |
+| `(320,320)` | `(320,320)` | `f32, f16, bf16, q4_0, q4_1, q5_0, q5_1, q8_0` (`8`) | `1..32` | 256 | `case 320` (`:1051`) requires `V == 256` |
+| `(320,320)` | `(384,384)` | `turbo4, turbo3, turbo2` (`3`) | `1..32` | 96 | Turbo 128-pad pushes `(320,320)->(384,384)`; `case 384` requires `V == 256` |
+| `(512,512)` | `(512,512)` | All `11` (`f32..q8_0, turbo4/3/2`) | `1` | 11 | `case 512` (`:1062`) requires `gqa_opt_applies` (`gqa >= 2`) |
+| `(576,576)` | `(576,576)` | `f32, f16, bf16, q4_0, q4_1, q5_0, q5_1, q8_0` (`8`) | `1..32` | 256 | `case 576` (`:1068`) requires `V == 512` |
+| `(576,576)` | `(640,640)` | `turbo4, turbo3, turbo2` (`3`) | `1..32` | 96 | Turbo 128-pad pushes `(576,576)->(640,640)`; `case 640` requires `V == 512` |
+| `(320,256)` | `(320,256)` | `f32, f16, bf16, q4_0, q4_1, q5_0, q5_1, q8_0` (`8`) | `1..31` | 248 | `case 320` (`:1054`) requires `gqa % 32 == 0` |
+| `(320,256)` | `(384,256)` | `turbo4, turbo3, turbo2` (`3`) | `1..31` | 93 | Turbo K-pad `(320,256)->(384,256)`; `case 384` requires `gqa % 32 == 0` |
+| `(384,256)` | `(384,256)` | All `11` (`f32..q8_0, turbo4/3/2`) | `1..31` | 341 | `case 384` (`:1054`) requires `gqa % 32 == 0` |
+| `(576,512)` | `(576,512)` | `f32, f16, bf16, q4_0, q4_1, q5_0, q5_1, q8_0` (`8`) | `1` | 8 | `case 576` (`:1071`) requires `gqa_opt_applies` (`gqa >= 2`) |
+| `(576,512)` | `(640,512)` | `turbo4, turbo3, turbo2` (`3`) | `1` | 3 | Turbo K-pad `(576,512)->(640,512)`; `case 640` requires `gqa >= 2` |
+| `(640,512)` | `(640,512)` | All `11` (`f32..q8_0, turbo4/3/2`) | `1` | 11 | `case 640` (`:1071`) requires `gqa_opt_applies` (`gqa >= 2`) |
+| **TOTAL** | — | — | — | **1,698** | `3+3+3+3+11+256+256+96+11+256+96+248+93+341+8+3+11 = 1,698` |
+
+  - *Key Matrix Findings:* (1) `turbo*` padding fixes `(192,192)->(256,256)` (unlocking `VEC`), but regresses `(64,64), (80,80), (96,96), (112,112)` at `gqa=1` into `NONE` (`eff=(128,128)` hits `gqa < 2`); (2) symmetric `(320,320)` and `(576,576)` are rejected across all `1..32` GQA and all `11` KV types (`352` each = `704` rows); (3) asymmetric MLA `(320,256)` and `(384,256)` fail for `31/32` GQA values (`gqa != 32`, `682` rows).
+- **3. Synthetic Architecture Structural Coverage (`tests/test-sandwich-dispatch.cpp` `test_synthetic_architecture_structural_coverage`):**
+  - *Scope Disclaimer:* These 5 tiny fabricated `no_alloc = true` / metadata-only GGUFs test descriptor parsing, auto-dispatch planning, and pool sizing ONLY; they contain no trained weights and **cannot validate generation quality or numerical fidelity on real weights**.
+  - *(a) Coarse MoE (`8` large experts, `16` layers, `14336` exp FFN):* `desc.is_moe && !desc.is_fine_grained_moe`, `plan.is_moe && !plan.is_fine_grained && plan.moe_3tier && plan.moe_cache_slots == 8`.
+  - *(b) Zero-Attention All-Recurrent (`mamba`, `4` layers, `head_count=head_count_kv=0`, `recurrent_layers={1,1,1,1}`):* `RECURRENT_STATE=4, FULL_KV=0, SLIDING_WINDOW=0`, `kv_budget_bytes` invariant across `n_ctx=4096..131072` (`157,184 B` recurrent state only, zero dynamic KV), `plan.valid && plan.head_dim == 0`.
+  - *(c) `250k` Vocab, Small Hidden (`kVocab=250000`, `kHidden=2304`, `Q8_0` untied `output.weight`):* `output_head = 612,000,000 B` (`583 MiB`), `plan.valid && plan.gpu_layers == 99 && plan.projected_weights_vram_mb == 613 MiB` (confirms output head projection included rather than dropped).
+  - *(d) Fused `attn_qkv` (`phi3`, `attn_qkv.weight` at `Q8_0` > `attn_output.weight` at `Q4_K`):* `RoleQuantProfile` classifies merged QKV under `quant.attention == "Q8_0"` (`blk.0 attn_weight_bytes = 143,360 B`, `has_attn_tensors == true`).
+  - *(e) Heterogeneous Expert Sizes (`qwen3moe`, `blk.0..3` at `IQ3_XXS < Q4_K < Q6_K < Q8_0`):* verified strictly increasing per-layer `expert_byte_size`, and `llama_moe_cache_detail::partition_warm_pool_groups` produced disjoint per-group strides `[151552, 221184, 323584, 417792]` summing to `67,067,904 <= 67,108,864 B` (`64 MiB`), closing the `groups[0]` stride-overflow bug class.
+- **4. Uniformity Gap Triage (Report Only — Exact Fix Shapes & Fixture Designs, No Runtime Edits):**
+  - *Gap 1 (`src/llama-memory-recurrent.cpp:103-104` `hparams.n_embd_r()`, `hparams.n_embd_s()`):* Parameterless `n_embd_r()`/`n_embd_s()` (`src/llama-hparams.cpp:208-258`) read scalar SSM/ShortConv/WKV dims and zero-arg `n_head()` (`llama-hparams.h:518-521`), forcing identical `r`/`s` row widths across all recurrent layers in `llama_memory_recurrent` (`:103-104, 932, 965, 983, 1146, 1190, 1207, 1267, 1272`), `llama-graph.cpp:4416, 4439`, and all recurrent model builders. **Exact Fix Shape:** add `uint32_t il = 0` overloads `n_embd_r(uint32_t il = 0)` / `n_embd_s(uint32_t il = 0)` (matching `n_head(il)` / `n_ff(il)` in `llama-hparams.h:472-506`) backed by per-layer `n_head_arr` + optional per-layer SSM arrays via `read_kv_u32_or_arr`, pass `il` at every `r_l[il]`/`s_l[il]` allocation, state I/O, clear, and `build_rs(...)` site, and update `ModelCapabilityDescriptor::LayerCapability::fixed_state_bytes` (`model_descriptor.cpp:897-900`) for per-layer SSM dims. **Fixture Design:** `no_alloc = true` synthetic hybrid/recurrent GGUF (`llama_model_init_from_user` + `llama_init_from_model`) with per-layer `attention.head_count` / `ssm.inner_size` / `ssm.state_size` arrays across 4 layers asserting `r_l[il]->ne[0] == hparams.n_embd_r(il)` and `s_l[il]->ne[0] == hparams.n_embd_s(il)`.
+  - *Gap 2 (`src/dispatch/model_descriptor.cpp:856, 860` `ff_exp_arr[0]`, `ff_dense_arr[0]`):* `read_kv_u32_or_arr` parses `1..N` elements, then `:856, 860` discard `1..N-1` and retain `[0]`, which corrupts `desc.is_fine_grained_moe` (`model_descriptor.cpp:971-975`) whenever `ff_exp_arr[0] == 0` (leading dense block) or upper MoE layers differ in width, and feeds `[0]` into `roofline_predictor.cpp:608-609` (`d_ff_dense`, `d_ff_exp`). **Exact Fix Shape:** add per-layer `uint32_t expert_ffn_length` and `uint32_t dense_ffn_length` on `LayerCapability` (`model_descriptor.hpp:46-55`), populate `L.* = ff_*_arr[il]` in the `il = 0..N-1` loop (`:865-963`), aggregate `desc.expert_ffn_length` / `desc.dense_ffn_length` over non-zero active `MOE`/`DENSE` layers rather than blind `[0]`, and evaluate `is_fine_grained_moe` + `roofline_predictor` over active MoE/dense layers. **Fixture Design:** synthetic `no_alloc = true` 4-layer MoE GGUF (`leading_dense_block_count = 1`, `expert_count = 64`, `embedding_length = 2048`) with array `expert_feed_forward_length = [0, 1024, 1024, 4096]` and `feed_forward_length = [2048, 512, 512, 8192]`, asserting preserved per-layer `LayerCapability` FFN widths and non-zero active `desc.expert_ffn_length`.
+
+
 
 
