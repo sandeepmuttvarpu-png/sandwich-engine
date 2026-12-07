@@ -407,50 +407,36 @@ struct ResolvedKvPolicy {
     std::string type_v;
     ggml_type   ggml_k = GGML_TYPE_TURBO4_0;
     ggml_type   ggml_v = GGML_TYPE_TURBO4_0;
-    bool        qwen4exp_guarded        = false;
     bool        long_ctx_host_placement = false;
     std::string guard_reason;
 };
 
 // Single source of truth for auto-dispatch KV precision vs. long-context host placement.
-// Precision gating keeps default KV at turbo4 (unless qwen4exp guard or explicit asym squeeze),
+// Precision gating keeps default KV at turbo4 (unless explicit asym squeeze),
 // requiring --sandwich-predict opt-in for turbo3/turbo2 while keeping >=32k host placement active.
 ResolvedKvPolicy resolve_auto_kv_policy(
     const ModelCapabilityDescriptor & desc,
     const DispatchRequest & req,
     int64_t n_ctx_eval) {
+    (void) desc;
     ResolvedKvPolicy pol;
-    // TEMPORARY qwen4exp auto-KV correctness guard (see docs/audit/CONFIDENCE_v4.9.md ### 8.18):
-    // qwen4exp's QSA indexer uses indexer_head_size=64 while turbo4 WHT padding pads <128 to 128
-    // (src/llama-kv-cache.cpp:236-262) and splits FA dispatch (vec=72, mma_f16=72 vs uniform
-    // mma_f16=192 on f16 KV), triggering fluent repetition degeneration in build_attn_qsa.
-    // AUTO-SELECTION ONLY: explicit -ctk turbo4 -ctv turbo4 outside --sandwich-auto stays testable.
-    // Scoped to desc.architecture == "qwen4exp" only (deepseek2 and glm4moe are coherent on turbo4).
-    pol.qwen4exp_guarded = (desc.architecture == "qwen4exp");
     const bool asym_requested = req.asym_kv_squeeze || (req.kv_is_turbo4_k && req.kv_is_turbo2_v);
 
-    if (pol.qwen4exp_guarded) {
-        pol.type_k                  = "f16";
-        pol.type_v                  = "f16";
-        pol.long_ctx_host_placement = false;
-        pol.guard_reason            = "f16 (qwen4exp turbo4 correctness guard — see ledger 8.18)";
+    pol.long_ctx_host_placement = (n_ctx_eval >= 32768);
+    if (asym_requested) {
+        pol.type_k = "turbo4";
+        pol.type_v = "turbo2";
+    } else if (req.sandwich_predict && n_ctx_eval >= 48000) {
+        pol.type_k = "turbo2";
+        pol.type_v = "turbo2";
+    } else if (req.sandwich_predict && n_ctx_eval >= 32768) {
+        pol.type_k = "turbo3";
+        pol.type_v = "turbo3";
     } else {
-        pol.long_ctx_host_placement = (n_ctx_eval >= 32768);
-        if (asym_requested) {
-            pol.type_k = "turbo4";
-            pol.type_v = "turbo2";
-        } else if (req.sandwich_predict && n_ctx_eval >= 48000) {
-            pol.type_k = "turbo2";
-            pol.type_v = "turbo2";
-        } else if (req.sandwich_predict && n_ctx_eval >= 32768) {
-            pol.type_k = "turbo3";
-            pol.type_v = "turbo3";
-        } else {
-            pol.type_k = "turbo4";
-            pol.type_v = "turbo4";
-            if (pol.long_ctx_host_placement) {
-                pol.guard_reason = "turbo4 (low-bit ladder opt-in only — #44 retired, turbo3 unvalidated)";
-            }
+        pol.type_k = "turbo4";
+        pol.type_v = "turbo4";
+        if (pol.long_ctx_host_placement) {
+            pol.guard_reason = "turbo4 (low-bit ladder opt-in only — #44 retired, turbo3 unvalidated)";
         }
     }
 
