@@ -2765,6 +2765,125 @@ static void test_real_fleet_kv_parity_15_models() {
     }
 }
 
+static void test_qwen4exp_auto_kv_guard_narrow_scope() {
+    namespace fs = std::filesystem;
+    printf("[test_qwen4exp_auto_kv_guard_narrow_scope] Starting...\n");
+
+    const fs::path tmp_dir = fs::temp_directory_path() / ("sandwich_qwen4exp_guard_" + std::to_string((int) getpid()));
+    fs::remove_all(tmp_dir);
+    fs::create_directories(tmp_dir);
+
+    auto make_arch_gguf = [&](const std::string & filename, const std::string & arch, bool is_moe, bool is_mla, bool has_indexer) -> fs::path {
+        const fs::path p = tmp_dir / filename;
+        struct gguf_context * g = gguf_init_empty();
+        SANDWICH_TEST_CHECK(g != nullptr);
+        gguf_set_val_str(g, "general.architecture", arch.c_str());
+        gguf_set_val_u32(g, (arch + ".block_count").c_str(), 16);
+        gguf_set_val_u32(g, (arch + ".context_length").c_str(), 131072);
+        gguf_set_val_u32(g, (arch + ".embedding_length").c_str(), 2048);
+        gguf_set_val_u32(g, (arch + ".attention.head_count").c_str(), 16);
+        gguf_set_val_u32(g, (arch + ".attention.head_count_kv").c_str(), 4);
+        gguf_set_val_u32(g, (arch + ".attention.key_length").c_str(), 256);
+        gguf_set_val_u32(g, (arch + ".attention.value_length").c_str(), 256);
+        if (is_moe) {
+            gguf_set_val_u32(g, "general.expert_count", 64);
+            gguf_set_val_u32(g, (arch + ".expert_count").c_str(), 64);
+            gguf_set_val_u32(g, (arch + ".expert_used_count").c_str(), 4);
+        }
+        if (is_mla) {
+            gguf_set_val_u32(g, (arch + ".attention.kv_lora_rank").c_str(), 512);
+            gguf_set_val_u32(g, (arch + ".attention.key_length_mla").c_str(), 576);
+            gguf_set_val_u32(g, (arch + ".attention.value_length_mla").c_str(), 512);
+        }
+        if (has_indexer) {
+            gguf_set_val_u32(g, (arch + ".attention.indexer.head_count").c_str(), 4);
+            gguf_set_val_u32(g, (arch + ".attention.indexer.key_length").c_str(), 64);
+            gguf_set_val_u32(g, (arch + ".attention.indexer.top_k").c_str(), 16);
+            const uint32_t cr[4] = { 0, 0, 0, 4 };
+            gguf_set_arr_data(g, (arch + ".attention.compress_ratios").c_str(), GGUF_TYPE_UINT32, cr, 4);
+        }
+        if (arch == "gemma4") {
+            gguf_set_val_u32(g, "gemma4.attention.sliding_window", 512);
+            gguf_set_val_u32(g, "gemma4.attention.key_length_swa", 256);
+            gguf_set_val_u32(g, "gemma4.attention.value_length_swa", 256);
+        }
+        gguf_set_val_str(g, "tokenizer.ggml.model", "llama");
+        const char * toks[2] = { "<unk>", "<s>" };
+        gguf_set_arr_str(g, "tokenizer.ggml.tokens", toks, 2);
+        SANDWICH_TEST_CHECK(gguf_write_to_file(g, p.c_str(), true));
+        gguf_free(g);
+        fs::resize_file(p, 16000ULL * 1024ULL * 1024ULL);
+        return p;
+    };
+
+    struct CaseSpec {
+        const char * filename;
+        const char * arch;
+        bool         is_moe;
+        bool         is_mla;
+        bool         has_indexer;
+        const char * expected_kv;
+        bool         expect_guard_reason;
+    };
+
+    const CaseSpec cases[] = {
+        // Deliberately non-qwen filename to prove gating keys on descriptor architecture, not path
+        { "neutral-model-name.gguf",   "qwen4exp",  true,  false, true,  "f16",    true  },
+        { "qwen35moe-control.gguf",    "qwen35moe", true,  false, false, "turbo4", false },
+        { "deepseek2-mla-control.gguf","deepseek2", true,  true,  true,  "turbo4", false },
+        { "glm4moe-control.gguf",      "glm4moe",   true,  false, true,  "turbo4", false },
+        { "gemma4-control.gguf",       "gemma4",    false, false, false, "turbo4", false },
+    };
+
+    for (const auto & c : cases) {
+        const fs::path p = make_arch_gguf(c.filename, c.arch, c.is_moe, c.is_mla, c.has_indexer);
+        sandwich::dispatch::DispatchRequest req;
+        req.model.path              = p.string();
+        req.n_ctx                   = 4096;
+        req.explicit_non_model_spec = true;
+        req.override_total_vram_mb  = 7767;
+        req.override_free_vram_mb   = 7674;
+        const auto plan = sandwich::dispatch::plan_auto_dispatch(req);
+        SANDWICH_TEST_CHECK(plan.valid);
+        SANDWICH_TEST_CHECK(plan.model_arch == c.arch);
+        SANDWICH_TEST_CHECK(plan.kv_type_k == c.expected_kv);
+        SANDWICH_TEST_CHECK(plan.kv_type_v == c.expected_kv);
+        SANDWICH_TEST_CHECK(plan.kv_guard_reason.empty() == !c.expect_guard_reason);
+        if (c.expect_guard_reason) {
+            SANDWICH_TEST_CHECK(plan.kv_guard_reason.find("qwen4exp turbo4 correctness guard") != std::string::npos);
+            SANDWICH_TEST_CHECK(!plan.turboquant_varn);
+            SANDWICH_TEST_CHECK(plan.runtime_mem_cache_key.find("|f16|f16") != std::string::npos);
+        }
+        printf("  arch=%-10s -> kv=%s/%s guard=%s\n",
+               c.arch, plan.kv_type_k.c_str(), plan.kv_type_v.c_str(),
+               plan.kv_guard_reason.empty() ? "<none>" : plan.kv_guard_reason.c_str());
+    }
+
+    // Long context (>= 48k): qwen4exp stays guarded at f16/f16; qwen35moe still routes to turbo2/turbo2
+    {
+        const fs::path pq4 = tmp_dir / "neutral-model-name.gguf";
+        const fs::path pq3 = tmp_dir / "qwen35moe-control.gguf";
+        sandwich::dispatch::DispatchRequest rq4;
+        rq4.model.path              = pq4.string();
+        rq4.n_ctx                   = 49152;
+        rq4.explicit_non_model_spec = true;
+        rq4.override_total_vram_mb  = 7767;
+        rq4.override_free_vram_mb   = 7674;
+        const auto pq4_long = sandwich::dispatch::plan_auto_dispatch(rq4);
+        SANDWICH_TEST_CHECK(pq4_long.kv_type_k == "f16" && pq4_long.kv_type_v == "f16");
+        SANDWICH_TEST_CHECK(!pq4_long.kv_guard_reason.empty());
+
+        sandwich::dispatch::DispatchRequest rq3 = rq4;
+        rq3.model.path = pq3.string();
+        const auto pq3_long = sandwich::dispatch::plan_auto_dispatch(rq3);
+        SANDWICH_TEST_CHECK(pq3_long.kv_type_k == "turbo2" && pq3_long.kv_type_v == "turbo2");
+        SANDWICH_TEST_CHECK(pq3_long.kv_guard_reason.empty());
+    }
+
+    fs::remove_all(tmp_dir);
+    printf("  [PASS] test_qwen4exp_auto_kv_guard_narrow_scope (5/5 archs verified)\n");
+}
+
 int main() {
     printf("=== Running sandwich.cpp Dispatch Subsystem Unit Tests ===\n");
     test_ram_estimator();
@@ -2794,6 +2913,7 @@ int main() {
     test_runtime_memory_cache_contended_rejection();
     test_roofline_predictor_pure_and_monotone();
     test_real_fleet_kv_parity_15_models();
+    test_qwen4exp_auto_kv_guard_narrow_scope();
     printf("=== All Sandwich Dispatch Tests Passed Successfully! ===\n");
     return 0;
 }
