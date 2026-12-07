@@ -321,9 +321,12 @@ SurfacePassResult run_surface_pass(
 
 int main(int argc, char ** argv) {
     bool dump_all_none = false;
+    bool dump_all_rows = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--full-none") == 0) {
             dump_all_none = true;
+        } else if (std::strcmp(argv[i], "--dump-rows") == 0) {
+            dump_all_rows = true;
         }
     }
 
@@ -438,6 +441,21 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "Matrix validation failed (fanq0 native=%d, fanq1 native=%d, delta=%d)\n",
                      pass0.count_mma_native, pass1.count_mma_native, delta_rows);
         return 1;
+    }
+
+    if (dump_all_rows) {
+        auto dump_pass = [](int fanq_val, const SurfacePassResult & p) {
+            for (const auto & r : p.rows) {
+                std::printf("ROW fanq=%d raw=(%3lld,%3lld) eff=(%3lld,%3lld) mla=%d gqa=%2d kv=%-8s kernel=%3d(%s) ncols2=%2d\n",
+                            fanq_val,
+                            static_cast<long long>(r.raw_k), static_cast<long long>(r.raw_v),
+                            static_cast<long long>(r.eff_k), static_cast<long long>(r.eff_v),
+                            static_cast<int>(r.is_mla), r.gqa, ggml_type_name(r.kv_type),
+                            r.kernel, kernel_name(r.kernel), r.ncols2);
+            }
+        };
+        dump_pass(0, pass0);
+        dump_pass(1, pass1);
     }
 
     std::printf("[PASS] test-fattn-dispatch-matrix (%d x 2 = %d configs enumerated, 0 invariant mismatches, fanq1 mma_native=%d)\n",
