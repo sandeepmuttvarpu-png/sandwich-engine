@@ -2828,8 +2828,8 @@ static void test_qwen4exp_auto_kv_guard_narrow_scope() {
     };
 
     const CaseSpec cases[] = {
-        // Deliberately non-qwen filename to prove gating keys on descriptor architecture, not path
-        { "neutral-model-name.gguf",   "qwen4exp",  true,  false, true,  "f16",    true  },
+        // qwen4exp auto-KV guard retired after build_attn_qsa forward turbo-Q WHT fix: all 5 archs select turbo4 at 4096
+        { "neutral-model-name.gguf",   "qwen4exp",  true,  false, true,  "turbo4", false },
         { "qwen35moe-control.gguf",    "qwen35moe", true,  false, false, "turbo4", false },
         { "deepseek2-mla-control.gguf","deepseek2", true,  true,  true,  "turbo4", false },
         { "glm4moe-control.gguf",      "glm4moe",   true,  false, true,  "turbo4", false },
@@ -2850,36 +2850,38 @@ static void test_qwen4exp_auto_kv_guard_narrow_scope() {
         SANDWICH_TEST_CHECK(plan.kv_type_k == c.expected_kv);
         SANDWICH_TEST_CHECK(plan.kv_type_v == c.expected_kv);
         SANDWICH_TEST_CHECK(plan.kv_guard_reason.empty() == !c.expect_guard_reason);
-        if (c.expect_guard_reason) {
-            SANDWICH_TEST_CHECK(plan.kv_guard_reason.find("qwen4exp turbo4 correctness guard") != std::string::npos);
-            SANDWICH_TEST_CHECK(!plan.turboquant_varn);
-            SANDWICH_TEST_CHECK(plan.runtime_mem_cache_key.find("|f16|f16") != std::string::npos);
-        }
+        SANDWICH_TEST_CHECK(plan.turboquant_varn);
+        SANDWICH_TEST_CHECK(plan.runtime_mem_cache_key.find("|turbo4|turbo4") != std::string::npos);
         printf("  arch=%-10s -> kv=%s/%s guard=%s\n",
                c.arch, plan.kv_type_k.c_str(), plan.kv_type_v.c_str(),
                plan.kv_guard_reason.empty() ? "<none>" : plan.kv_guard_reason.c_str());
     }
 
     // Long context (>= 32k / >= 48k):
-    // - qwen4exp stays guarded at f16/f16 with GPU placement even if sandwich_predict=true
-    // - qwen35moe stays safe at turbo4/turbo4 by default (sandwich_predict=false), while keeping
-    //   long-context host placement (no_kv_offload=true) and reporting the suppression reason;
-    //   turbo3 (32k) and turbo2 (49k) activate ONLY on explicit opt-in (sandwich_predict=true).
+    // - Both qwen4exp and qwen35moe stay safe at turbo4/turbo4 by default (sandwich_predict=false),
+    //   while keeping long-context host placement (no_kv_offload=true) and reporting the suppression reason;
+    // - turbo3 (32k) and turbo2 (49k) activate ONLY on explicit opt-in (sandwich_predict=true).
     {
         const fs::path pq4 = tmp_dir / "neutral-model-name.gguf";
         const fs::path pq3 = tmp_dir / "qwen35moe-control.gguf";
         sandwich::dispatch::DispatchRequest rq4;
         rq4.model.path              = pq4.string();
         rq4.n_ctx                   = 49152;
-        rq4.sandwich_predict        = true;
         rq4.explicit_non_model_spec = true;
         rq4.override_total_vram_mb  = 7767;
         rq4.override_free_vram_mb   = 7674;
         const auto pq4_long = sandwich::dispatch::plan_auto_dispatch(rq4);
-        SANDWICH_TEST_CHECK(pq4_long.kv_type_k == "f16" && pq4_long.kv_type_v == "f16");
-        SANDWICH_TEST_CHECK(!pq4_long.no_kv_offload);
+        SANDWICH_TEST_CHECK(pq4_long.kv_type_k == "turbo4" && pq4_long.kv_type_v == "turbo4");
+        SANDWICH_TEST_CHECK(pq4_long.no_kv_offload);
         SANDWICH_TEST_CHECK(!pq4_long.kv_guard_reason.empty());
-        SANDWICH_TEST_CHECK(pq4_long.kv_guard_reason.find("qwen4exp turbo4 correctness guard") != std::string::npos);
+        SANDWICH_TEST_CHECK(pq4_long.kv_guard_reason.find("low-bit ladder opt-in only") != std::string::npos);
+
+        sandwich::dispatch::DispatchRequest rq4_opt49 = rq4;
+        rq4_opt49.sandwich_predict = true;
+        const auto pq4_opt49 = sandwich::dispatch::plan_auto_dispatch(rq4_opt49);
+        SANDWICH_TEST_CHECK(pq4_opt49.kv_type_k == "turbo2" && pq4_opt49.kv_type_v == "turbo2");
+        SANDWICH_TEST_CHECK(pq4_opt49.no_kv_offload);
+        SANDWICH_TEST_CHECK(pq4_opt49.kv_guard_reason.empty());
 
         // Default (sandwich_predict = false): qwen35moe at 49152 uses safe turbo4/turbo4 + host placement
         sandwich::dispatch::DispatchRequest rq3_default;
