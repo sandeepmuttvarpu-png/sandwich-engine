@@ -72,7 +72,8 @@ DispatchProbeResult query_fattn_dispatch(
         int64_t            gqa,
         int64_t            nb,
         ggml_type          kv_type,
-        bool               use_v_view) {
+        bool               use_v_view,
+        bool               fanq) {
     struct ggml_init_params params = { kScratchCtxSz, nullptr, /*no_alloc=*/true };
     std::unique_ptr<ggml_context, CtxDeleter> ctx(ggml_init(params));
 
@@ -85,6 +86,7 @@ DispatchProbeResult query_fattn_dispatch(
 
     ggml_tensor * out = ggml_flash_attn_ext(
         ctx.get(), q, k, v, m, 1.0f / std::sqrt(static_cast<float>(eff_k)), 0.0f, 0.0f);
+    ggml_flash_attn_ext_set_native_quants(out, fanq);
 
     DispatchProbeResult res;
     res.kernel    = ggml_backend_cuda_fattn_heuristic_kernel(0, out);
@@ -104,6 +106,216 @@ struct NoneRow {
     int       kernel;
     bool      supported;
 };
+
+struct MatrixRow {
+    int64_t   raw_k;
+    int64_t   raw_v;
+    int64_t   eff_k;
+    int64_t   eff_v;
+    bool      is_mla;
+    int       gqa;
+    ggml_type kv_type;
+    int       kernel;
+    int       ncols2;
+};
+
+struct SurfacePassResult {
+    int total_rows       = 0;
+    int count_none       = 0;
+    int count_vec        = 0;
+    int count_tile       = 0;
+    int count_mma_f16    = 0;
+    int count_mma_native = 0;
+    int mismatch_support = 0;
+    int mismatch_prefill = 0;
+    int mismatch_vview   = 0;
+    std::vector<MatrixRow> rows;
+    std::vector<NoneRow>   none_rows;
+};
+
+template <size_t NShapes, size_t NKv>
+SurfacePassResult run_surface_pass(
+        ggml_backend_dev_t                   dev,
+        const std::array<HeadShape, NShapes> & shapes,
+        const std::array<ggml_type, NKv>     & kv_types,
+        bool                                 fanq,
+        bool                                 dump_all_none) {
+    SurfacePassResult pass;
+    pass.rows.reserve(NShapes * kMaxGqa * NKv);
+    pass.none_rows.reserve(2048);
+
+    std::printf("\n=== CUDA FlashAttention Dispatch-Surface Matrix (fanq=%d, CPU Heuristic, No GPU Exec) ===\n",
+                fanq ? 1 : 0);
+    std::printf("Probe params: fanq=%d, nb=%lld (cross-checked nb=%lld), n_kv=%lld, mask=F16 (non-null)\n",
+                fanq ? 1 : 0,
+                static_cast<long long>(kDecodeBatch),
+                static_cast<long long>(kPrefillBatch),
+                static_cast<long long>(kKvLen));
+    std::printf("%-7s %-6s %-4s %-7s | %5s %5s %5s %7s %10s | %5s\n",
+                "raw(K,V)", "mla", "pad", "eff(K,V)",
+                "NONE", "VEC", "TILE", "MMA_F16", "MMA_NATIVE", "TOTAL");
+    std::printf("--------------------------------------------------------------------------------\n");
+
+    for (const HeadShape & s : shapes) {
+        struct BucketStats {
+            int64_t eff_k     = 0;
+            int64_t eff_v     = 0;
+            int     n_none    = 0;
+            int     n_vec     = 0;
+            int     n_tile    = 0;
+            int     n_mma_f16 = 0;
+            int     n_native  = 0;
+            int     total     = 0;
+        } buckets[2];
+
+        for (const ggml_type kv : kv_types) {
+            const bool    turbo = is_turbo_kv(kv);
+            const int     bidx  = turbo ? 1 : 0;
+            const int64_t eff_k = turbo ? pad_128(s.raw_k) : s.raw_k;
+            const int64_t eff_v = (turbo && !s.is_mla) ? pad_128(s.raw_v) : s.raw_v;
+
+            buckets[bidx].eff_k = eff_k;
+            buckets[bidx].eff_v = eff_v;
+
+            for (int gqa = 1; gqa <= kMaxGqa; ++gqa) {
+                const DispatchProbeResult r = query_fattn_dispatch(
+                    dev, eff_k, eff_v, gqa, kDecodeBatch, kv, /*use_v_view=*/false, fanq);
+
+                if ((r.kernel != 0) != r.supported) {
+                    ++pass.mismatch_support;
+                    std::fprintf(stderr,
+                        "MISMATCH heuristic vs dev_supports_op (fanq=%d): raw=(%lld,%lld) eff=(%lld,%lld) gqa=%d kv=%s kernel=%d supported=%d\n",
+                        fanq ? 1 : 0,
+                        static_cast<long long>(s.raw_k), static_cast<long long>(s.raw_v),
+                        static_cast<long long>(eff_k), static_cast<long long>(eff_v),
+                        gqa, ggml_type_name(kv), r.kernel, static_cast<int>(r.supported));
+                }
+
+                const DispatchProbeResult r_prefill = query_fattn_dispatch(
+                    dev, eff_k, eff_v, gqa, kPrefillBatch, kv, /*use_v_view=*/false, fanq);
+                if ((r_prefill.kernel == 0) != (r.kernel == 0) ||
+                    (r_prefill.supported != r.supported)) {
+                    ++pass.mismatch_prefill;
+                    std::fprintf(stderr,
+                        "MISMATCH decode vs prefill NONE (fanq=%d): raw=(%lld,%lld) eff=(%lld,%lld) gqa=%d kv=%s nb1=(%d,%d) nb8=(%d,%d)\n",
+                        fanq ? 1 : 0,
+                        static_cast<long long>(s.raw_k), static_cast<long long>(s.raw_v),
+                        static_cast<long long>(eff_k), static_cast<long long>(eff_v),
+                        gqa, ggml_type_name(kv),
+                        r.kernel, static_cast<int>(r.supported),
+                        r_prefill.kernel, static_cast<int>(r_prefill.supported));
+                }
+
+                if (s.is_mla) {
+                    const DispatchProbeResult r_view = query_fattn_dispatch(
+                        dev, eff_k, eff_v, gqa, kDecodeBatch, kv, /*use_v_view=*/true, fanq);
+                    if (r_view.kernel != r.kernel || r_view.supported != r.supported) {
+                        ++pass.mismatch_vview;
+                        std::fprintf(stderr,
+                            "MISMATCH MLA v_view (fanq=%d): raw=(%lld,%lld) eff=(%lld,%lld) gqa=%d kv=%s\n",
+                            fanq ? 1 : 0,
+                            static_cast<long long>(s.raw_k), static_cast<long long>(s.raw_v),
+                            static_cast<long long>(eff_k), static_cast<long long>(eff_v),
+                            gqa, ggml_type_name(kv));
+                    }
+                }
+
+                ++pass.total_rows;
+                ++buckets[bidx].total;
+                switch (r.kernel) {
+                    case 0:   ++pass.count_none;       ++buckets[bidx].n_none;    break;
+                    case 100: ++pass.count_vec;        ++buckets[bidx].n_vec;     break;
+                    case 200: ++pass.count_tile;       ++buckets[bidx].n_tile;    break;
+                    case 400: ++pass.count_mma_f16;    ++buckets[bidx].n_mma_f16; break;
+                    case 500: ++pass.count_mma_native; ++buckets[bidx].n_native;  break;
+                    default:
+                        std::fprintf(stderr, "Unexpected kernel id: %d\n", r.kernel);
+                        pass.mismatch_support++;
+                        break;
+                }
+
+                pass.rows.push_back({
+                    s.raw_k, s.raw_v, eff_k, eff_v, s.is_mla, gqa, kv, r.kernel, r.ncols2
+                });
+
+                if (r.kernel == 0 || !r.supported) {
+                    pass.none_rows.push_back({
+                        s.raw_k, s.raw_v, eff_k, eff_v, s.is_mla, gqa, kv, r.kernel, r.supported
+                    });
+                }
+            }
+        }
+
+        for (int bidx = 0; bidx < 2; ++bidx) {
+            const auto & b = buckets[bidx];
+            std::printf("(%3lld,%3lld) %-4s %-3s (%3lld,%3lld) | %5d %5d %5d %7d %10d | %5d\n",
+                        static_cast<long long>(s.raw_k), static_cast<long long>(s.raw_v),
+                        s.is_mla ? "MLA" : "SYM",
+                        bidx == 1 ? "TRB" : "STD",
+                        static_cast<long long>(b.eff_k), static_cast<long long>(b.eff_v),
+                        b.n_none, b.n_vec, b.n_tile, b.n_mma_f16, b.n_native, b.total);
+        }
+    }
+
+    std::printf("--------------------------------------------------------------------------------\n");
+    std::printf("TOTALS fanq=%d (%d rows): NONE=%d (%s) VEC=%d TILE=%d MMA_F16=%d MMA_NATIVE=%d\n",
+                fanq ? 1 : 0, pass.total_rows, pass.count_none, kernel_name(0),
+                pass.count_vec, pass.count_tile, pass.count_mma_f16, pass.count_mma_native);
+    std::printf("Invariants (fanq=%d): support_mismatches=%d prefill_mismatches=%d v_view_mismatches=%d\n",
+                fanq ? 1 : 0, pass.mismatch_support, pass.mismatch_prefill, pass.mismatch_vview);
+
+    std::printf("\n=== FULL NONE TABLE SUMMARY fanq=%d (%zu rows) ===\n",
+                fanq ? 1 : 0, pass.none_rows.size());
+    for (size_t i = 0; i < pass.none_rows.size();) {
+        size_t j = i;
+        while (j < pass.none_rows.size() &&
+               pass.none_rows[j].raw_k   == pass.none_rows[i].raw_k &&
+               pass.none_rows[j].raw_v   == pass.none_rows[i].raw_v &&
+               pass.none_rows[j].eff_k   == pass.none_rows[i].eff_k &&
+               pass.none_rows[j].eff_v   == pass.none_rows[i].eff_v &&
+               pass.none_rows[j].kv_type == pass.none_rows[i].kv_type) {
+            ++j;
+        }
+        const auto & ref = pass.none_rows[i];
+        std::printf("NONE(fanq=%d) raw=(%3lld,%3lld) eff=(%3lld,%3lld) kv=%-8s count=%2zu gqa=",
+                    fanq ? 1 : 0,
+                    static_cast<long long>(ref.raw_k), static_cast<long long>(ref.raw_v),
+                    static_cast<long long>(ref.eff_k), static_cast<long long>(ref.eff_v),
+                    ggml_type_name(ref.kv_type), j - i);
+        for (size_t k = i; k < j;) {
+            size_t r = k;
+            while (r + 1 < j && pass.none_rows[r + 1].gqa == pass.none_rows[r].gqa + 1) {
+                ++r;
+            }
+            if (k > i) {
+                std::printf(",");
+            }
+            if (r == k) {
+                std::printf("%d", pass.none_rows[k].gqa);
+            } else {
+                std::printf("%d..%d", pass.none_rows[k].gqa, pass.none_rows[r].gqa);
+            }
+            k = r + 1;
+        }
+        std::printf("\n");
+        i = j;
+    }
+
+    if (dump_all_none) {
+        std::printf("\n=== ALL INDIVIDUAL NONE ROWS fanq=%d (%zu) ===\n",
+                    fanq ? 1 : 0, pass.none_rows.size());
+        for (const auto & r : pass.none_rows) {
+            std::printf("fanq=%d raw=(%3lld,%3lld) eff=(%3lld,%3lld) mla=%d gqa=%2d kv=%-8s kernel=%d supported=%d\n",
+                        fanq ? 1 : 0,
+                        static_cast<long long>(r.raw_k), static_cast<long long>(r.raw_v),
+                        static_cast<long long>(r.eff_k), static_cast<long long>(r.eff_v),
+                        static_cast<int>(r.is_mla), r.gqa, ggml_type_name(r.kv_type),
+                        r.kernel, static_cast<int>(r.supported));
+        }
+    }
+
+    return pass;
+}
 
 } // namespace
 
@@ -162,188 +374,73 @@ int main(int argc, char ** argv) {
         static_cast<int>(kShapes.size()) * kMaxGqa * static_cast<int>(kKvTypes.size());
     static_assert(kExpectedTotal == 5632, "Expected 16 * 32 * 11 = 5632 matrix combinations");
 
-    int total_rows        = 0;
-    int count_none        = 0;
-    int count_vec         = 0;
-    int count_tile        = 0;
-    int count_mma_f16     = 0;
-    int count_mma_native  = 0;
-    int mismatch_support  = 0;
-    int mismatch_prefill  = 0;
-    int mismatch_vview    = 0;
+    const SurfacePassResult pass0 = run_surface_pass(dev, kShapes, kKvTypes, /*fanq=*/false, dump_all_none);
+    const SurfacePassResult pass1 = run_surface_pass(dev, kShapes, kKvTypes, /*fanq=*/true,  dump_all_none);
 
-    std::vector<NoneRow> none_rows;
-    none_rows.reserve(2048);
-
-    std::printf("=== CUDA FlashAttention Dispatch-Surface Matrix (CPU Heuristic, No GPU Exec) ===\n");
-    std::printf("Probe params: nb=%lld (cross-checked nb=%lld), n_kv=%lld, mask=F16 (non-null)\n",
-                static_cast<long long>(kDecodeBatch),
-                static_cast<long long>(kPrefillBatch),
-                static_cast<long long>(kKvLen));
-    std::printf("%-7s %-6s %-4s %-7s | %5s %5s %5s %7s %10s | %5s\n",
-                "raw(K,V)", "mla", "pad", "eff(K,V)",
-                "NONE", "VEC", "TILE", "MMA_F16", "MMA_NATIVE", "TOTAL");
-    std::printf("--------------------------------------------------------------------------------\n");
-
-    for (const HeadShape & s : kShapes) {
-        // Track per-shape x unpadded(0)/turbo-padded(1) counts
-        struct BucketStats {
-            int64_t eff_k      = 0;
-            int64_t eff_v      = 0;
-            int     n_none     = 0;
-            int     n_vec      = 0;
-            int     n_tile     = 0;
-            int     n_mma_f16  = 0;
-            int     n_native   = 0;
-            int     total      = 0;
-        } buckets[2];
-
-        for (const ggml_type kv : kKvTypes) {
-            const bool    turbo = is_turbo_kv(kv);
-            const int     bidx  = turbo ? 1 : 0;
-            const int64_t eff_k = turbo ? pad_128(s.raw_k) : s.raw_k;
-            const int64_t eff_v = (turbo && !s.is_mla) ? pad_128(s.raw_v) : s.raw_v;
-
-            buckets[bidx].eff_k = eff_k;
-            buckets[bidx].eff_v = eff_v;
-
-            for (int gqa = 1; gqa <= kMaxGqa; ++gqa) {
-                const DispatchProbeResult r = query_fattn_dispatch(
-                    dev, eff_k, eff_v, gqa, kDecodeBatch, kv, /*use_v_view=*/false);
-
-                // Invariant 1: heuristic NONE iff dev_supports_op is false
-                if ((r.kernel != 0) != r.supported) {
-                    ++mismatch_support;
-                    std::fprintf(stderr,
-                        "MISMATCH heuristic vs dev_supports_op: raw=(%lld,%lld) eff=(%lld,%lld) gqa=%d kv=%s kernel=%d supported=%d\n",
-                        static_cast<long long>(s.raw_k), static_cast<long long>(s.raw_v),
-                        static_cast<long long>(eff_k), static_cast<long long>(eff_v),
-                        gqa, ggml_type_name(kv), r.kernel, static_cast<int>(r.supported));
-                }
-
-                // Invariant 2: prefill batch nb=8 preserves supported vs NONE partition
-                const DispatchProbeResult r_prefill = query_fattn_dispatch(
-                    dev, eff_k, eff_v, gqa, kPrefillBatch, kv, /*use_v_view=*/false);
-                if ((r_prefill.kernel == 0) != (r.kernel == 0) ||
-                    (r_prefill.supported != r.supported)) {
-                    ++mismatch_prefill;
-                    std::fprintf(stderr,
-                        "MISMATCH decode vs prefill NONE: raw=(%lld,%lld) eff=(%lld,%lld) gqa=%d kv=%s nb1=(%d,%d) nb8=(%d,%d)\n",
-                        static_cast<long long>(s.raw_k), static_cast<long long>(s.raw_v),
-                        static_cast<long long>(eff_k), static_cast<long long>(eff_v),
-                        gqa, ggml_type_name(kv),
-                        r.kernel, static_cast<int>(r.supported),
-                        r_prefill.kernel, static_cast<int>(r_prefill.supported));
-                }
-
-                // Invariant 3: MLA V-view vs standalone V produces identical kernel & support
-                if (s.is_mla) {
-                    const DispatchProbeResult r_view = query_fattn_dispatch(
-                        dev, eff_k, eff_v, gqa, kDecodeBatch, kv, /*use_v_view=*/true);
-                    if (r_view.kernel != r.kernel || r_view.supported != r.supported) {
-                        ++mismatch_vview;
-                        std::fprintf(stderr,
-                            "MISMATCH MLA v_view: raw=(%lld,%lld) eff=(%lld,%lld) gqa=%d kv=%s\n",
-                            static_cast<long long>(s.raw_k), static_cast<long long>(s.raw_v),
-                            static_cast<long long>(eff_k), static_cast<long long>(eff_v),
-                            gqa, ggml_type_name(kv));
-                    }
-                }
-
-                ++total_rows;
-                ++buckets[bidx].total;
-                switch (r.kernel) {
-                    case 0:   ++count_none;       ++buckets[bidx].n_none;    break;
-                    case 100: ++count_vec;        ++buckets[bidx].n_vec;     break;
-                    case 200: ++count_tile;       ++buckets[bidx].n_tile;    break;
-                    case 400: ++count_mma_f16;    ++buckets[bidx].n_mma_f16; break;
-                    case 500: ++count_mma_native; ++buckets[bidx].n_native;  break;
-                    default:
-                        std::fprintf(stderr, "Unexpected kernel id: %d\n", r.kernel);
-                        return 1;
-                }
-
-                if (r.kernel == 0 || !r.supported) {
-                    none_rows.push_back({
-                        s.raw_k, s.raw_v, eff_k, eff_v, s.is_mla, gqa, kv, r.kernel, r.supported
-                    });
-                }
-            }
-        }
-
-        for (int bidx = 0; bidx < 2; ++bidx) {
-            const auto & b = buckets[bidx];
-            std::printf("(%3lld,%3lld) %-4s %-3s (%3lld,%3lld) | %5d %5d %5d %7d %10d | %5d\n",
-                        static_cast<long long>(s.raw_k), static_cast<long long>(s.raw_v),
-                        s.is_mla ? "MLA" : "SYM",
-                        bidx == 1 ? "TRB" : "STD",
-                        static_cast<long long>(b.eff_k), static_cast<long long>(b.eff_v),
-                        b.n_none, b.n_vec, b.n_tile, b.n_mma_f16, b.n_native, b.total);
-        }
-    }
-
-    std::printf("--------------------------------------------------------------------------------\n");
-    std::printf("TOTALS (%d rows): NONE=%d (%s) VEC=%d TILE=%d MMA_F16=%d MMA_NATIVE=%d\n",
-                total_rows, count_none, kernel_name(0),
-                count_vec, count_tile, count_mma_f16, count_mma_native);
-    std::printf("Invariants: support_mismatches=%d prefill_mismatches=%d v_view_mismatches=%d\n",
-                mismatch_support, mismatch_prefill, mismatch_vview);
-
-    // Compact grouped NONE summary (still exact: every (raw,eff,kv_group) x gqa enumerated)
-    std::printf("\n=== FULL NONE TABLE SUMMARY (%zu rows) ===\n", none_rows.size());
-    for (size_t i = 0; i < none_rows.size();) {
+    // Report exact surface delta between fanq=0 and fanq=1
+    int delta_rows = 0;
+    std::printf("\n=== DISPATCH SURFACE DELTA (fanq=0 -> fanq=1) ===\n");
+    for (size_t i = 0; i < pass0.rows.size();) {
+        const auto & r0_head = pass0.rows[i];
         size_t j = i;
-        while (j < none_rows.size() &&
-               none_rows[j].raw_k   == none_rows[i].raw_k &&
-               none_rows[j].raw_v   == none_rows[i].raw_v &&
-               none_rows[j].eff_k   == none_rows[i].eff_k &&
-               none_rows[j].eff_v   == none_rows[i].eff_v &&
-               none_rows[j].kv_type == none_rows[i].kv_type) {
+        while (j < pass0.rows.size() &&
+               pass0.rows[j].raw_k   == r0_head.raw_k &&
+               pass0.rows[j].raw_v   == r0_head.raw_v &&
+               pass0.rows[j].kv_type == r0_head.kv_type) {
             ++j;
         }
-        // Print gqa list concisely as contiguous ranges for this (raw, eff, kv_type)
-        const auto & ref = none_rows[i];
-        std::printf("NONE raw=(%3lld,%3lld) eff=(%3lld,%3lld) kv=%-8s count=%2zu gqa=",
-                    static_cast<long long>(ref.raw_k), static_cast<long long>(ref.raw_v),
-                    static_cast<long long>(ref.eff_k), static_cast<long long>(ref.eff_v),
-                    ggml_type_name(ref.kv_type), j - i);
-        for (size_t k = i; k < j;) {
+        for (size_t k = i; k < j; ++k) {
+            if (pass0.rows[k].kernel == pass1.rows[k].kernel) {
+                continue;
+            }
+            const int from_k = pass0.rows[k].kernel;
+            const int to_k   = pass1.rows[k].kernel;
             size_t r = k;
-            while (r + 1 < j && none_rows[r + 1].gqa == none_rows[r].gqa + 1) {
+            while (r + 1 < j &&
+                   pass0.rows[r + 1].kernel != pass1.rows[r + 1].kernel &&
+                   pass0.rows[r + 1].kernel == from_k &&
+                   pass1.rows[r + 1].kernel == to_k &&
+                   pass0.rows[r + 1].gqa == pass0.rows[r].gqa + 1) {
                 ++r;
             }
-            if (k > i) {
-                std::printf(",");
-            }
+            const int cnt = static_cast<int>(r - k + 1);
+            delta_rows += cnt;
+            std::printf("DELTA raw=(%3lld,%3lld) eff=(%3lld,%3lld) kv=%-8s %s -> %s count=%2d gqa=",
+                        static_cast<long long>(r0_head.raw_k), static_cast<long long>(r0_head.raw_v),
+                        static_cast<long long>(r0_head.eff_k), static_cast<long long>(r0_head.eff_v),
+                        ggml_type_name(r0_head.kv_type),
+                        kernel_name(from_k), kernel_name(to_k), cnt);
             if (r == k) {
-                std::printf("%d", none_rows[k].gqa);
+                std::printf("%d\n", pass0.rows[k].gqa);
             } else {
-                std::printf("%d..%d", none_rows[k].gqa, none_rows[r].gqa);
+                std::printf("%d..%d\n", pass0.rows[k].gqa, pass0.rows[r].gqa);
             }
-            k = r + 1;
+            k = r;
         }
-        std::printf("\n");
         i = j;
     }
+    std::printf("TOTAL DELTA ROWS: %d / %d (NONE diff=%+d, VEC diff=%+d, TILE diff=%+d, MMA_F16 diff=%+d, MMA_NATIVE diff=%+d)\n",
+                delta_rows, kExpectedTotal,
+                pass1.count_none       - pass0.count_none,
+                pass1.count_vec        - pass0.count_vec,
+                pass1.count_tile       - pass0.count_tile,
+                pass1.count_mma_f16    - pass0.count_mma_f16,
+                pass1.count_mma_native - pass0.count_mma_native);
 
-    if (dump_all_none) {
-        std::printf("\n=== ALL INDIVIDUAL NONE ROWS (%zu) ===\n", none_rows.size());
-        for (const auto & r : none_rows) {
-            std::printf("raw=(%3lld,%3lld) eff=(%3lld,%3lld) mla=%d gqa=%2d kv=%-8s kernel=%d supported=%d\n",
-                        static_cast<long long>(r.raw_k), static_cast<long long>(r.raw_v),
-                        static_cast<long long>(r.eff_k), static_cast<long long>(r.eff_v),
-                        static_cast<int>(r.is_mla), r.gqa, ggml_type_name(r.kv_type),
-                        r.kernel, static_cast<int>(r.supported));
-        }
-    }
+    auto valid_pass = [&](const SurfacePassResult & p) {
+        return p.total_rows == kExpectedTotal &&
+               (p.count_none + p.count_vec + p.count_tile + p.count_mma_f16 + p.count_mma_native) == p.total_rows &&
+               p.mismatch_support == 0 && p.mismatch_prefill == 0 && p.mismatch_vview == 0;
+    };
 
-    if (total_rows != kExpectedTotal ||
-        (count_none + count_vec + count_tile + count_mma_f16 + count_mma_native) != total_rows ||
-        mismatch_support != 0 || mismatch_prefill != 0 || mismatch_vview != 0) {
+    if (!valid_pass(pass0) || !valid_pass(pass1) ||
+        pass0.count_mma_native != 0 || pass1.count_mma_native <= 0 || delta_rows <= 0) {
+        std::fprintf(stderr, "Matrix validation failed (fanq0 native=%d, fanq1 native=%d, delta=%d)\n",
+                     pass0.count_mma_native, pass1.count_mma_native, delta_rows);
         return 1;
     }
 
-    std::printf("[PASS] test-fattn-dispatch-matrix (%d configs enumerated, 0 invariant mismatches)\n",
-                total_rows);
+    std::printf("[PASS] test-fattn-dispatch-matrix (%d x 2 = %d configs enumerated, 0 invariant mismatches, fanq1 mma_native=%d)\n",
+                kExpectedTotal, kExpectedTotal * 2, pass1.count_mma_native);
     return 0;
 }
