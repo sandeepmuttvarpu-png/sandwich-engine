@@ -642,7 +642,7 @@ struct common_params {
     float       early_exit_thresh          = 0.0f;  // boundary early-exit confidence threshold (e.g. 0.92, 0.0 = disabled)
 
     // Phase 9: Predictive Hardware-Aware Topology Solver & TurboQuant Auto-Router (Technique #29)
-    bool        sandwich_predict           = true;  // enable predictive topology & KV routing solver in sandwich-auto
+    bool        sandwich_predict           = false; // opt-in: enable long-context turbo3/turbo2 KV ladder in sandwich-auto
     bool        sandwich_dispatched        = false; // guard against duplicate auto-dispatch passes
 
     // Phase 10 & 11: Pipeline Overhaul & Hardware Push (Techniques #30 - #35)

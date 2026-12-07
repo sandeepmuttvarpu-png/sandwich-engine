@@ -123,8 +123,8 @@ sandwich.cpp merges upstream llama.cpp parameters with custom MoE expert caching
 
  Flag                                │ Argument │ Description                                                                                                   │            Default
 ─────────────────────────────────────┼──────────┼───────────────────────────────────────────────────────────────────────────────────────────────────────────────┼───────────────────────────────
- --sandwich-predict                  │ None     │ [Technique #27] Automatically predicts Asymmetric Split vs. Hybrid Offload and auto-routes TurboQuant KV.     │      true (in auto)
- --no-sandwich-predict               │ None     │ Disable predictive solver and TurboQuant auto-routing (forces static layer fitting).                          │             false
+ --sandwich-predict                  │ None     │ [Technique #27] Opt into experimental long-context low-bit KV ladder (turbo3 at >=32k, turbo2 at >=48k).      │        false (opt-in)
+ --no-sandwich-predict               │ None     │ Disable experimental long-context turbo3/turbo2 KV ladder (keeps validated turbo4 precision).                 │        true (default)
 ──────
 ## 10. 🏎️ Phase 10 & 11 Pipeline Overhaul & Hardware Push (Techniques #28 - #32)
 

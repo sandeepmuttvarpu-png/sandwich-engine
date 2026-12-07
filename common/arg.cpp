@@ -2972,7 +2972,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--sandwich-predict"},
         {"--no-sandwich-predict"},
-        string_format("whether to enable predictive topology solver & TurboQuant auto-router in sandwich-auto (default: %s)", params.sandwich_predict ? "enabled" : "disabled"),
+        string_format("whether to opt into the experimental long-context low-bit KV precision ladder (turbo3 at >=32k, turbo2 at >=48k) in sandwich-auto (default: %s)", params.sandwich_predict ? "enabled" : "disabled"),
         [](common_params & params, bool value) {
             params.sandwich_predict = value;
         }
