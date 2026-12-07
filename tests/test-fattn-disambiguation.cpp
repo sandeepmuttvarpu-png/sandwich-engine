@@ -2,6 +2,7 @@
 #include "ggml-backend.h"
 #include "ggml-cuda.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -367,8 +368,8 @@ int main(int argc, char ** argv) {
             { 80,  80,  4, 1, 256, GGML_TYPE_F16,      false, 400,  4, true },
             { 96,  96,  4, 1, 256, GGML_TYPE_F16,      false, 400,  4, true },
             {112, 112,  4, 1, 256, GGML_TYPE_F16,      false, 400,  4, true },
-            {128, 128,  1, 1, 256, GGML_TYPE_F16,      false,   0,  0, false},
-            {128, 128,  1, 8, 256, GGML_TYPE_TURBO4_0, false,   0,  0, false},
+            {128, 128,  1, 1, 256, GGML_TYPE_F16,      false, 200,  1, true },
+            {128, 128,  1, 8, 256, GGML_TYPE_TURBO4_0, false, 200,  1, true },
             {128, 128,  8, 1, 256, GGML_TYPE_Q8_0,     false, 100,  1, true },
             {128, 128,  8, 8, 256, GGML_TYPE_F16,      false, 400,  8, true },
             {192, 128,  8, 1, 256, GGML_TYPE_F16,      false, 400,  8, true },
@@ -446,7 +447,11 @@ int main(int argc, char ** argv) {
             {256, 128, 1,  1, 256, GGML_TYPE_F16,      true,  200,  1},
             {192, 128, 4,  1, 256, GGML_TYPE_Q8_0,     true,  200,  4},
             {256, 128, 4,  1, 256, GGML_TYPE_TURBO4_0, true,  200,  4},
-            // (128,128) non-8-multiple GQA (dolphin gqa=4, Nemotron-3-Nano-4B prime gqa=5) & short-KV TILE routing:
+            // (128,128) gqa=1 (Supra2.5-65M turbo4 padded 64->128), non-8-multiple GQA, & short-KV TILE routing:
+            {128, 128, 1,  1, 256, GGML_TYPE_F16,      false, 200,  1},
+            {128, 128, 1,  4, 256, GGML_TYPE_Q8_0,     true,  200,  1},
+            {128, 128, 1,  8, 256, GGML_TYPE_TURBO4_0, true,  200,  1},
+            {128, 128, 1,  1,  64, GGML_TYPE_TURBO4_0, false, 200,  1},
             {128, 128, 4,  1, 256, GGML_TYPE_F16,      false, 200,  4},
             {128, 128, 4,  4, 256, GGML_TYPE_Q8_0,     true,  200,  4},
             {128, 128, 4,  8, 256, GGML_TYPE_TURBO4_0, true,  200,  4},
@@ -495,9 +500,9 @@ int main(int argc, char ** argv) {
         // Regression guard for case 128 shared-block regression introduced in 421503c49:
         // Commit 421503c49 added `if (V->ne[0] == 128) { if (!gqa_opt_applies || gqa_ratio % 8 != 0) return BEST_FATTN_KERNEL_NONE; }`
         // inside the shared `case 128: case 112: case 256:` switch, silently rejecting hd=128 at gqa=4 (e.g. dolphin) and gqa=5 (Nemotron-3-Nano-4B).
-        // Assert hd=128 with gqa=4 AND gqa=5 always reach a CUDA FA kernel (!= BEST_FATTN_KERNEL_NONE) across F16, Q8_0, and TURBO4_0.
+        // Assert hd=128 with gqa=1 (Supra2.5-65M turbo4), gqa=4 (dolphin), and gqa=5 (Nemotron-3-Nano-4B) always reach a CUDA FA kernel (!= BEST_FATTN_KERNEL_NONE).
         const ggml_type kv_types_128[] = { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_TURBO4_0 };
-        const int64_t gqas_128[] = { 4, 5 };
+        const int64_t gqas_128[] = { 1, 4, 5 };
         int guard128_passed = 0;
         for (int64_t gqa : gqas_128) {
             for (ggml_type kv_t : kv_types_128) {
@@ -521,7 +526,246 @@ int main(int argc, char ** argv) {
                 ggml_free(ctx);
             }
         }
-        printf("[RESULT] CASE 128 (hd=128, gqa={4,5}) NON-NONE REGRESSION GUARD PASSED (%d/6).\n", guard128_passed);
+        printf("[RESULT] CASE 128 (hd=128, gqa={1,4,5}) NON-NONE REGRESSION GUARD PASSED (%d/9).\n", guard128_passed);
+
+        // Part 3: Op-level accuracy + head-independence verification for (128,128) gqa=1 on TILE (ncols2=1) vs CPU F16 reference
+        ggml_backend_t backend_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+        if (!backend_cpu) {
+            fprintf(stderr, "FAIL: CPU backend unavailable for (128,128) gqa=1 reference check.\n");
+            ggml_backend_free(backend);
+            return 1;
+        }
+        const ggml_type_traits * turbo4_traits = ggml_get_type_traits(GGML_TYPE_TURBO4_0);
+        const ggml_type_traits * q8_0_traits   = ggml_get_type_traits(GGML_TYPE_Q8_0);
+        const ggml_type_traits * f16_traits    = ggml_get_type_traits(GGML_TYPE_F16);
+
+        auto eval_case128_gqa1 = [&](ggml_backend_t b, int64_t nhkv, int64_t kv_len, int64_t nb_len,
+                                     ggml_type t_kv, bool v_view, bool tree_mask, float scale_val,
+                                     const void * q_ptr, const void * k_ptr, const void * v_ptr) -> std::vector<float> {
+            const int64_t D = 128;
+            ggml_init_params p = { 32 * 1024 * 1024, nullptr, true };
+            ggml_context * ctx = ggml_init(p);
+            ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, nb_len, nhkv,   1);
+            ggml_tensor * k = ggml_new_tensor_4d(ctx, t_kv,          D, kv_len, nhkv,   1);
+            ggml_tensor * v = v_view
+                ? ggml_view_4d(ctx, k, D, kv_len, nhkv, 1, k->nb[1], k->nb[2], k->nb[3], 0)
+                : ggml_new_tensor_4d(ctx, t_kv, D, kv_len, nhkv, 1);
+            ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv_len, nb_len, 1, 1);
+            ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, scale_val, 0.0f, 0.0f);
+            ggml_prec_set_acc(out, GGML_PREC_F32);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, out);
+
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, b);
+            assert(buf != nullptr);
+            ggml_backend_tensor_set(q, q_ptr, 0, ggml_nbytes(q));
+            ggml_backend_tensor_set(k, k_ptr, 0, ggml_nbytes(k));
+            if (!v_view) {
+                ggml_backend_tensor_set(v, v_ptr, 0, ggml_nbytes(v));
+            }
+            std::vector<ggml_fp16_t> mask_f16(kv_len * nb_len);
+            const int64_t prefix = kv_len - nb_len;
+            for (int64_t j = 0; j < nb_len; ++j) {
+                for (int64_t i = 0; i < kv_len; ++i) {
+                    bool allow = false;
+                    if (!tree_mask) {
+                        allow = (i <= prefix + j);
+                    } else if (i < prefix) {
+                        allow = true;
+                    } else {
+                        int64_t cur = j;
+                        while (cur >= 0) {
+                            if (i == prefix + cur) {
+                                allow = true;
+                                break;
+                            }
+                            cur = (cur == 0) ? -1 : (cur - 1) / 2;
+                        }
+                    }
+                    mask_f16[j * kv_len + i] = ggml_fp32_to_fp16(allow ? 0.0f : -INFINITY);
+                }
+            }
+            ggml_backend_tensor_set(m, mask_f16.data(), 0, ggml_nbytes(m));
+            ggml_backend_graph_compute(b, gf);
+            std::vector<float> res(ggml_nelements(out));
+            ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return res;
+        };
+
+        struct Gqa1OpCfg {
+            int64_t   nhkv;
+            int64_t   kv;
+            ggml_type type_kv;
+            bool      v_view;
+        };
+        const Gqa1OpCfg gqa1_cfgs[] = {
+            {2, 256, GGML_TYPE_F16,      false},
+            {2, 256, GGML_TYPE_F16,      true },
+            {2, 256, GGML_TYPE_Q8_0,     false},
+            {2, 256, GGML_TYPE_Q8_0,     true },
+            {2, 256, GGML_TYPE_TURBO4_0, false},
+            {2, 256, GGML_TYPE_TURBO4_0, true },
+            {2,  64, GGML_TYPE_TURBO4_0, false},
+        };
+        const int64_t D128 = 128;
+        const float scale128 = 1.0f / sqrtf((float) D128);
+        const ggml_cuda_fattn_kernel_counts gqa1_counts_before = ggml_backend_cuda_fattn_kernel_counts();
+        int gqa1_op_cases = 0;
+
+        for (const auto & cfg : gqa1_cfgs) {
+            const auto * tr = cfg.type_kv == GGML_TYPE_TURBO4_0 ? turbo4_traits
+                            : (cfg.type_kv == GGML_TYPE_Q8_0     ? q8_0_traits : f16_traits);
+            float case_worst_err = 0.0f;
+            for (int64_t nb : {1, 4, 8}) {
+                for (bool tree_mask : {false, true}) {
+                    std::mt19937 rng(9128 + (uint32_t)(cfg.kv + nb * 13 + (int)cfg.type_kv * 7 + (cfg.v_view ? 17 : 0) + (tree_mask ? 99 : 0)));
+                    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+                    std::vector<float> q_data(D128 * nb * cfg.nhkv);
+                    std::vector<float> k_src(D128 * cfg.kv * cfg.nhkv);
+                    std::vector<float> v_src(D128 * cfg.kv * cfg.nhkv);
+                    for (auto & x : q_data) x = dist(rng);
+                    for (auto & x : k_src)  x = dist(rng);
+                    for (auto & x : v_src)  x = dist(rng);
+
+                    const size_t row_bytes = ggml_row_size(cfg.type_kv, D128);
+                    std::vector<uint8_t> k_buf(row_bytes * cfg.kv * cfg.nhkv);
+                    std::vector<uint8_t> v_buf(row_bytes * cfg.kv * cfg.nhkv);
+                    ggml_quantize_chunk(cfg.type_kv, k_src.data(), k_buf.data(), 0, cfg.kv * cfg.nhkv, D128, nullptr);
+                    if (!cfg.v_view) {
+                        ggml_quantize_chunk(cfg.type_kv, v_src.data(), v_buf.data(), 0, cfg.kv * cfg.nhkv, D128, nullptr);
+                    }
+
+                    std::vector<float> k_deq(D128 * cfg.kv * cfg.nhkv), v_deq(D128 * cfg.kv * cfg.nhkv);
+                    tr->to_float(k_buf.data(), k_deq.data(), D128 * cfg.kv * cfg.nhkv);
+                    if (!cfg.v_view) {
+                        tr->to_float(v_buf.data(), v_deq.data(), D128 * cfg.kv * cfg.nhkv);
+                    }
+                    std::vector<ggml_fp16_t> k_ref_f16(D128 * cfg.kv * cfg.nhkv);
+                    std::vector<ggml_fp16_t> v_ref_f16(D128 * cfg.kv * cfg.nhkv);
+                    for (int64_t r = 0; r < cfg.kv * cfg.nhkv; ++r) {
+                        for (int64_t d = 0; d < D128; ++d) {
+                            k_ref_f16[r * D128 + d] = ggml_fp32_to_fp16(k_deq[r * D128 + d]);
+                            v_ref_f16[r * D128 + d] = ggml_fp32_to_fp16(cfg.v_view ? k_deq[r * D128 + d] : v_deq[r * D128 + d]);
+                        }
+                    }
+
+                    const std::vector<float> out_gpu = eval_case128_gqa1(
+                        backend, cfg.nhkv, cfg.kv, nb, cfg.type_kv, cfg.v_view, tree_mask, scale128,
+                        q_data.data(), k_buf.data(), cfg.v_view ? nullptr : v_buf.data());
+                    const std::vector<float> out_ref = eval_case128_gqa1(
+                        backend_cpu, cfg.nhkv, cfg.kv, nb, GGML_TYPE_F16, false, tree_mask, scale128,
+                        q_data.data(), k_ref_f16.data(), v_ref_f16.data());
+
+                    float max_err = 0.0f;
+                    for (size_t i = 0; i < out_gpu.size(); ++i) {
+                        max_err = std::max(max_err, std::abs(out_gpu[i] - out_ref[i]));
+                    }
+                    case_worst_err = std::max(case_worst_err, max_err);
+                    if (!std::isfinite(max_err) || max_err > 2e-3f) {
+                        fprintf(stderr, "FAIL: case128 gqa=1 (128,128) kv=%lld nb=%lld type=%s v_view=%d mask=%s max_err=%g\n",
+                                (long long)cfg.kv, (long long)nb, ggml_type_name(cfg.type_kv),
+                                (int)cfg.v_view, tree_mask ? "tree" : "causal", max_err);
+                        ggml_backend_free(backend_cpu);
+                        ggml_backend_free(backend);
+                        return 1;
+                    }
+                    ++gqa1_op_cases;
+                }
+            }
+            printf("  [case128_gqa1_tile] (128,128) gqa=1 kv=%3lld type=%-8s v_view=%d nb={1,4,8} mask={causal,tree} max_abs_err=%.6g (PASS)\n",
+                   (long long)cfg.kv, ggml_type_name(cfg.type_kv), (int)cfg.v_view, case_worst_err);
+        }
+
+        // Distinct per-head K/V head-independence check for gqa=1 across {F16, Q8_0, TURBO4_0}
+        for (ggml_type kv_t : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_TURBO4_0}) {
+            const auto * tr = kv_t == GGML_TYPE_TURBO4_0 ? turbo4_traits
+                            : (kv_t == GGML_TYPE_Q8_0     ? q8_0_traits : f16_traits);
+            const int64_t nhkv = 4;
+            const int64_t kv_s = 256;
+            for (int64_t nb : {1, 8}) {
+                std::vector<float> q_data(D128 * nb * nhkv, 0.0f);
+                std::vector<float> k_src(D128 * kv_s * nhkv, 0.0f);
+                std::vector<float> v_src(D128 * kv_s * nhkv, 0.0f);
+                for (int64_t hk = 0; hk < nhkv; ++hk) {
+                    for (int64_t b = 0; b < nb; ++b) {
+                        const int64_t qr = (hk * nb + b) * D128;
+                        for (int64_t d = 0; d < 8; ++d) {
+                            q_data[qr + ((hk * 16 + d) % D128)] = (hk % 2 == 0 ? 1.0f : -1.0f) * (1.0f + 0.2f * (float)hk);
+                        }
+                    }
+                    const float head_vals[4] = { 0.85f, -0.85f, 0.25f, -0.25f };
+                    for (int64_t r = 0; r < kv_s; ++r) {
+                        const int64_t kr = (hk * kv_s + r) * D128;
+                        const float head_val = head_vals[hk];
+                        for (int64_t d = 0; d < D128; ++d) {
+                            k_src[kr + d] = 0.35f * std::sin(0.17f * (float)r + 0.31f * (float)d + 1.1f * (float)hk);
+                            v_src[kr + d] = head_val * (d < 64 ? 1.0f : 0.4f) + 0.05f * (float)(hk + 1) * std::cos(0.2f * (float)d);
+                        }
+                    }
+                }
+
+                const size_t row_bytes = ggml_row_size(kv_t, D128);
+                std::vector<uint8_t> k_buf(row_bytes * kv_s * nhkv);
+                std::vector<uint8_t> v_buf(row_bytes * kv_s * nhkv);
+                ggml_quantize_chunk(kv_t, k_src.data(), k_buf.data(), 0, kv_s * nhkv, D128, nullptr);
+                ggml_quantize_chunk(kv_t, v_src.data(), v_buf.data(), 0, kv_s * nhkv, D128, nullptr);
+                std::vector<float> k_deq(D128 * kv_s * nhkv), v_deq(D128 * kv_s * nhkv);
+                tr->to_float(k_buf.data(), k_deq.data(), D128 * kv_s * nhkv);
+                tr->to_float(v_buf.data(), v_deq.data(), D128 * kv_s * nhkv);
+                std::vector<ggml_fp16_t> k_ref_f16(D128 * kv_s * nhkv), v_ref_f16(D128 * kv_s * nhkv);
+                for (int64_t i = 0; i < D128 * kv_s * nhkv; ++i) {
+                    k_ref_f16[i] = ggml_fp32_to_fp16(k_deq[i]);
+                    v_ref_f16[i] = ggml_fp32_to_fp16(v_deq[i]);
+                }
+
+                const std::vector<float> out_gpu = eval_case128_gqa1(
+                    backend, nhkv, kv_s, nb, kv_t, false, false, scale128,
+                    q_data.data(), k_buf.data(), v_buf.data());
+                const std::vector<float> out_ref = eval_case128_gqa1(
+                    backend_cpu, nhkv, kv_s, nb, GGML_TYPE_F16, false, false, scale128,
+                    q_data.data(), k_ref_f16.data(), v_ref_f16.data());
+
+                float max_err = 0.0f;
+                for (size_t i = 0; i < out_gpu.size(); ++i) {
+                    max_err = std::max(max_err, std::abs(out_gpu[i] - out_ref[i]));
+                }
+                float min_kv_head_diff = 1e9f;
+                for (int64_t b = 0; b < nb; ++b) {
+                    for (int64_t h0 = 0; h0 < nhkv; ++h0) {
+                        for (int64_t h1 = h0 + 1; h1 < nhkv; ++h1) {
+                            float dmax = 0.0f;
+                            for (int64_t d = 0; d < D128; ++d) {
+                                dmax = std::max(dmax, std::abs(out_gpu[(b * nhkv + h1) * D128 + d] - out_gpu[(b * nhkv + h0) * D128 + d]));
+                            }
+                            min_kv_head_diff = std::min(min_kv_head_diff, dmax);
+                        }
+                    }
+                }
+                if (!std::isfinite(max_err) || max_err > 1.5e-2f || min_kv_head_diff < 0.25f) {
+                    fprintf(stderr, "FAIL: case128_gqa1_head_indep type=%s nb=%lld max_err=%g min_kv_head_diff=%g\n",
+                            ggml_type_name(kv_t), (long long)nb, max_err, min_kv_head_diff);
+                    ggml_backend_free(backend_cpu);
+                    ggml_backend_free(backend);
+                    return 1;
+                }
+                printf("  [case128_gqa1_head_indep] (128,128) gqa=1 type=%-8s nb=%lld -> max_abs_err=%.6g min_kv_head_diff=%.6g (PASS)\n",
+                       ggml_type_name(kv_t), (long long)nb, max_err, min_kv_head_diff);
+            }
+        }
+        const ggml_cuda_fattn_kernel_counts gqa1_counts_after = ggml_backend_cuda_fattn_kernel_counts();
+        if (gqa1_counts_after.tile <= gqa1_counts_before.tile) {
+            fprintf(stderr, "FAIL: (128,128) gqa=1 op tests did not increment TILE counter (%ld -> %ld)\n",
+                    (long)gqa1_counts_before.tile, (long)gqa1_counts_after.tile);
+            ggml_backend_free(backend_cpu);
+            ggml_backend_free(backend);
+            return 1;
+        }
+        printf("[RESULT] CASE 128 (hd=128, gqa=1) OP ACCURACY + HEAD-INDEP PASSED (%d op cases + 6 head-indep, TILE calls +%ld).\n",
+               gqa1_op_cases, (long)(gqa1_counts_after.tile - gqa1_counts_before.tile));
+        ggml_backend_free(backend_cpu);
     }
 
     ggml_backend_free(backend);
