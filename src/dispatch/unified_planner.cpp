@@ -498,8 +498,17 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
     plan.model_total_mb    = plan.total_model_bytes / (1024ULL * 1024ULL);
 
     plan.n_ctx_eval = (req.n_ctx > 0) ? req.n_ctx : 4096;
+
+    // TEMPORARY qwen4exp auto-KV correctness guard (see docs/audit/CONFIDENCE_v4.9.md ### 8.18):
+    // qwen4exp's QSA indexer uses indexer_head_size=64 while turbo4 WHT padding pads <128 to 128
+    // (src/llama-kv-cache.cpp:236-262) and splits FA dispatch (vec=72, mma_f16=72 vs uniform
+    // mma_f16=192 on f16 KV), triggering fluent repetition degeneration in build_attn_qsa.
+    // AUTO-SELECTION ONLY: explicit -ctk turbo4 -ctv turbo4 outside --sandwich-auto stays testable.
+    // Scoped to desc.architecture == "qwen4exp" only (deepseek2 and glm4moe are coherent on turbo4).
+    const bool qwen4exp_turbo4_guard = (desc.architecture == "qwen4exp");
+    const ggml_type moe_plan_kv_type = qwen4exp_turbo4_guard ? GGML_TYPE_F16 : GGML_TYPE_TURBO4_0;
     const uint64_t kv_turbo4_bytes = desc.kv_budget_bytes(
-        static_cast<uint32_t>(plan.n_ctx_eval), GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0,
+        static_cast<uint32_t>(plan.n_ctx_eval), moe_plan_kv_type, moe_plan_kv_type,
         512, 1, 0, false, true, false, true);
     const int64_t kv_turbo4_mb = bytes_to_mib_ceil(kv_turbo4_bytes);
 
@@ -512,7 +521,11 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
     mem_key.n_ubatch = (dense_chunked_active && req.prefill_chunk_size > 0)
         ? req.prefill_chunk_size
         : ((req.n_ubatch > 0) ? req.n_ubatch : 512);
-    if (req.asym_kv_squeeze || (req.kv_is_turbo4_k && req.kv_is_turbo2_v)) {
+    if (qwen4exp_turbo4_guard) {
+        mem_key.kv_type_k    = "f16";
+        mem_key.kv_type_v    = "f16";
+        plan.kv_guard_reason = "f16 (qwen4exp turbo4 correctness guard — see ledger 8.18)";
+    } else if (req.asym_kv_squeeze || (req.kv_is_turbo4_k && req.kv_is_turbo2_v)) {
         mem_key.kv_type_k = "turbo4";
         mem_key.kv_type_v = "turbo2";
     } else if (req.sandwich_predict && plan.n_ctx_eval >= 48000) {
@@ -605,7 +618,7 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
         const int64_t compute_vmm_mb = base_budget.compute_load_mb + base_budget.compute_lazy_vmm_mb;
         const DriverVramProjection full_moe_proj = project_driver_vram_for_layers(
             desc, plan.total_model_bytes, static_cast<uint32_t>(plan.n_ctx_eval),
-            GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0, static_cast<int32_t>(total_blocks + 1), false, base_budget);
+            moe_plan_kv_type, moe_plan_kv_type, static_cast<int32_t>(total_blocks + 1), false, base_budget);
         const bool fits_in_vram = (safe_vram_cap_mb > 0 && plan.total_model_bytes > 0 &&
                                    full_moe_proj.total_driver_mb <= safe_vram_cap_mb);
 
@@ -705,7 +718,11 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
             plan.moe_prefetch_threads = 4;
         }
 
-        if (req.sandwich_predict && plan.n_ctx_eval >= 48000) {
+        if (qwen4exp_turbo4_guard) {
+            plan.no_kv_offload = false;
+            plan.kv_type_k     = "f16";
+            plan.kv_type_v     = "f16";
+        } else if (req.sandwich_predict && plan.n_ctx_eval >= 48000) {
             plan.no_kv_offload = true;
             plan.kv_type_k     = "turbo2";
             plan.kv_type_v     = "turbo2";
@@ -739,8 +756,8 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
         plan.moe_prefetch_threads = 0;
 
         bool route_kv_to_host = false;
-        std::string kv_t = "turbo4";
-        if (req.sandwich_predict) {
+        std::string kv_t = qwen4exp_turbo4_guard ? "f16" : "turbo4";
+        if (!qwen4exp_turbo4_guard && req.sandwich_predict) {
             if (plan.n_ctx_eval >= 48000) {
                 route_kv_to_host = true;
                 kv_t = "turbo2";
@@ -841,7 +858,7 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
         }
     }
 
-    if (req.asym_kv_squeeze || (req.kv_is_turbo4_k && req.kv_is_turbo2_v)) {
+    if (!qwen4exp_turbo4_guard && (req.asym_kv_squeeze || (req.kv_is_turbo4_k && req.kv_is_turbo2_v))) {
         plan.kv_type_k = "turbo4";
         plan.kv_type_v = "turbo2";
     }

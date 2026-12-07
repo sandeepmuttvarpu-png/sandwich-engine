@@ -157,6 +157,7 @@ struct TieringPlan {
     bool        no_kv_offload            = false;
     std::string kv_type_k                = "turbo4";
     std::string kv_type_v                = "turbo4";
+    std::string kv_guard_reason; // Non-empty when auto-dispatch overrides KV type for arch correctness
     bool        flash_attn               = true;
     bool        flash_attn_native_quants = false;
     bool        turboquant_varn          = false;
