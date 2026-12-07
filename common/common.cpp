@@ -1570,6 +1570,9 @@ void sandwich_auto_dispatch(common_params & params) {
             params.n_gpu_layers, params.cpuparams.n_threads,
             ggml_type_name(params.cache_type_k), ggml_type_name(params.cache_type_v),
             params.moe_warm_ram_mb);
+    if (!plan.kv_guard_reason.empty()) {
+        LOG_INF("   KV:                %s\n", plan.kv_guard_reason.c_str());
+    }
     if (params.flash_attn_native_quants) {
         LOG_INF("   FA Native Quants:  enabled (-fanq; FP16 KQ accum on sm_120 trades ~5e-3..1e-2 max_abs precision for quantized KV throughput; pass -nofanq for FP32)\n");
     } else {
@@ -1591,7 +1594,7 @@ void sandwich_auto_dispatch(common_params & params) {
     if (params.moe_warm_ram_mb > 0) {
         _cmd << " --moe-warm-ram-mb " << params.moe_warm_ram_mb;
     }
-    if (params.cache_type_k != GGML_TYPE_F16) {
+    if (params.cache_type_k != GGML_TYPE_F16 || !plan.kv_guard_reason.empty()) {
         _cmd << " -ctk " << ggml_type_name(params.cache_type_k)
              << " -ctv " << ggml_type_name(params.cache_type_v);
     }
