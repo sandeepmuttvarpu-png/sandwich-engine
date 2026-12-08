@@ -322,6 +322,13 @@ const llama_ubatch & llama_kv_cache_dsa_iswa_context::get_ubatch() const {
     return ubatches[i_next];
 }
 
+ggml_tensor * llama_kv_cache_dsa_iswa_context::get_turbo_innerq_scale_inv() const {
+    if (ctx_dsa) {
+        return ctx_dsa->get_turbo_innerq_scale_inv();
+    }
+    return ctx_swa ? ctx_swa->get_turbo_innerq_scale_inv() : nullptr;
+}
+
 const llama_kv_cache_dsa_context * llama_kv_cache_dsa_iswa_context::get_dsa() const {
     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
 
