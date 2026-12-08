@@ -177,6 +177,7 @@ static void usage(char ** argv) {
     LOG("  -v <N>                   Set log verbosity level\n");
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
+    LOG("  --turbo-wht-graph        Verify every TURBO* FLASH_ATTN_EXT node has a forward TURBO_WHT Q ancestor\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -1780,6 +1781,161 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
     return n_failed == 0 ? 0 : 1;
 }
 
+struct turbo_wht_graph_audit {
+    size_t n_turbo_fa_nodes = 0;
+    size_t n_missing_fwd_wht = 0;
+    std::string first_missing;
+};
+
+static bool is_turbo_kv_type(enum ggml_type t) {
+    return t == GGML_TYPE_TURBO2_0 || t == GGML_TYPE_TURBO3_0 || t == GGML_TYPE_TURBO4_0;
+}
+
+static bool has_forward_turbo_wht_q_ancestor(const struct ggml_tensor * t, int depth = 0) {
+    if (!t || depth > 16) {
+        return false;
+    }
+    if (t->op == GGML_OP_TURBO_WHT) {
+        int dir = -1;
+        std::memcpy(&dir, t->op_params, sizeof(int));
+        return dir == 0;
+    }
+    switch (t->op) {
+        case GGML_OP_NONE:
+        case GGML_OP_VIEW:
+        case GGML_OP_RESHAPE:
+        case GGML_OP_PERMUTE:
+        case GGML_OP_TRANSPOSE:
+        case GGML_OP_CONT:
+            return has_forward_turbo_wht_q_ancestor(t->src[0], depth + 1);
+        default:
+            return false;
+    }
+}
+
+static bool turbo_wht_graph_cb(struct ggml_tensor * t, bool ask, void * user_data) {
+    if (!ask || t == nullptr) {
+        return true;
+    }
+    auto * audit = static_cast<turbo_wht_graph_audit *>(user_data);
+    if (t->op == GGML_OP_FLASH_ATTN_EXT && t->src[1] != nullptr && is_turbo_kv_type(t->src[1]->type)) {
+        audit->n_turbo_fa_nodes++;
+        if (!has_forward_turbo_wht_q_ancestor(t->src[0])) {
+            audit->n_missing_fwd_wht++;
+            if (audit->first_missing.empty()) {
+                audit->first_missing = ggml_get_name(t);
+            }
+        }
+    }
+    return false;
+}
+
+static int test_turbo_wht_graph(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity) {
+    struct user_data_t {
+        struct {
+            ggml_log_callback callback;
+            void * user_data;
+        } log_old;
+
+        int verbosity;
+
+        user_data_t(int verbosity) : verbosity(verbosity) {
+            llama_log_get(&log_old.callback, &log_old.user_data);
+        }
+    };
+    user_data_t ud(verbosity);
+
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const user_data_t * ud = (const user_data_t *) user_data;
+        int level_verbosity = common_log_get_verbosity(level);
+        if (level_verbosity <= ud->verbosity) {
+            ud->log_old.callback(level, text, ud->log_old.user_data);
+        }
+    }, &ud);
+
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (cpu_dev == nullptr) {
+        LOG_ERR("%s: CPU backend device not found\n", __func__);
+        llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+        return 1;
+    }
+
+    struct target_arch {
+        llm_arch arch;
+        bool     moe;
+        const char * label;
+    };
+    const std::vector<target_arch> targets = {
+        { LLM_ARCH_LLAMA,      false, "standard KV" },
+        { LLM_ARCH_DEEPSEEK2,  true,  "MLA" },
+        { LLM_ARCH_GEMMA4,     false, "ISWA" },
+        { LLM_ARCH_QWEN4EXP,   true,  "QSA" },
+        { LLM_ARCH_DEEPSEEK32, true,  "k_dsa" },
+        { LLM_ARCH_GLM5_NEXT,  true,  "glm5-next" },
+        { LLM_ARCH_KIMI_K31,   true,  "kimi-k31" },
+    };
+
+    size_t n_tests  = 0;
+    size_t n_failed = 0;
+    size_t n_total_fa_nodes = 0;
+
+    for (const auto & target : targets) {
+        if (!arch_matches(arch_filter, target.arch)) {
+            continue;
+        }
+        n_tests++;
+        const char * aname = llama_arch_name(target.arch);
+
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(target.arch, target.moe);
+        llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, { cpu_dev });
+
+        llama_context_params ctx_params = llama_context_default_params();
+        ctx_params.n_ctx           = 0;
+        ctx_params.n_batch         = 64;
+        ctx_params.n_ubatch        = 64;
+        ctx_params.n_threads       = 2;
+        ctx_params.n_threads_batch = 2;
+        ctx_params.type_k          = GGML_TYPE_TURBO4_0;
+        ctx_params.type_v          = GGML_TYPE_TURBO4_0;
+        ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+
+        turbo_wht_graph_audit audit;
+        ctx_params.cb_eval           = turbo_wht_graph_cb;
+        ctx_params.cb_eval_user_data = &audit;
+
+        ud.verbosity = LOG_LEVEL_OUTPUT;
+        llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+        ud.verbosity = verbosity;
+        if (!lctx) {
+            LOG("FAIL [%s (%s)]: failed to create context with TURBO4_0 KV\n", aname, target.label);
+            n_failed++;
+            continue;
+        }
+
+        const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+        const auto tokens = get_tokens(4, n_vocab, seed);
+        (void) get_logits(model.get(), lctx.get(), tokens, false);
+
+        if (audit.n_turbo_fa_nodes == 0 || audit.n_missing_fwd_wht > 0) {
+            LOG("FAIL [%s (%s)]: turbo_fa_nodes=%zu, missing_fwd_wht=%zu (%s)\n",
+                    aname, target.label, audit.n_turbo_fa_nodes, audit.n_missing_fwd_wht, audit.first_missing.c_str());
+            n_failed++;
+        } else {
+            n_total_fa_nodes += audit.n_turbo_fa_nodes;
+            LOG("PASS [%s (%s)]: %zu TURBO* FLASH_ATTN_EXT node(s), 0 missing forward TURBO_WHT Q ancestor\n",
+                    aname, target.label, audit.n_turbo_fa_nodes);
+        }
+    }
+
+    if (n_tests > 0 && n_failed == 0) {
+        LOG("Summary: verified %zu TURBO* FLASH_ATTN_EXT node(s) across %zu architecture(s), 0 missing forward TURBO_WHT\n",
+                n_total_fa_nodes, n_tests);
+    }
+
+    llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+    return (n_tests > 0 && n_failed == 0) ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -1794,6 +1950,7 @@ int main(int argc, char ** argv) {
     std::string out;
     const char * target_backend = nullptr;
     bool kv_shift = false;
+    bool turbo_wht_graph = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -1863,6 +2020,8 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--kv-shift") == 0) {
             kv_shift = true;
+        } else if (strcmp(argv[i], "--turbo-wht-graph") == 0) {
+            turbo_wht_graph = true;
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -1883,6 +2042,9 @@ int main(int argc, char ** argv) {
         }
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
+        }
+        if (turbo_wht_graph) {
+            return test_turbo_wht_graph(arch_filter, seed, stdev, verbosity);
         }
         return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
     } catch (const std::exception & err) {
