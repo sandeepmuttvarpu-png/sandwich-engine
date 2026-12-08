@@ -2029,6 +2029,13 @@ const llama_ubatch & llama_kv_cache_dsv4_raw_context::get_ubatch() const {
     return ubatches[i_next];
 }
 
+ggml_tensor * llama_kv_cache_dsv4_raw_context::get_turbo_innerq_scale_inv() const {
+    if (ctx_base_mem) {
+        return ctx_base_mem->get_turbo_innerq_scale_inv();
+    }
+    return ctx_swa_mem ? ctx_swa_mem->get_turbo_innerq_scale_inv() : nullptr;
+}
+
 uint32_t llama_kv_cache_dsv4_raw_context::get_n_kv() const {
     return n_kv;
 }
@@ -2302,6 +2309,10 @@ const llama_ubatch & llama_kv_cache_dsv4_context::get_ubatch() const {
     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
 
     return ubatches[i_next];
+}
+
+ggml_tensor * llama_kv_cache_dsv4_context::get_turbo_innerq_scale_inv() const {
+    return ctx_raw ? ctx_raw->get_turbo_innerq_scale_inv() : nullptr;
 }
 
 const llama_kv_cache_dsv4_raw_context * llama_kv_cache_dsv4_context::get_raw() const {
