@@ -351,6 +351,7 @@ llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MO
 set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
 
 llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
+target_link_libraries(test-arg-parser PRIVATE cpp-httplib)
 llama_build_and_test(test-sandwich-peer.cpp)
 llama_build_and_test(test-sandwich-dispatch.cpp)
 target_link_libraries(test-sandwich-dispatch PRIVATE sandwich-dispatch)

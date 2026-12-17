@@ -1,12 +1,14 @@
 #include "arg.h"
 #include "common.h"
 #include "download.h"
+#include "http.h"
 #include "llama.h"
 #include "speculative.h"
 
 #include <cmath>
 #include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 #include <sstream>
 #include <unordered_set>
@@ -450,9 +452,34 @@ static void test(void) {
     assert(params.cpuparams.n_threads == 1010);
 #endif // _WIN32
 
-    printf("test-arg-parser: test download functions\n\n");
-    const char * GOOD_URL = "http://ggml.ai/";
-    const char * BAD_URL  = "http://ggml.ai/404";
+    printf("test-arg-parser: test download functions (hermetic loopback)\n\n");
+    httplib::Server server;
+    server.Get("/", [](const httplib::Request &, httplib::Response & res) {
+        res.set_content("<!doctype html><html><title>llama.cpp</title></html>", "text/html");
+    });
+    server.Get("/404", [](const httplib::Request &, httplib::Response & res) {
+        res.status = 404;
+        res.set_content("not found", "text/plain");
+    });
+    const int port = server.bind_to_any_port("127.0.0.1");
+    assert(port > 0);
+    std::thread server_thread([&server] { server.listen_after_bind(); });
+    struct server_guard {
+        httplib::Server & s;
+        std::thread & t;
+        ~server_guard() {
+            s.stop();
+            if (t.joinable()) {
+                t.join();
+            }
+        }
+    } guard{server, server_thread};
+    server.wait_until_ready();
+
+    const std::string good_url = "http://127.0.0.1:" + std::to_string(port) + "/";
+    const std::string bad_url  = "http://127.0.0.1:" + std::to_string(port) + "/404";
+    const char * GOOD_URL = good_url.c_str();
+    const char * BAD_URL  = bad_url.c_str();
 
     {
         printf("test-arg-parser: test good URL\n\n");
