@@ -3376,6 +3376,138 @@ static void test_kv_budget_matches_final_types() {
     fs::remove_all(tmp_dir, ec);
 }
 
+static void test_lazy_table_role_and_gpu_projection_invariance() {
+    namespace fs = std::filesystem;
+    printf("Testing sparse lazy lookup table role exclusion & GPU-projection invariance...\n");
+
+    const fs::path tmp_dir = fs::temp_directory_path() / ("sandwich_lazy_role_" + std::to_string(static_cast<int>(getpid())));
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir);
+
+    auto make_synth_qwen4_with_lazy = [&](const char * name, int64_t lazy_rows, ggml_type lazy_type) -> fs::path {
+        std::unique_ptr<struct gguf_context, decltype(&gguf_free)> g(gguf_init_empty(), &gguf_free);
+        std::unique_ptr<struct ggml_context, decltype(&ggml_free)> gc(
+            ggml_init({ 1024ULL * 1024ULL, nullptr, true }), &ggml_free);
+
+        gguf_set_val_str(g.get(), "general.architecture", "qwen4exp");
+        gguf_set_val_u32(g.get(), "qwen4exp.block_count", 12);
+        gguf_set_val_u32(g.get(), "qwen4exp.context_length", 131072);
+        gguf_set_val_u32(g.get(), "qwen4exp.embedding_length", 2048);
+        gguf_set_val_u32(g.get(), "qwen4exp.expert_count", 256);
+        gguf_set_val_u32(g.get(), "qwen4exp.expert_used_count", 8);
+        gguf_set_val_u32(g.get(), "qwen4exp.expert_feed_forward_length", 1024);
+        gguf_set_val_u32(g.get(), "qwen4exp.attention.head_count", 4);
+        gguf_set_val_u32(g.get(), "qwen4exp.attention.head_count_kv", 2);
+        gguf_set_val_u32(g.get(), "qwen4exp.attention.key_length", 128);
+        gguf_set_val_u32(g.get(), "qwen4exp.attention.value_length", 128);
+        gguf_set_val_u32(g.get(), "qwen4exp.full_attention_interval", 4);
+        gguf_set_val_u32(g.get(), "qwen4exp.ssm.conv_kernel", 4);
+        gguf_set_val_u32(g.get(), "qwen4exp.ssm.state_size", 64);
+        gguf_set_val_u32(g.get(), "qwen4exp.ssm.group_count", 2);
+        gguf_set_val_u32(g.get(), "qwen4exp.ssm.time_step_rank", 4);
+        gguf_set_val_u32(g.get(), "qwen4exp.ssm.inner_size", 2048);
+        const uint32_t ratios[12] = { 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4 };
+        gguf_set_arr_data(g.get(), "qwen4exp.attention.compress_ratios", GGUF_TYPE_UINT32, ratios, 12);
+        const uint8_t recr[12] = { 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0 };
+        gguf_set_arr_data(g.get(), "qwen4exp.attention.recurrent_layers", GGUF_TYPE_BOOL, recr, 12);
+        gguf_set_val_str(g.get(), "tokenizer.ggml.model", "gpt2");
+        const char * toks[2] = { "<unk>", "<s>" };
+        gguf_set_arr_str(g.get(), "tokenizer.ggml.tokens", toks, 2);
+
+        auto add_meta_tensor = [&](const std::string & tname, ggml_type ttype, std::initializer_list<int64_t> ne) {
+            std::vector<int64_t> dims(ne);
+            struct ggml_tensor * t = ggml_new_tensor(gc.get(), ttype, static_cast<int>(dims.size()), dims.data());
+            ggml_set_name(t, tname.c_str());
+            gguf_add_tensor(g.get(), t);
+        };
+
+        add_meta_tensor("token_embd.weight", GGML_TYPE_BF16, {2048, 2});
+        add_meta_tensor("output.weight", GGML_TYPE_Q6_K, {2048, 2});
+        if (lazy_rows > 0) {
+            add_meta_tensor("per_layer_token_embd.weight", lazy_type, {128, lazy_rows});
+        }
+        for (int il = 0; il < 12; ++il) {
+            const std::string b = "blk." + std::to_string(il) + ".";
+            if ((il + 1) % 4 != 0) {
+                add_meta_tensor(b + "ssm_conv1d.weight", GGML_TYPE_F32, {4, 512});
+                add_meta_tensor(b + "ssm_out.weight", GGML_TYPE_Q4_K, {2048, 2048});
+            } else {
+                add_meta_tensor(b + "attn_q.weight", GGML_TYPE_Q4_K, {2048, 512});
+                add_meta_tensor(b + "attn_k.weight", GGML_TYPE_Q4_K, {2048, 256});
+                add_meta_tensor(b + "attn_v.weight", GGML_TYPE_Q4_K, {2048, 256});
+                add_meta_tensor(b + "attn_output.weight", GGML_TYPE_Q4_K, {512, 2048});
+            }
+            add_meta_tensor(b + "ffn_gate_inp.weight", GGML_TYPE_F32, {2048, 256});
+            add_meta_tensor(b + "ffn_gate_exps.weight", GGML_TYPE_Q4_K, {2048, 1024, 256});
+            add_meta_tensor(b + "ffn_up_exps.weight", GGML_TYPE_Q4_K, {2048, 1024, 256});
+            add_meta_tensor(b + "ffn_down_exps.weight", GGML_TYPE_Q4_K, {1024, 2048, 256});
+        }
+
+        const fs::path p = tmp_dir / name;
+        SANDWICH_TEST_CHECK(gguf_write_to_file(g.get(), p.c_str(), true));
+        return p;
+    };
+
+    const fs::path p_base = make_synth_qwen4_with_lazy("qwen4_no_lazy.gguf", 0, GGML_TYPE_BF16);
+    const int64_t rows_10g = (10LL * 1024LL * 1024LL * 1024LL) / 256LL; // 41,943,040 rows * 256 B = 10 GiB
+    const int64_t rows_40g = (40LL * 1024LL * 1024LL * 1024LL) / 256LL; // 167,772,160 rows * 256 B = 40 GiB
+
+    const fs::path p_10g = make_synth_qwen4_with_lazy("qwen4_10g_lazy.gguf", rows_10g, GGML_TYPE_BF16);
+    const fs::path p_40g = make_synth_qwen4_with_lazy("qwen4_40g_lazy.gguf", rows_40g, GGML_TYPE_BF16);
+    // Simulate realistic 12 GiB sparse shard size (> 600 MiB backbone floor) + 10/40 GiB lazy table
+    const uint64_t backbone_file_bytes = 12ULL * 1024ULL * 1024ULL * 1024ULL;
+    fs::resize_file(p_base, backbone_file_bytes);
+    fs::resize_file(p_10g,  backbone_file_bytes + 10ULL * 1024ULL * 1024ULL * 1024ULL);
+    fs::resize_file(p_40g,  backbone_file_bytes + 40ULL * 1024ULL * 1024ULL * 1024ULL);
+
+    const auto d0   = sandwich::dispatch::ModelCapabilityDescriptor::from_gguf(p_base.string());
+    const auto d10  = sandwich::dispatch::ModelCapabilityDescriptor::from_gguf(p_10g.string());
+    const auto d40  = sandwich::dispatch::ModelCapabilityDescriptor::from_gguf(p_40g.string());
+
+    SANDWICH_TEST_CHECK(d0.valid && d10.valid && d40.valid);
+    SANDWICH_TEST_CHECK(d0.total_lazy_table_bytes == 0 && d0.quant.lazy_lookup_tables == "UNKNOWN");
+    SANDWICH_TEST_CHECK(d10.total_lazy_table_bytes == 10ULL * 1024ULL * 1024ULL * 1024ULL);
+    SANDWICH_TEST_CHECK(d40.total_lazy_table_bytes == 40ULL * 1024ULL * 1024ULL * 1024ULL);
+    SANDWICH_TEST_CHECK(d10.quant.lazy_lookup_tables == "BF16" && d40.quant.lazy_lookup_tables == "BF16");
+    SANDWICH_TEST_CHECK(d10.total_global_weight_bytes == d0.total_global_weight_bytes);
+    SANDWICH_TEST_CHECK(d40.total_global_weight_bytes == d0.total_global_weight_bytes);
+
+    auto run_plan = [](const fs::path & p, uint64_t avail_ram_mb) {
+        sandwich::dispatch::DispatchRequest req;
+        req.model.path              = p.string();
+        req.n_ctx                   = 4096;
+        req.moe_3tier               = true;
+        req.moe_warm_ram_mb         = 14336;
+        req.explicit_non_model_spec = true;
+        req.override_total_vram_mb  = 7767;
+        req.override_free_vram_mb   = 7674;
+        req.override_avail_ram_mb   = (int64_t) avail_ram_mb;
+        return sandwich::dispatch::plan_auto_dispatch(req);
+    };
+
+    const auto pl0  = run_plan(p_base, 16436);
+    const auto pl10 = run_plan(p_10g,  16436);
+    const auto pl40 = run_plan(p_40g,  16436);
+
+    // GPU VRAM projections MUST be invariant to sparse lazy table size
+    SANDWICH_TEST_CHECK(pl10.projected_weights_vram_mb == pl0.projected_weights_vram_mb);
+    SANDWICH_TEST_CHECK(pl40.projected_weights_vram_mb == pl0.projected_weights_vram_mb);
+    SANDWICH_TEST_CHECK(pl10.projected_driver_vram_mb  == pl0.projected_driver_vram_mb);
+    SANDWICH_TEST_CHECK(pl40.projected_driver_vram_mb  == pl0.projected_driver_vram_mb);
+
+    // Host reserve scaling & NO-GO checks
+    SANDWICH_TEST_CHECK(pl0.host_ram_feasible  && pl0.moe_warm_ram_mb  == 14336);
+    SANDWICH_TEST_CHECK(pl10.host_ram_feasible && pl10.moe_warm_ram_mb == 9268); // 16436 - (2048 + 5120)
+    SANDWICH_TEST_CHECK(!pl40.host_ram_feasible && pl40.moe_warm_ram_mb == 0);    // 40 GiB NO-GO on 16.05 GiB avail
+
+    printf("  [PASS] lazy-role invariant: weights_vram=%lld MiB convB=%lld MiB across {0, 10, 40} GiB; host_warm_mb={%d GO, %d GO, %d NO-GO}\n",
+           (long long) pl0.projected_weights_vram_mb, (long long) pl0.projected_driver_vram_mb,
+           pl0.moe_warm_ram_mb, pl10.moe_warm_ram_mb, pl40.moe_warm_ram_mb);
+
+    fs::remove_all(tmp_dir, ec);
+}
+
 int main() {
     printf("=== Running sandwich.cpp Dispatch Subsystem Unit Tests ===\n");
     test_ram_estimator();
@@ -3408,6 +3540,7 @@ int main() {
     test_qwen4exp_auto_kv_guard_narrow_scope();
     test_synthetic_architecture_structural_coverage();
     test_kv_budget_matches_final_types();
+    test_lazy_table_role_and_gpu_projection_invariance();
     printf("=== All Sandwich Dispatch Tests Passed Successfully! ===\n");
     return 0;
 }
