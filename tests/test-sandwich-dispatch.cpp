@@ -3385,7 +3385,7 @@ static void test_lazy_table_role_and_gpu_projection_invariance() {
     fs::remove_all(tmp_dir, ec);
     fs::create_directories(tmp_dir);
 
-    auto make_synth_qwen4_with_lazy = [&](const char * name, int64_t lazy_rows, ggml_type lazy_type) -> fs::path {
+    auto make_synth_qwen4_with_lazy = [&](const char * name, int64_t lazy_rows, ggml_type lazy_type, uint32_t head_count_kv = 2) -> fs::path {
         std::unique_ptr<struct gguf_context, decltype(&gguf_free)> g(gguf_init_empty(), &gguf_free);
         std::unique_ptr<struct ggml_context, decltype(&ggml_free)> gc(
             ggml_init({ 1024ULL * 1024ULL, nullptr, true }), &ggml_free);
@@ -3397,8 +3397,8 @@ static void test_lazy_table_role_and_gpu_projection_invariance() {
         gguf_set_val_u32(g.get(), "qwen4exp.expert_count", 256);
         gguf_set_val_u32(g.get(), "qwen4exp.expert_used_count", 8);
         gguf_set_val_u32(g.get(), "qwen4exp.expert_feed_forward_length", 1024);
-        gguf_set_val_u32(g.get(), "qwen4exp.attention.head_count", 4);
-        gguf_set_val_u32(g.get(), "qwen4exp.attention.head_count_kv", 2);
+        gguf_set_val_u32(g.get(), "qwen4exp.attention.head_count", 32);
+        gguf_set_val_u32(g.get(), "qwen4exp.attention.head_count_kv", head_count_kv);
         gguf_set_val_u32(g.get(), "qwen4exp.attention.key_length", 128);
         gguf_set_val_u32(g.get(), "qwen4exp.attention.value_length", 128);
         gguf_set_val_u32(g.get(), "qwen4exp.full_attention_interval", 4);
@@ -3451,32 +3451,40 @@ static void test_lazy_table_role_and_gpu_projection_invariance() {
 
     const fs::path p_base = make_synth_qwen4_with_lazy("qwen4_no_lazy.gguf", 0, GGML_TYPE_BF16);
     const int64_t rows_10g = (10LL * 1024LL * 1024LL * 1024LL) / 256LL; // 41,943,040 rows * 256 B = 10 GiB
+    const int64_t rows_q8  = 160003584LL; // 160,003,584 * 136 B/row (Q8_0 [128]) = 21,760,487,424 B (~20.27 GiB)
     const int64_t rows_40g = (40LL * 1024LL * 1024LL * 1024LL) / 256LL; // 167,772,160 rows * 256 B = 40 GiB
 
-    const fs::path p_10g = make_synth_qwen4_with_lazy("qwen4_10g_lazy.gguf", rows_10g, GGML_TYPE_BF16);
-    const fs::path p_40g = make_synth_qwen4_with_lazy("qwen4_40g_lazy.gguf", rows_40g, GGML_TYPE_BF16);
-    // Simulate realistic 12 GiB sparse shard size (> 600 MiB backbone floor) + 10/40 GiB lazy table
-    const uint64_t backbone_file_bytes = 12ULL * 1024ULL * 1024ULL * 1024ULL;
+    const fs::path p_10g   = make_synth_qwen4_with_lazy("qwen4_10g_lazy.gguf", rows_10g, GGML_TYPE_BF16);
+    const fs::path p_q8    = make_synth_qwen4_with_lazy("qwen4_20g_q8.gguf",   rows_q8,  GGML_TYPE_Q8_0);
+    const fs::path p_40g   = make_synth_qwen4_with_lazy("qwen4_40g_lazy.gguf", rows_40g, GGML_TYPE_BF16);
+    const fs::path p_kvhi  = make_synth_qwen4_with_lazy("qwen4_kv_heavy.gguf", 0,        GGML_TYPE_BF16, 32);
+    // Simulate realistic Qwen4 Shard 1 size (15,537,914,144 B = 14,818 MiB) + 10 / 20.27 / 40 GiB lazy table
+    const uint64_t backbone_file_bytes = 15537914144ULL;
     fs::resize_file(p_base, backbone_file_bytes);
     fs::resize_file(p_10g,  backbone_file_bytes + 10ULL * 1024ULL * 1024ULL * 1024ULL);
+    fs::resize_file(p_q8,   backbone_file_bytes + 21760487424ULL);
     fs::resize_file(p_40g,  backbone_file_bytes + 40ULL * 1024ULL * 1024ULL * 1024ULL);
+    fs::resize_file(p_kvhi, backbone_file_bytes);
 
     const auto d0   = sandwich::dispatch::ModelCapabilityDescriptor::from_gguf(p_base.string());
     const auto d10  = sandwich::dispatch::ModelCapabilityDescriptor::from_gguf(p_10g.string());
+    const auto dq8  = sandwich::dispatch::ModelCapabilityDescriptor::from_gguf(p_q8.string());
     const auto d40  = sandwich::dispatch::ModelCapabilityDescriptor::from_gguf(p_40g.string());
 
-    SANDWICH_TEST_CHECK(d0.valid && d10.valid && d40.valid);
+    SANDWICH_TEST_CHECK(d0.valid && d10.valid && dq8.valid && d40.valid);
     SANDWICH_TEST_CHECK(d0.total_lazy_table_bytes == 0 && d0.quant.lazy_lookup_tables == "UNKNOWN");
     SANDWICH_TEST_CHECK(d10.total_lazy_table_bytes == 10ULL * 1024ULL * 1024ULL * 1024ULL);
+    SANDWICH_TEST_CHECK(dq8.total_lazy_table_bytes == 21760487424ULL);
     SANDWICH_TEST_CHECK(d40.total_lazy_table_bytes == 40ULL * 1024ULL * 1024ULL * 1024ULL);
-    SANDWICH_TEST_CHECK(d10.quant.lazy_lookup_tables == "BF16" && d40.quant.lazy_lookup_tables == "BF16");
+    SANDWICH_TEST_CHECK(d10.quant.lazy_lookup_tables == "BF16" && dq8.quant.lazy_lookup_tables == "Q8_0" && d40.quant.lazy_lookup_tables == "BF16");
     SANDWICH_TEST_CHECK(d10.total_global_weight_bytes == d0.total_global_weight_bytes);
+    SANDWICH_TEST_CHECK(dq8.total_global_weight_bytes == d0.total_global_weight_bytes);
     SANDWICH_TEST_CHECK(d40.total_global_weight_bytes == d0.total_global_weight_bytes);
 
-    auto run_plan = [](const fs::path & p, uint64_t avail_ram_mb) {
+    auto run_plan = [](const fs::path & p, uint64_t avail_ram_mb, int32_t n_ctx = 4096) {
         sandwich::dispatch::DispatchRequest req;
         req.model.path              = p.string();
-        req.n_ctx                   = 4096;
+        req.n_ctx                   = n_ctx;
         req.moe_3tier               = true;
         req.moe_warm_ram_mb         = 14336;
         req.explicit_non_model_spec = true;
@@ -3488,22 +3496,36 @@ static void test_lazy_table_role_and_gpu_projection_invariance() {
 
     const auto pl0  = run_plan(p_base, 16436);
     const auto pl10 = run_plan(p_10g,  16436);
+    const auto plq8 = run_plan(p_q8,   16436);
     const auto pl40 = run_plan(p_40g,  16436);
+    // Genuinely infeasible resident requirement: 1M ctx with head_count_kv=32 (no_kv_offload=true -> host KV > MemAvailable)
+    const auto pl_nogo = run_plan(p_kvhi, 16436, 1048576);
+    // Also infeasible on low-RAM host (< 2 GiB OS reserve + 2 GiB viable pool floor)
+    const auto pl_lowram = run_plan(p_base, 3500);
 
     // GPU VRAM projections MUST be invariant to sparse lazy table size
     SANDWICH_TEST_CHECK(pl10.projected_weights_vram_mb == pl0.projected_weights_vram_mb);
+    SANDWICH_TEST_CHECK(plq8.projected_weights_vram_mb == pl0.projected_weights_vram_mb);
     SANDWICH_TEST_CHECK(pl40.projected_weights_vram_mb == pl0.projected_weights_vram_mb);
     SANDWICH_TEST_CHECK(pl10.projected_driver_vram_mb  == pl0.projected_driver_vram_mb);
+    SANDWICH_TEST_CHECK(plq8.projected_driver_vram_mb  == pl0.projected_driver_vram_mb);
     SANDWICH_TEST_CHECK(pl40.projected_driver_vram_mb  == pl0.projected_driver_vram_mb);
 
-    // Host reserve scaling & NO-GO checks
-    SANDWICH_TEST_CHECK(pl0.host_ram_feasible  && pl0.moe_warm_ram_mb  == 14336);
-    SANDWICH_TEST_CHECK(pl10.host_ram_feasible && pl10.moe_warm_ram_mb == 9268); // 16436 - (2048 + 5120)
-    SANDWICH_TEST_CHECK(!pl40.host_ram_feasible && pl40.moe_warm_ram_mb == 0);    // 40 GiB NO-GO on 16.05 GiB avail
+    // Demand-paged lazy tables remain GO (20.27 GiB on 16.05 GiB avail -> GO with 6,196 MiB pool + WARN);
+    // NO-GO triggers ONLY when resident set (reserve + floor + host KV/weights) exceeds MemAvailable.
+    SANDWICH_TEST_CHECK(pl0.host_ram_feasible  && !pl0.host_ram_thrashing_warning  && pl0.moe_warm_ram_mb  == 14336);
+    SANDWICH_TEST_CHECK(pl10.host_ram_feasible &&  pl10.host_ram_thrashing_warning && pl10.moe_warm_ram_mb == 9268);
+    SANDWICH_TEST_CHECK(plq8.host_ram_feasible &&  plq8.host_ram_thrashing_warning && plq8.moe_warm_ram_mb == 6196);
+    SANDWICH_TEST_CHECK(!plq8.host_ram_warning.empty());
+    SANDWICH_TEST_CHECK(pl40.host_ram_feasible &&  pl40.host_ram_thrashing_warning && pl40.moe_warm_ram_mb == 6196);
+    SANDWICH_TEST_CHECK(!pl_nogo.host_ram_feasible && pl_nogo.moe_warm_ram_mb == 0);
+    SANDWICH_TEST_CHECK(!pl_lowram.host_ram_feasible && pl_lowram.moe_warm_ram_mb == 0);
 
-    printf("  [PASS] lazy-role invariant: weights_vram=%lld MiB convB=%lld MiB across {0, 10, 40} GiB; host_warm_mb={%d GO, %d GO, %d NO-GO}\n",
+    printf("  [PASS] lazy-role invariant: weights_vram=%lld MiB convB=%lld MiB across {0, 10, 20.27, 40} GiB; host_warm_mb={%d GO, %d GO+WARN, %d GO+WARN, %d GO+WARN, %d NO-GO resident-kv, %d NO-GO low-ram}\n",
            (long long) pl0.projected_weights_vram_mb, (long long) pl0.projected_driver_vram_mb,
-           pl0.moe_warm_ram_mb, pl10.moe_warm_ram_mb, pl40.moe_warm_ram_mb);
+           pl0.moe_warm_ram_mb, pl10.moe_warm_ram_mb, plq8.moe_warm_ram_mb, pl40.moe_warm_ram_mb, pl_nogo.moe_warm_ram_mb, pl_lowram.moe_warm_ram_mb);
+    printf("  [INFO] 20.27 GiB lazy plan warning: %s\n", plq8.host_ram_warning.c_str());
+    printf("  [INFO] resident-kv NO-GO reason: %s\n", pl_nogo.host_ram_reason.c_str());
 
     fs::remove_all(tmp_dir, ec);
 }
