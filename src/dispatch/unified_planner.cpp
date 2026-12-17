@@ -690,15 +690,31 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
                 std::fclose(fmem);
             }
             if (avail_ram_mb > 0 && plan.moe_warm_ram_mb > 0) {
+                const uint64_t host_kv_recr_mb = kv_policy.long_ctx_host_placement ? (uint64_t) kv_planned_mb : 0ULL;
+                const int64_t  non_expert_blk_mb = bytes_to_mib_ceil(desc.total_non_expert_layer_bytes(true));
+                const int64_t  avail_trunk_vram_mb = std::max<int64_t>(0, safe_vram_cap_mb - kv_planned_mb - compute_vmm_mb - base_budget.driver_overhead_mb);
+                const uint64_t trunk_overflow_mb = (non_expert_blk_mb > avail_trunk_vram_mb)
+                    ? (uint64_t) (non_expert_blk_mb - avail_trunk_vram_mb)
+                    : 0ULL;
+                const uint64_t resident_extra_mb = host_kv_recr_mb + trunk_overflow_mb;
+
                 const HostBudgetEvaluation host_eval = evaluate_host_ram_budget(
-                    (uint64_t) plan.moe_warm_ram_mb, avail_ram_mb, plan.projected_lazy_table_mb);
-                plan.host_ram_feasible = host_eval.feasible;
-                plan.moe_warm_ram_mb   = (int32_t) host_eval.effective_cap_mb;
+                    (uint64_t) plan.moe_warm_ram_mb, avail_ram_mb, plan.projected_lazy_table_mb, resident_extra_mb);
+                plan.host_ram_feasible          = host_eval.feasible;
+                plan.host_ram_thrashing_warning = host_eval.thrashing_warning;
+                plan.moe_warm_ram_mb            = (int32_t) host_eval.effective_cap_mb;
                 if (!host_eval.feasible) {
-                    plan.host_ram_reason = "NO-GO: sparse lazy table (" +
-                        std::to_string(plan.projected_lazy_table_mb) + " MiB) + viable warm pool exceeds MemAvailable (" +
+                    plan.host_ram_reason = "NO-GO: resident host requirement (" +
+                        std::to_string(host_eval.min_resident_mb) + " MiB: reserve + viable pool + host KV/weights) exceeds MemAvailable (" +
                         std::to_string(avail_ram_mb) + " MiB)";
                     LOG_WRN("🥪 [Sandwich Auto-Dispatch] %s\n", plan.host_ram_reason.c_str());
+                } else if (host_eval.thrashing_warning) {
+                    plan.host_ram_warning = "WARN: sparse lazy table (" +
+                        std::to_string(plan.projected_lazy_table_mb) + " MiB) exceeds post-pool OS page cache (" +
+                        std::to_string(host_eval.page_cache_mb) + " MiB); Tier-2 pool reduced to " +
+                        std::to_string(host_eval.effective_cap_mb) + " MiB (reserve " +
+                        std::to_string(host_eval.total_reserve_mb) + " MiB) — expect NVMe demand-paging thrashing (GO)";
+                    LOG_WRN("🥪 [Sandwich Auto-Dispatch] %s\n", plan.host_ram_warning.c_str());
                 }
             }
 #endif

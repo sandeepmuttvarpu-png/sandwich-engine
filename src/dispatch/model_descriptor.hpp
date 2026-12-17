@@ -146,6 +146,7 @@ struct ModelCapabilityDescriptor {
     uint32_t count_ffn_layers(LayerFfnKind kind, bool include_nextn = false) const noexcept;
     uint32_t effective_kv_window() const noexcept;
     uint64_t total_expert_bytes(bool include_nextn = false) const noexcept;
+    uint64_t total_non_expert_layer_bytes(bool include_nextn = true) const noexcept;
     uint64_t active_expert_bytes_per_token(bool include_nextn = false) const noexcept;
     uint64_t max_layer_weight_bytes() const noexcept;
     uint64_t gpu_eligible_model_bytes() const noexcept;

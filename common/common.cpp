@@ -1576,6 +1576,9 @@ void sandwich_auto_dispatch(common_params & params) {
     if (!plan.host_ram_reason.empty()) {
         LOG_INF("   Host RAM:          %s\n", plan.host_ram_reason.c_str());
     }
+    if (!plan.host_ram_warning.empty()) {
+        LOG_WRN("   Host RAM Warn:     %s\n", plan.host_ram_warning.c_str());
+    }
     if (params.flash_attn_native_quants) {
         LOG_INF("   FA Native Quants:  enabled (-fanq; FP16 KQ accum on sm_120 trades ~5e-3..1e-2 max_abs precision for quantized KV throughput; pass -nofanq for FP32)\n");
     } else {

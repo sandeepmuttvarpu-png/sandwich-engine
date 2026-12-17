@@ -39,44 +39,60 @@ constexpr uint64_t HOST_RAM_MAX_LAZY_EXTRA_RESERVE_MB = 8192; // Cap extra page-
 constexpr uint64_t MIN_VIABLE_WARM_POOL_MB            = 2048; // Minimum viable Tier-2 warm pool floor (when feasible)
 
 struct HostBudgetEvaluation {
-    bool     feasible         = true;
-    uint64_t effective_cap_mb = 0;
-    uint64_t total_reserve_mb = HOST_RAM_RESERVE_MB;
-    uint64_t extra_reserve_mb = 0;
+    bool     feasible          = true;
+    bool     thrashing_warning = false;
+    uint64_t effective_cap_mb  = 0;
+    uint64_t total_reserve_mb  = HOST_RAM_RESERVE_MB;
+    uint64_t extra_reserve_mb  = 0;
+    uint64_t min_resident_mb   = 0;
+    uint64_t page_cache_mb     = 0;
 };
 
 // Mirror of runtime warm_pool_compute_budget(): scales reserve with sparse lazy lookup table size,
-// caps extra reserve at 8 GiB, floors viable pool at 2 GiB, and returns feasible=false (NO-GO)
-// when available RAM cannot hold base OS reserve + viable pool or the lazy table exceeds MemAvailable.
+// caps extra reserve at 8 GiB, floors viable pool at 2 GiB; NO-GO keys strictly on RESIDENT requirement
+// (OS reserve + viable pool + non-lazy/KV/recurrent host bytes vs MemAvailable), while a lazy table larger
+// than post-pool page cache emits a thrashing WARN (GO with reduced pool, never NO-GO).
 inline HostBudgetEvaluation evaluate_host_ram_budget(
         uint64_t configured_guard_mb,
         uint64_t mem_available_mb,
-        uint64_t lazy_table_mb = 0,
-        uint64_t min_viable_mb = MIN_VIABLE_WARM_POOL_MB) {
+        uint64_t lazy_table_mb     = 0,
+        uint64_t resident_extra_mb = 0,
+        uint64_t min_viable_mb     = MIN_VIABLE_WARM_POOL_MB) {
     HostBudgetEvaluation out;
     const uint64_t floor_mb = std::min<uint64_t>(configured_guard_mb, min_viable_mb);
     out.extra_reserve_mb = std::min<uint64_t>(lazy_table_mb / 2ULL, HOST_RAM_MAX_LAZY_EXTRA_RESERVE_MB);
     out.total_reserve_mb = HOST_RAM_RESERVE_MB + out.extra_reserve_mb;
 
+    const uint64_t min_needed_mb = HOST_RAM_RESERVE_MB + floor_mb + resident_extra_mb;
+    out.min_resident_mb = min_needed_mb;
+
     if (mem_available_mb == 0) {
-        out.effective_cap_mb = configured_guard_mb;
-        out.feasible         = true;
+        out.effective_cap_mb  = configured_guard_mb;
+        out.feasible          = true;
+        out.thrashing_warning = (lazy_table_mb > 0);
         return out;
     }
 
-    const uint64_t min_needed_mb = HOST_RAM_RESERVE_MB + floor_mb;
-    if (mem_available_mb < min_needed_mb || lazy_table_mb > mem_available_mb) {
-        out.feasible         = false;
-        out.effective_cap_mb = 0;
+    if (mem_available_mb < min_needed_mb) {
+        out.feasible          = false;
+        out.thrashing_warning = false;
+        out.effective_cap_mb  = 0;
         return out;
     }
 
-    const uint64_t avail_after_reserve = (mem_available_mb > out.total_reserve_mb)
-        ? (mem_available_mb - out.total_reserve_mb)
+    const uint64_t reserve_plus_resident = out.total_reserve_mb + resident_extra_mb;
+    const uint64_t avail_after_reserve   = (mem_available_mb > reserve_plus_resident)
+        ? (mem_available_mb - reserve_plus_resident)
         : 0ULL;
-    const uint64_t runtime_cap = std::max<uint64_t>(floor_mb, avail_after_reserve);
-    out.effective_cap_mb = std::min<uint64_t>(configured_guard_mb, runtime_cap);
+    const uint64_t max_safe_pool = mem_available_mb - HOST_RAM_RESERVE_MB - resident_extra_mb;
+    const uint64_t capped_pool   = std::min<uint64_t>(configured_guard_mb, max_safe_pool);
+    const uint64_t runtime_cap   = std::max<uint64_t>(floor_mb, avail_after_reserve);
+    out.effective_cap_mb = std::min<uint64_t>(capped_pool, runtime_cap);
     out.feasible         = (out.effective_cap_mb >= floor_mb);
+
+    const uint64_t used_host = HOST_RAM_RESERVE_MB + out.effective_cap_mb + resident_extra_mb;
+    out.page_cache_mb        = (mem_available_mb > used_host) ? (mem_available_mb - used_host) : 0ULL;
+    out.thrashing_warning    = (lazy_table_mb > 0 && lazy_table_mb > out.page_cache_mb);
     return out;
 }
 
@@ -207,7 +223,9 @@ struct TieringPlan {
     int32_t     moe_warm_ram_mb          = 12288;
     uint64_t    projected_lazy_table_mb  = 0;
     bool        host_ram_feasible        = true;
+    bool        host_ram_thrashing_warning = false;
     std::string host_ram_reason;
+    std::string host_ram_warning;
     bool        moe_cpu_override         = false;
     int32_t     cache_ram_mib            = 0;
     bool        chunked_prefill          = false;

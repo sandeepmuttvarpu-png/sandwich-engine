@@ -1052,6 +1052,17 @@ uint64_t ModelCapabilityDescriptor::total_expert_bytes(bool include_nextn) const
     return total;
 }
 
+uint64_t ModelCapabilityDescriptor::total_non_expert_layer_bytes(bool include_nextn) const noexcept {
+    uint64_t total = 0;
+    for (const auto & L : layers) {
+        if (!include_nextn && L.is_nextn) {
+            continue;
+        }
+        total += L.non_expert_weight_bytes();
+    }
+    return total;
+}
+
 uint64_t ModelCapabilityDescriptor::active_expert_bytes_per_token(bool include_nextn) const noexcept {
     uint64_t total = 0;
     for (const auto & L : layers) {
