@@ -130,6 +130,56 @@ static bool test_tier3_partition_and_assert_contracts() {
         }
     }
 
+    // 1f. 100% existing-expert slot cap: excess budget remains unallocated (reclaimed for page cache)
+    {
+        constexpr size_t MiB = 1024ULL * 1024ULL;
+        const size_t exp_bytes = 1769472ULL; // Qwen4 G00 Q4_K (exact 4 KiB multiple)
+        const std::vector<llama_moe_cache_detail::warm_group_spec> cap_single = {
+            { exp_bytes, 256ULL * exp_bytes, 256ULL }
+        };
+        const auto single_plans = llama_moe_cache_detail::partition_warm_pool_groups(cap_single, 512ULL * MiB);
+        if (single_plans[0].n_slots != 256 || single_plans[0].pool_bytes != 256ULL * exp_bytes) {
+            std::fprintf(stderr, "100%% expert cap failed on single group: slots=%d pool=%zu\n",
+                    single_plans[0].n_slots, single_plans[0].pool_bytes);
+            return false;
+        }
+
+        // Real Qwen4-35B-A3B 14-group inventory (11,980 MiB total experts vs 14,262.96 MiB cap):
+        // must cap at 10,496 routed slots (41 * 256) and reclaim ~2,282.88 MiB as unallocated page cache.
+        struct Q4G { size_t n_layers; size_t exp_b; };
+        const Q4G q4[14] = {
+            {1, 1769472}, {1, 843776}, {4, 991232}, {1, 1007616}, {2, 1056768},
+            {1, 942080},  {1, 1204224}, {2, 1253376}, {17, 1351680}, {1, 1236992},
+            {2, 1073152}, {5, 1122304}, {2, 1007616}, {1, 729088},
+        };
+        std::vector<llama_moe_cache_detail::warm_group_spec> q4_specs;
+        size_t total_expert_bytes = 0;
+        size_t total_experts = 0;
+        for (const auto & g : q4) {
+            const size_t hb = g.n_layers * 256ULL * g.exp_b;
+            q4_specs.push_back({ g.exp_b, hb, g.n_layers * 256ULL });
+            total_expert_bytes += hb;
+            total_experts += g.n_layers * 256ULL;
+        }
+        const size_t eff_cap = (size_t) (14262.96 * 1024.0 * 1024.0);
+        const auto q4_plans = llama_moe_cache_detail::partition_warm_pool_groups(q4_specs, eff_cap);
+        size_t sum_pool = 0;
+        size_t sum_slots = 0;
+        for (size_t i = 0; i < 14; ++i) {
+            if ((size_t) q4_plans[i].n_slots != q4_specs[i].max_slots) {
+                std::fprintf(stderr, "Qwen4 group %zu expected exact cap %zu slots, got %d\n",
+                        i, q4_specs[i].max_slots, q4_plans[i].n_slots);
+                return false;
+            }
+            sum_pool += q4_plans[i].pool_bytes;
+            sum_slots += (size_t) q4_plans[i].n_slots;
+        }
+        if (sum_slots != total_experts || sum_pool != total_expert_bytes || eff_cap - sum_pool < 2280ULL * MiB) {
+            std::fprintf(stderr, "Qwen4 reclaim mismatch: pool=%zu experts=%zu\n", sum_pool, total_expert_bytes);
+            return false;
+        }
+    }
+
 #ifdef __linux__
     // 1c + 1e. Verify GGML_ASSERT(tensor_off + len <= group_slot_stride) survives Release/NDEBUG via fork()
     {
@@ -345,7 +395,9 @@ static bool test_tier3_live_moe_cache_uniform_and_mixed() {
         exp_bytes += model->layers[0].ffn_up_exps->nb[2];
         exp_bytes += model->layers[0].ffn_down_exps->nb[2];
         const size_t expected_stride = (exp_bytes + 4095ULL) & ~4095ULL;
-        const int32_t expected_slots = (int32_t)(warm_cap / expected_stride);
+        const int32_t expected_slots = std::min<int32_t>(
+            (int32_t)(model->hparams.n_layer() * model->hparams.n_expert),
+            (int32_t)(warm_cap / expected_stride));
 
         if (!cache.is_3tier_enabled() || ng != 1 || gs.base_offset != 0 ||
             gs.slot_stride != expected_stride || gs.n_slots != expected_slots) {
