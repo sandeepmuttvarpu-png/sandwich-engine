@@ -3532,6 +3532,112 @@ static void test_lazy_table_role_and_gpu_projection_invariance() {
     fs::remove_all(tmp_dir, ec);
 }
 
+static void test_analytic_compute_ubatch_selection() {
+    printf("[test_analytic_compute_ubatch_selection] Starting...\n");
+    namespace fs = std::filesystem;
+
+    // 1. Verify Flash Next linear calibration: compute_mb(ub) = 450.09 + 0.2453125 * ub
+    sandwich::dispatch::ModelCapabilityDescriptor fn_desc;
+    fn_desc.embedding_length   = 2560;
+    fn_desc.max_active_experts = 10;
+    fn_desc.expert_ffn_length  = 640;
+    const auto fn_model = sandwich::dispatch::estimate_analytic_compute_vram(fn_desc);
+    SANDWICH_TEST_CHECK(std::abs(fn_model.base_mb - 450.09) < 1e-6);
+    SANDWICH_TEST_CHECK(std::abs(fn_model.slope_mb - 0.2453125) < 1e-9);
+
+    const struct { int32_t ub; double meas_compute; double meas_convb; } pts[4] = {
+        {  64, 465.79, 7021.25 },
+        { 128, 481.49, 7037.25 },
+        { 256, 512.89, 7073.25 },
+        { 512, 575.69, 7141.25 },
+    };
+    const double base_non_compute = 7021.25 - 465.79;
+    for (const auto & p : pts) {
+        const double pred_c = fn_model.compute_mb(p.ub);
+        const double pred_b = base_non_compute + pred_c;
+        SANDWICH_TEST_CHECK(std::abs(pred_c - p.meas_compute) < 0.01);
+        SANDWICH_TEST_CHECK(std::abs(pred_b - p.meas_convb) < 15.0);
+    }
+
+    // 2. Verify flint cross-arch prediction (H=2048, dense_ffn=6144) reports un-clamped analytic estimate
+    sandwich::dispatch::ModelCapabilityDescriptor flint_desc;
+    flint_desc.embedding_length = 2048;
+    flint_desc.dense_ffn_length = 6144;
+    const auto flint_model = sandwich::dispatch::estimate_analytic_compute_vram(flint_desc);
+    SANDWICH_TEST_CHECK(flint_model.compute_mb(512) > 540.0 && flint_model.compute_mb(512) < 570.0);
+
+    // 3. Synthetic 48L 512-expert Flash-Next-shaped MoE GGUF verifying {512, 256, 128, 64} down-selection
+    std::error_code ec;
+    const fs::path tmp_dir = fs::temp_directory_path() / ("sandwich_ub_analytic_" + std::to_string((int) getpid()));
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir);
+    const fs::path model_path = tmp_dir / "fixture_flashnext_shape.gguf";
+    {
+        struct gguf_context * g = gguf_init_empty();
+        SANDWICH_TEST_CHECK(g != nullptr);
+        gguf_set_val_str(g, "general.architecture", "qwen4exp");
+        gguf_set_val_u32(g, "qwen4exp.block_count", 48);
+        gguf_set_val_u32(g, "qwen4exp.context_length", 262144);
+        gguf_set_val_u32(g, "qwen4exp.embedding_length", 2560);
+        gguf_set_val_u32(g, "qwen4exp.expert_count", 512);
+        gguf_set_val_u32(g, "qwen4exp.expert_used_count", 10);
+        gguf_set_val_u32(g, "qwen4exp.expert_feed_forward_length", 640);
+        gguf_set_val_u32(g, "qwen4exp.attention.head_count", 24);
+        gguf_set_val_u32(g, "qwen4exp.attention.head_count_kv", 2);
+        gguf_set_val_u32(g, "qwen4exp.attention.key_length", 256);
+        gguf_set_val_u32(g, "qwen4exp.attention.value_length", 256);
+        gguf_set_val_u32(g, "qwen4exp.full_attention_interval", 4);
+        gguf_set_val_u32(g, "qwen4exp.ssm.inner_size", 6144);
+        gguf_set_val_u32(g, "qwen4exp.ssm.state_size", 128);
+        gguf_set_val_str(g, "tokenizer.ggml.model", "gpt2");
+        const char * toks[2] = { "<unk>", "<s>" };
+        gguf_set_arr_str(g, "tokenizer.ggml.tokens", toks, 2);
+        SANDWICH_TEST_CHECK(gguf_write_to_file(g, model_path.c_str(), true));
+        gguf_free(g);
+        fs::resize_file(model_path, 70910ULL * 1024ULL * 1024ULL);
+    }
+
+    auto plan_at_vram = [&](int64_t safe_cap_mb, int32_t override_chunk = 0) {
+        const int64_t free_mb = safe_cap_mb + (int64_t) sandwich::dispatch::VRAM_RESERVE_MB;
+        sandwich::dispatch::DispatchRequest req;
+        req.model.path                    = model_path.string();
+        req.n_ctx                         = 4096;
+        req.moe_3tier                     = true;
+        req.explicit_non_model_spec       = true;
+        req.prefill_chunk_size            = override_chunk;
+        req.override_total_vram_mb        = free_mb + 93;
+        req.override_free_vram_mb         = free_mb;
+        req.override_avail_ram_mb         = 18000;
+        req.override_base_cuda_context_mb = 89;
+        return sandwich::dispatch::plan_auto_dispatch(req);
+    };
+
+    // Roomy 8 GiB box (free=7674 -> safe_vram_cap_mb=7323): selects 512 with >= 64 MiB Conv(b) headroom
+    const auto p_512 = plan_at_vram(7323);
+    SANDWICH_TEST_CHECK(p_512.valid && p_512.moe_3tier && p_512.safe_vram_cap_mb == 7323);
+    SANDWICH_TEST_CHECK(p_512.n_ubatch == 512);
+    SANDWICH_TEST_CHECK(p_512.projected_compute_vmm_mb == fn_model.compute_mb_ceil(512));
+    SANDWICH_TEST_CHECK(p_512.projected_driver_vram_mb <= p_512.safe_vram_cap_mb - sandwich::dispatch::ANALYTIC_UBATCH_SAFETY_MARGIN_MB);
+
+    // Explicit --prefill-chunk-size override honored
+    const auto p_ovr = plan_at_vram(7323, 128);
+    SANDWICH_TEST_CHECK(p_ovr.n_ubatch == 128);
+
+    // Tight headroom cleanly steps down 512 -> 256 -> 128 -> 64
+    const int64_t non_comp = (p_512.projected_weights_vram_mb - (int64_t) (p_512.moe_cache_size / (1024ULL * 1024ULL)))
+                           + 1024 + p_512.projected_device_kv_vram_mb + p_512.projected_driver_overhead_mb;
+    const auto p_256 = plan_at_vram(non_comp + fn_model.compute_mb_ceil(256) + sandwich::dispatch::ANALYTIC_UBATCH_SAFETY_MARGIN_MB);
+    const auto p_128 = plan_at_vram(non_comp + fn_model.compute_mb_ceil(128) + sandwich::dispatch::ANALYTIC_UBATCH_SAFETY_MARGIN_MB);
+    const auto p_64  = plan_at_vram(non_comp + fn_model.compute_mb_ceil(64)  + sandwich::dispatch::ANALYTIC_UBATCH_SAFETY_MARGIN_MB);
+    SANDWICH_TEST_CHECK(p_256.n_ubatch == 256);
+    SANDWICH_TEST_CHECK(p_128.n_ubatch == 128);
+    SANDWICH_TEST_CHECK(p_64.n_ubatch  == 64);
+
+    fs::remove_all(tmp_dir, ec);
+    printf("  [PASS] analytic ubatch: compute(512)=%.2f (Flash Next), selected={512, ovr=128, step=%d->%d->%d}\n",
+           fn_model.compute_mb(512), p_256.n_ubatch, p_128.n_ubatch, p_64.n_ubatch);
+}
+
 int main() {
     printf("=== Running sandwich.cpp Dispatch Subsystem Unit Tests ===\n");
     test_ram_estimator();
@@ -3565,6 +3671,7 @@ int main() {
     test_synthetic_architecture_structural_coverage();
     test_kv_budget_matches_final_types();
     test_lazy_table_role_and_gpu_projection_invariance();
+    test_analytic_compute_ubatch_selection();
     printf("=== All Sandwich Dispatch Tests Passed Successfully! ===\n");
     return 0;
 }
