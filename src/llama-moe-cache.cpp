@@ -996,6 +996,8 @@ struct llama_moe_cache::impl {
                 if (expert_bytes > 0) {
                     group_specs[ig].expert_bytes = expert_bytes;
                     group_specs[ig].host_bytes   = groups[ig].host_bytes;
+                    // Shared experts live in Tier-1 VRAM; Tier-2 warm pool holds routed experts only.
+                    group_specs[ig].max_slots    = groups[ig].layers.size() * (size_t) groups[ig].ref[0]->ne[2];
                     any_active_group = true;
                 }
             }
@@ -1005,7 +1007,13 @@ struct llama_moe_cache::impl {
                 const uint64_t mem_avail_b = llama_moe_cache_detail::read_linux_mem_available_bytes();
                 const size_t effective_cap = llama_moe_cache_detail::warm_pool_effective_cap_bytes(configured_cap, mem_avail_b);
 
-                size_t target_cap = effective_cap;
+                auto plans = llama_moe_cache_detail::partition_warm_pool_groups(group_specs, effective_cap);
+                size_t needed_bytes = 0;
+                for (const auto & pl : plans) {
+                    needed_bytes += pl.pool_bytes;
+                }
+                // Keep reclaimed headroom above 100% of existing experts unallocated for OS page cache
+                size_t target_cap = std::min<size_t>(effective_cap, needed_bytes);
                 void * mem = nullptr;
                 while (target_cap > 0) {
                     int ret = posix_memalign(&mem, 2 * 1024 * 1024, target_cap);
@@ -1023,7 +1031,9 @@ struct llama_moe_cache::impl {
                 }
 
                 if (mem != nullptr) {
-                    const auto plans = llama_moe_cache_detail::partition_warm_pool_groups(group_specs, target_cap);
+                    if (target_cap < needed_bytes) {
+                        plans = llama_moe_cache_detail::partition_warm_pool_groups(group_specs, target_cap);
+                    }
                     tier_engine.pool_mem      = mem;
                     tier_engine.pool_capacity = target_cap;
                     tier_engine.group_pools.resize(groups.size());

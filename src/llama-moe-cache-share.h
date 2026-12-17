@@ -613,8 +613,9 @@ inline size_t warm_pool_effective_cap_bytes(
 }
 
 struct warm_group_spec {
-    size_t  expert_bytes = 0; // sum of w->nb[2] across expert projections in group
+    size_t  expert_bytes = 0; // sum of w->nb[2] across routed expert projections in group
     size_t  host_bytes   = 0; // total host bytes belonging to this group
+    size_t  max_slots    = 0; // upper slot cap (layers * routed_experts); 0 derives host_bytes / expert_bytes
 };
 
 struct warm_group_plan {
@@ -625,14 +626,27 @@ struct warm_group_plan {
 };
 
 // Partition cap_bytes across size groups so that:
-//   - a single active group (uniform-quant MoE) degenerates identically to 1 group at offset 0 with cap_bytes/stride slots
-//   - multiple groups receive proportional partitions summing to <= cap_bytes (no N independent full-size pools)
+//   - no group exceeds 100% of its existing distinct experts (max_slots or host_bytes/expert_bytes);
+//     excess capacity above existing experts remains unallocated for OS page cache
+//   - a single active group allocates min(cap_bytes/stride, max_slots) at offset 0
+//   - multiple groups receive proportional partitions summing to <= cap_bytes
 inline std::vector<warm_group_plan> partition_warm_pool_groups(
         const std::vector<warm_group_spec> & specs,
         size_t                               cap_bytes) {
     std::vector<warm_group_plan> plans(specs.size());
     std::vector<size_t> active_indices;
     active_indices.reserve(specs.size());
+
+    auto group_max_slots = [&](size_t idx) -> int32_t {
+        size_t limit = specs[idx].max_slots;
+        if (limit == 0 && specs[idx].expert_bytes > 0 && specs[idx].host_bytes >= specs[idx].expert_bytes) {
+            limit = specs[idx].host_bytes / specs[idx].expert_bytes;
+        }
+        if (limit == 0) {
+            return INT32_MAX;
+        }
+        return (int32_t) std::min<size_t>(limit, (size_t) INT32_MAX);
+    };
 
     for (size_t i = 0; i < specs.size(); ++i) {
         if (specs[i].expert_bytes > 0) {
@@ -649,7 +663,8 @@ inline std::vector<warm_group_plan> partition_warm_pool_groups(
         const size_t idx = active_indices[0];
         const size_t stride = plans[idx].slot_stride;
         const size_t raw_slots = stride > 0 ? (cap_bytes / stride) : 0;
-        plans[idx].n_slots     = (int32_t) std::min<size_t>(raw_slots, (size_t) INT32_MAX);
+        const int32_t cap_n = group_max_slots(idx);
+        plans[idx].n_slots     = (int32_t) std::min<size_t>(raw_slots, (size_t) cap_n);
         plans[idx].base_offset = 0;
         plans[idx].pool_bytes  = (size_t) plans[idx].n_slots * stride;
         return plans;
@@ -676,21 +691,24 @@ inline std::vector<warm_group_plan> partition_warm_pool_groups(
         const size_t max_rem_slots = (stride > 0 && cap_bytes > used_bytes)
             ? ((cap_bytes - used_bytes) / stride)
             : 0;
-        plans[idx].n_slots = (int32_t) std::min<size_t>(std::min<size_t>(raw_slots, max_rem_slots), (size_t) INT32_MAX);
+        const size_t cap_n = (size_t) group_max_slots(idx);
+        plans[idx].n_slots = (int32_t) std::min<size_t>(raw_slots, std::min<size_t>(max_rem_slots, cap_n));
         used_bytes += (size_t) plans[idx].n_slots * stride;
     }
 
     size_t rem_bytes = cap_bytes > used_bytes ? (cap_bytes - used_bytes) : 0;
 
-    // Guarantee at least 1 slot for small groups if capacity permits
+    // Guarantee at least 1 slot for small groups if capacity and distinct expert count permit
     for (size_t idx : active_indices) {
-        if (plans[idx].n_slots == 0 && plans[idx].slot_stride > 0 && plans[idx].slot_stride <= rem_bytes) {
+        if (plans[idx].n_slots == 0 && group_max_slots(idx) >= 1 &&
+                plans[idx].slot_stride > 0 && plans[idx].slot_stride <= rem_bytes) {
             plans[idx].n_slots = 1;
             rem_bytes -= plans[idx].slot_stride;
         }
     }
 
-    // Greedily assign leftover rounding bytes to groups with highest unallocated share without exceeding cap_bytes
+    // Greedily assign leftover rounding bytes to groups with highest unallocated share without
+    // exceeding cap_bytes or a group's distinct-expert count
     bool assigned = true;
     while (assigned && rem_bytes > 0) {
         assigned = false;
@@ -698,7 +716,7 @@ inline std::vector<warm_group_plan> partition_warm_pool_groups(
         size_t best_deficit = 0;
         for (size_t idx : active_indices) {
             const size_t stride = plans[idx].slot_stride;
-            if (stride == 0 || stride > rem_bytes || plans[idx].n_slots >= INT32_MAX) {
+            if (stride == 0 || stride > rem_bytes || plans[idx].n_slots >= group_max_slots(idx)) {
                 continue;
             }
             const size_t alloc = (size_t) plans[idx].n_slots * stride;
