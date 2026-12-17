@@ -3691,6 +3691,369 @@ static void test_analytic_ubatch_margin_regression() {
            observed_max_underpredict_mb + WORST_KNOWN_CONVB_ROUNDING_MB);
 }
 
+static void test_moe_warm_ram_mb_user_set_pin() {
+    namespace fs = std::filesystem;
+    printf("[test_moe_warm_ram_mb_user_set_pin] Starting...\n");
+
+    const fs::path tmp_dir = fs::temp_directory_path() / ("sandwich_pin_warm_" + std::to_string(static_cast<int>(getpid())));
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir);
+
+    auto write_qwen4_with_lazy = [&](const char * name, int64_t lazy_rows) -> fs::path {
+        std::unique_ptr<struct gguf_context, decltype(&gguf_free)> g(gguf_init_empty(), &gguf_free);
+        std::unique_ptr<struct ggml_context, decltype(&ggml_free)> gc(
+            ggml_init({ 1024ULL * 1024ULL, nullptr, true }), &ggml_free);
+
+        gguf_set_val_str(g.get(), "general.architecture", "qwen4exp");
+        gguf_set_val_u32(g.get(), "qwen4exp.block_count", 12);
+        gguf_set_val_u32(g.get(), "qwen4exp.context_length", 131072);
+        gguf_set_val_u32(g.get(), "qwen4exp.embedding_length", 2048);
+        gguf_set_val_u32(g.get(), "qwen4exp.expert_count", 256);
+        gguf_set_val_u32(g.get(), "qwen4exp.expert_used_count", 8);
+        gguf_set_val_u32(g.get(), "qwen4exp.expert_feed_forward_length", 1024);
+        gguf_set_val_u32(g.get(), "qwen4exp.attention.head_count", 32);
+        gguf_set_val_u32(g.get(), "qwen4exp.attention.head_count_kv", 2);
+        gguf_set_val_u32(g.get(), "qwen4exp.attention.key_length", 128);
+        gguf_set_val_u32(g.get(), "qwen4exp.attention.value_length", 128);
+        gguf_set_val_u32(g.get(), "qwen4exp.full_attention_interval", 4);
+        gguf_set_val_u32(g.get(), "qwen4exp.ssm.conv_kernel", 4);
+        gguf_set_val_u32(g.get(), "qwen4exp.ssm.state_size", 64);
+        gguf_set_val_u32(g.get(), "qwen4exp.ssm.group_count", 2);
+        gguf_set_val_u32(g.get(), "qwen4exp.ssm.time_step_rank", 4);
+        gguf_set_val_u32(g.get(), "qwen4exp.ssm.inner_size", 2048);
+        const uint32_t ratios[12] = { 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4 };
+        gguf_set_arr_data(g.get(), "qwen4exp.attention.compress_ratios", GGUF_TYPE_UINT32, ratios, 12);
+        const uint8_t recr[12] = { 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0 };
+        gguf_set_arr_data(g.get(), "qwen4exp.attention.recurrent_layers", GGUF_TYPE_BOOL, recr, 12);
+        gguf_set_val_str(g.get(), "tokenizer.ggml.model", "gpt2");
+        const char * toks[2] = { "<unk>", "<s>" };
+        gguf_set_arr_str(g.get(), "tokenizer.ggml.tokens", toks, 2);
+
+        auto add_meta_tensor = [&](const std::string & tname, ggml_type ttype, std::initializer_list<int64_t> ne) {
+            std::vector<int64_t> dims(ne);
+            struct ggml_tensor * t = ggml_new_tensor(gc.get(), ttype, static_cast<int>(dims.size()), dims.data());
+            ggml_set_name(t, tname.c_str());
+            gguf_add_tensor(g.get(), t);
+        };
+
+        add_meta_tensor("token_embd.weight", GGML_TYPE_BF16, {2048, 2});
+        add_meta_tensor("output.weight", GGML_TYPE_Q6_K, {2048, 2});
+        if (lazy_rows > 0) {
+            add_meta_tensor("per_layer_token_embd.weight", GGML_TYPE_Q8_0, {128, lazy_rows});
+        }
+        for (int il = 0; il < 12; ++il) {
+            const std::string b = "blk." + std::to_string(il) + ".";
+            if ((il + 1) % 4 != 0) {
+                add_meta_tensor(b + "ssm_conv1d.weight", GGML_TYPE_F32, {4, 512});
+                add_meta_tensor(b + "ssm_out.weight", GGML_TYPE_Q4_K, {2048, 2048});
+            } else {
+                add_meta_tensor(b + "attn_q.weight", GGML_TYPE_Q4_K, {2048, 512});
+                add_meta_tensor(b + "attn_k.weight", GGML_TYPE_Q4_K, {2048, 256});
+                add_meta_tensor(b + "attn_v.weight", GGML_TYPE_Q4_K, {2048, 256});
+                add_meta_tensor(b + "attn_output.weight", GGML_TYPE_Q4_K, {512, 2048});
+            }
+            add_meta_tensor(b + "ffn_gate_inp.weight", GGML_TYPE_F32, {2048, 256});
+            add_meta_tensor(b + "ffn_gate_exps.weight", GGML_TYPE_Q4_K, {2048, 1024, 256});
+            add_meta_tensor(b + "ffn_up_exps.weight", GGML_TYPE_Q4_K, {2048, 1024, 256});
+            add_meta_tensor(b + "ffn_down_exps.weight", GGML_TYPE_Q4_K, {1024, 2048, 256});
+        }
+
+        const fs::path p = tmp_dir / name;
+        SANDWICH_TEST_CHECK(gguf_write_to_file(g.get(), p.c_str(), true));
+        return p;
+    };
+
+    const int64_t rows_q8 = 160003584LL; // 21,760,487,424 B (~20.27 GiB)
+    const fs::path p_q8   = write_qwen4_with_lazy("qwen4_pin_test.gguf", rows_q8);
+    fs::resize_file(p_q8, 15537914144ULL + 21760487424ULL);
+
+    auto run_pin_plan = [&](int32_t warm_mb, bool user_set) {
+        sandwich::dispatch::DispatchRequest req;
+        req.model.path              = p_q8.string();
+        req.n_ctx                   = 4096;
+        req.moe_3tier               = true;
+        req.moe_warm_ram_mb         = warm_mb;
+        req.moe_warm_ram_mb_user_set = user_set;
+        req.explicit_non_model_spec = true;
+        req.override_total_vram_mb  = 7767;
+        req.override_free_vram_mb   = 7674;
+        req.override_avail_ram_mb   = 16436;
+        return sandwich::dispatch::plan_auto_dispatch(req);
+    };
+
+    // Unpinned request must get dynamic cap (6,196 MiB on 16,436 MiB avail with 20.27 GiB lazy table)
+    const auto pl_unpinned = run_pin_plan(14336, false);
+    SANDWICH_TEST_CHECK(pl_unpinned.moe_warm_ram_mb == 6196);
+    SANDWICH_TEST_CHECK(pl_unpinned.host_ram_feasible && pl_unpinned.host_ram_thrashing_warning);
+
+    // Pinned 7168 MiB and pinned 5120 MiB must survive auto-dispatch unchanged
+    const auto pl_pin_7168 = run_pin_plan(7168, true);
+    SANDWICH_TEST_CHECK(pl_pin_7168.moe_warm_ram_mb == 7168);
+    SANDWICH_TEST_CHECK(pl_pin_7168.host_ram_feasible && pl_pin_7168.host_ram_thrashing_warning);
+
+    const auto pl_pin_5120 = run_pin_plan(5120, true);
+    SANDWICH_TEST_CHECK(pl_pin_5120.moe_warm_ram_mb == 5120);
+    SANDWICH_TEST_CHECK(pl_pin_5120.host_ram_feasible && pl_pin_5120.host_ram_thrashing_warning);
+
+    printf("  [PASS] moe_warm_ram_mb_user_set pin: unpinned(14336)->%d MiB, pinned(7168)->%d MiB, pinned(5120)->%d MiB\n",
+           pl_unpinned.moe_warm_ram_mb, pl_pin_7168.moe_warm_ram_mb, pl_pin_5120.moe_warm_ram_mb);
+
+    fs::remove_all(tmp_dir, ec);
+}
+
+static void test_external_engram_path_two_consumers() {
+    namespace fs = std::filesystem;
+    printf("[test_external_engram_path_two_consumers] Starting...\n");
+
+    const fs::path tmp_dir = fs::temp_directory_path() / ("sandwich_ext_engram_" + std::to_string(static_cast<int>(getpid())));
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir);
+
+    // Default llama_model_params must initialize dsv41_engram_path to nullptr
+    const llama_model_params def_mp = llama_model_default_params();
+    SANDWICH_TEST_CHECK(def_mp.dsv41_engram_path == nullptr);
+
+    // Consumer 1 (llama-model-loader via llama_model_load_from_file):
+    // Build a minimal 2-layer split-2 gemma4 model (shard 1 only, NO 00002-of-00002 symlink)
+    // plus a standalone external PLE GGUF holding per_layer_token_embd.weight.
+    const fs::path gemma_shard1 = tmp_dir / "gemma_ext-00001-of-00002.gguf";
+    const fs::path gemma_ext_ple = tmp_dir / "standalone_ngram_table.gguf";
+    {
+        const int64_t n_vocab = 4;
+        const int64_t n_embd = 32;
+        const int64_t n_ff = 64;
+        const int64_t n_head = 2;
+        const int64_t n_head_kv = 1;
+        const int64_t head_dim = 16;
+        const int64_t n_layer = 2;
+        const int64_t n_embd_per_layer = 4;
+
+        std::unique_ptr<struct gguf_context, decltype(&gguf_free)> g1(gguf_init_empty(), &gguf_free);
+        std::unique_ptr<struct gguf_context, decltype(&gguf_free)> g2(gguf_init_empty(), &gguf_free);
+        std::unique_ptr<struct ggml_context, decltype(&ggml_free)> gc(
+            ggml_init({ 32ULL * 1024ULL * 1024ULL, nullptr, false }), &ggml_free);
+
+        auto populate_kv = [&](struct gguf_context * g) {
+            gguf_set_val_str(g, "general.architecture", "gemma4");
+            gguf_set_val_str(g, "general.name", "test-gemma4-ext-ple");
+            gguf_set_val_u32(g, "gemma4.block_count", (uint32_t) n_layer);
+            gguf_set_val_u32(g, "gemma4.context_length", 64);
+            gguf_set_val_u32(g, "gemma4.embedding_length", (uint32_t) n_embd);
+            gguf_set_val_u32(g, "gemma4.feed_forward_length", (uint32_t) n_ff);
+            gguf_set_val_u32(g, "gemma4.attention.head_count", (uint32_t) n_head);
+            gguf_set_val_u32(g, "gemma4.attention.head_count_kv", (uint32_t) n_head_kv);
+            gguf_set_val_u32(g, "gemma4.attention.key_length", (uint32_t) head_dim);
+            gguf_set_val_u32(g, "gemma4.attention.value_length", (uint32_t) head_dim);
+            gguf_set_val_u32(g, "gemma4.attention.key_length_swa", (uint32_t) head_dim);
+            gguf_set_val_u32(g, "gemma4.attention.value_length_swa", (uint32_t) head_dim);
+            gguf_set_val_u32(g, "gemma4.attention.sliding_window", 32);
+            const uint8_t swa_pat[2] = { 1, 0 };
+            gguf_set_arr_data(g, "gemma4.attention.sliding_window_pattern", GGUF_TYPE_BOOL, swa_pat, 2);
+            gguf_set_val_f32(g, "gemma4.rope.freq_base_swa", 10000.0f);
+            gguf_set_val_f32(g, "gemma4.attention.layer_norm_rms_epsilon", 1e-6f);
+            gguf_set_val_u32(g, "gemma4.embedding_length_per_layer_input", (uint32_t) n_embd_per_layer);
+            gguf_set_val_str(g, "tokenizer.ggml.model", "llama");
+            const char * toks[4] = { "<unk>", "<s>", "</s>", "a" };
+            const float scores[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            const int32_t types[4] = { 2, 3, 3, 1 };
+            gguf_set_arr_str(g, "tokenizer.ggml.tokens", toks, 4);
+            gguf_set_arr_data(g, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores, 4);
+            gguf_set_arr_data(g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types, 4);
+            gguf_set_val_u32(g, "tokenizer.ggml.unknown_token_id", 0);
+            gguf_set_val_u32(g, "tokenizer.ggml.bos_token_id", 1);
+            gguf_set_val_u32(g, "tokenizer.ggml.eos_token_id", 2);
+        };
+        populate_kv(g1.get());
+        populate_kv(g2.get());
+
+        auto add_data_tensor = [&](struct gguf_context * g, const std::string & tname, ggml_type ttype, std::initializer_list<int64_t> ne) {
+            std::vector<int64_t> dims(ne);
+            struct ggml_tensor * t = ggml_new_tensor(gc.get(), ttype, static_cast<int>(dims.size()), dims.data());
+            ggml_set_name(t, tname.c_str());
+            std::memset(t->data, 0, ggml_nbytes(t));
+            gguf_add_tensor(g, t);
+        };
+
+        int32_t shard1_tensors = 0;
+        auto add_s1 = [&](const std::string & tname, std::initializer_list<int64_t> ne) {
+            add_data_tensor(g1.get(), tname, GGML_TYPE_F32, ne);
+            ++shard1_tensors;
+        };
+        add_s1("token_embd.weight", {n_embd, n_vocab});
+        add_s1("per_layer_model_proj.weight", {n_embd, n_embd_per_layer * n_layer});
+        add_s1("per_layer_proj_norm.weight", {n_embd_per_layer});
+        add_s1("output_norm.weight", {n_embd});
+        for (int il = 0; il < n_layer; ++il) {
+            const std::string b = "blk." + std::to_string(il) + ".";
+            add_s1(b + "attn_norm.weight", {n_embd});
+            add_s1(b + "attn_q.weight", {n_embd, head_dim * n_head});
+            add_s1(b + "attn_k.weight", {n_embd, head_dim * n_head_kv});
+            add_s1(b + "attn_output.weight", {head_dim * n_head, n_embd});
+            add_s1(b + "attn_q_norm.weight", {head_dim});
+            add_s1(b + "attn_k_norm.weight", {head_dim});
+            add_s1(b + "post_attention_norm.weight", {n_embd});
+            if (il == 1) {
+                add_s1("rope_freqs.weight", {head_dim / 2});
+            }
+            add_s1(b + "ffn_norm.weight", {n_embd});
+            add_s1(b + "ffn_gate.weight", {n_embd, n_ff});
+            add_s1(b + "ffn_up.weight", {n_embd, n_ff});
+            add_s1(b + "ffn_down.weight", {n_ff, n_embd});
+            add_s1(b + "post_ffw_norm.weight", {n_embd});
+            add_s1(b + "inp_gate.weight", {n_embd, n_embd_per_layer});
+            add_s1(b + "proj.weight", {n_embd_per_layer, n_embd});
+            add_s1(b + "post_norm.weight", {n_embd});
+        }
+
+        gguf_set_val_u16(g1.get(), "split.no", 0);
+        gguf_set_val_u16(g1.get(), "split.count", 2);
+        gguf_set_val_i32(g1.get(), "split.tensors.count", shard1_tensors + 1);
+
+        // External standalone table (no split.* keys, non-split filename, zero symlink)
+        add_data_tensor(g2.get(), "per_layer_token_embd.weight", GGML_TYPE_F32, {n_embd_per_layer * n_layer, n_vocab});
+
+        SANDWICH_TEST_CHECK(gguf_write_to_file(g1.get(), gemma_shard1.c_str(), false));
+        SANDWICH_TEST_CHECK(gguf_write_to_file(g2.get(), gemma_ext_ple.c_str(), false));
+
+        // Without dsv41_engram_path and without 00002 symlink, loading must fail
+        llama_model_params mp_fail = llama_model_default_params();
+        mp_fail.n_gpu_layers = 0;
+        mp_fail.no_alloc = false;
+        llama_model * m_fail = llama_model_load_from_file(gemma_shard1.c_str(), mp_fail);
+        SANDWICH_TEST_CHECK(m_fail == nullptr);
+
+        // (i) With dsv41_engram_path pointing to standalone external GGUF and NO symlink, load succeeds
+        llama_model_params mp_ok = llama_model_default_params();
+        mp_ok.n_gpu_layers = 0;
+        mp_ok.no_alloc = false;
+        std::string ext_ple_str = gemma_ext_ple.string();
+        mp_ok.dsv41_engram_path = ext_ple_str.c_str();
+        llama_model * m_ok = llama_model_load_from_file(gemma_shard1.c_str(), mp_ok);
+        SANDWICH_TEST_CHECK(m_ok != nullptr);
+        llama_model_free(m_ok);
+    }
+
+    // Consumer 2 (model_descriptor + unified_planner):
+    // Build a 12L qwen4exp primary shard (no 00002 symlink) + standalone external 20.27 GiB Q8_0 engram GGUF.
+    const fs::path qwen_shard1   = tmp_dir / "qwen4_ext-00001-of-00002.gguf";
+    const fs::path qwen_ext_q8   = tmp_dir / "Qwen4-35B-A3B-ngram-Q8_0.gguf";
+    const int64_t  rows_q8       = 160003584LL;
+    const uint64_t expected_lazy = 21760487424ULL;
+    {
+        std::unique_ptr<struct gguf_context, decltype(&gguf_free)> g1(gguf_init_empty(), &gguf_free);
+        std::unique_ptr<struct gguf_context, decltype(&gguf_free)> g2(gguf_init_empty(), &gguf_free);
+        std::unique_ptr<struct ggml_context, decltype(&ggml_free)> gc(
+            ggml_init({ 1024ULL * 1024ULL, nullptr, true }), &ggml_free);
+
+        auto set_qwen4_kv = [](struct gguf_context * g) {
+            gguf_set_val_str(g, "general.architecture", "qwen4exp");
+            gguf_set_val_u32(g, "qwen4exp.block_count", 12);
+            gguf_set_val_u32(g, "qwen4exp.context_length", 131072);
+            gguf_set_val_u32(g, "qwen4exp.embedding_length", 2048);
+            gguf_set_val_u32(g, "qwen4exp.expert_count", 256);
+            gguf_set_val_u32(g, "qwen4exp.expert_used_count", 8);
+            gguf_set_val_u32(g, "qwen4exp.expert_feed_forward_length", 1024);
+            gguf_set_val_u32(g, "qwen4exp.attention.head_count", 32);
+            gguf_set_val_u32(g, "qwen4exp.attention.head_count_kv", 2);
+            gguf_set_val_u32(g, "qwen4exp.attention.key_length", 128);
+            gguf_set_val_u32(g, "qwen4exp.attention.value_length", 128);
+            gguf_set_val_u32(g, "qwen4exp.full_attention_interval", 4);
+            gguf_set_val_u32(g, "qwen4exp.ssm.conv_kernel", 4);
+            gguf_set_val_u32(g, "qwen4exp.ssm.state_size", 64);
+            gguf_set_val_u32(g, "qwen4exp.ssm.group_count", 2);
+            gguf_set_val_u32(g, "qwen4exp.ssm.time_step_rank", 4);
+            gguf_set_val_u32(g, "qwen4exp.ssm.inner_size", 2048);
+            const uint32_t ratios[12] = { 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4 };
+            gguf_set_arr_data(g, "qwen4exp.attention.compress_ratios", GGUF_TYPE_UINT32, ratios, 12);
+            const uint8_t recr[12] = { 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0 };
+            gguf_set_arr_data(g, "qwen4exp.attention.recurrent_layers", GGUF_TYPE_BOOL, recr, 12);
+            gguf_set_val_str(g, "tokenizer.ggml.model", "gpt2");
+            const char * toks[2] = { "<unk>", "<s>" };
+            gguf_set_arr_str(g, "tokenizer.ggml.tokens", toks, 2);
+        };
+        set_qwen4_kv(g1.get());
+        gguf_set_val_u16(g1.get(), "split.no", 0);
+        gguf_set_val_u16(g1.get(), "split.count", 2);
+        gguf_set_val_str(g2.get(), "general.architecture", "qwen4exp");
+
+        auto add_meta_tensor = [&](struct gguf_context * g, const std::string & tname, ggml_type ttype, std::initializer_list<int64_t> ne) {
+            std::vector<int64_t> dims(ne);
+            struct ggml_tensor * t = ggml_new_tensor(gc.get(), ttype, static_cast<int>(dims.size()), dims.data());
+            ggml_set_name(t, tname.c_str());
+            gguf_add_tensor(g, t);
+        };
+        add_meta_tensor(g1.get(), "token_embd.weight", GGML_TYPE_BF16, {2048, 2});
+        add_meta_tensor(g1.get(), "output.weight", GGML_TYPE_Q6_K, {2048, 2});
+        for (int il = 0; il < 12; ++il) {
+            const std::string b = "blk." + std::to_string(il) + ".";
+            if ((il + 1) % 4 != 0) {
+                add_meta_tensor(g1.get(), b + "ssm_conv1d.weight", GGML_TYPE_F32, {4, 512});
+                add_meta_tensor(g1.get(), b + "ssm_out.weight", GGML_TYPE_Q4_K, {2048, 2048});
+            } else {
+                add_meta_tensor(g1.get(), b + "attn_q.weight", GGML_TYPE_Q4_K, {2048, 512});
+                add_meta_tensor(g1.get(), b + "attn_k.weight", GGML_TYPE_Q4_K, {2048, 256});
+                add_meta_tensor(g1.get(), b + "attn_v.weight", GGML_TYPE_Q4_K, {2048, 256});
+                add_meta_tensor(g1.get(), b + "attn_output.weight", GGML_TYPE_Q4_K, {512, 2048});
+            }
+            add_meta_tensor(g1.get(), b + "ffn_gate_inp.weight", GGML_TYPE_F32, {2048, 256});
+            add_meta_tensor(g1.get(), b + "ffn_gate_exps.weight", GGML_TYPE_Q4_K, {2048, 1024, 256});
+            add_meta_tensor(g1.get(), b + "ffn_up_exps.weight", GGML_TYPE_Q4_K, {2048, 1024, 256});
+            add_meta_tensor(g1.get(), b + "ffn_down_exps.weight", GGML_TYPE_Q4_K, {1024, 2048, 256});
+        }
+        add_meta_tensor(g2.get(), "per_layer_token_embd.weight", GGML_TYPE_Q8_0, {128, rows_q8});
+
+        SANDWICH_TEST_CHECK(gguf_write_to_file(g1.get(), qwen_shard1.c_str(), true));
+        SANDWICH_TEST_CHECK(gguf_write_to_file(g2.get(), qwen_ext_q8.c_str(), true));
+        fs::resize_file(qwen_shard1, 15537914144ULL);
+        fs::resize_file(qwen_ext_q8, expected_lazy);
+    }
+
+    // Without external path and without symlink, descriptor sees lazy=0 and planner misses it
+    const auto desc_missing = sandwich::dispatch::ModelCapabilityDescriptor::from_gguf(qwen_shard1.string());
+    SANDWICH_TEST_CHECK(desc_missing.valid && desc_missing.total_lazy_table_bytes == 0);
+
+    // (ii) With external path (no symlink), descriptor sees exact external tensor bytes
+    const auto desc_ext = sandwich::dispatch::ModelCapabilityDescriptor::from_gguf(
+        qwen_shard1.string(), qwen_ext_q8.string());
+    SANDWICH_TEST_CHECK(desc_ext.valid && desc_ext.total_lazy_table_bytes == expected_lazy);
+    SANDWICH_TEST_CHECK(desc_ext.quant.lazy_lookup_tables == "Q8_0");
+
+    // (iii)-(iv) Planner with req.dsv41_engram_path reflects reserve/cap reduction and emits thrashing WARN
+    auto run_ext_plan = [&](const std::string & ext_path) {
+        sandwich::dispatch::DispatchRequest req;
+        req.model.path              = qwen_shard1.string();
+        req.dsv41_engram_path       = ext_path;
+        req.n_ctx                   = 4096;
+        req.moe_3tier               = true;
+        req.moe_warm_ram_mb         = 14336;
+        req.explicit_non_model_spec = true;
+        req.override_total_vram_mb  = 7767;
+        req.override_free_vram_mb   = 7674;
+        req.override_avail_ram_mb   = 16436;
+        return sandwich::dispatch::plan_auto_dispatch(req);
+    };
+
+    const auto pl_no_ext = run_ext_plan("");
+    SANDWICH_TEST_CHECK(!pl_no_ext.host_ram_thrashing_warning);
+    SANDWICH_TEST_CHECK(pl_no_ext.moe_warm_ram_mb == 14336);
+
+    const auto pl_with_ext = run_ext_plan(qwen_ext_q8.string());
+    SANDWICH_TEST_CHECK(pl_with_ext.host_ram_feasible);
+    SANDWICH_TEST_CHECK(pl_with_ext.moe_warm_ram_mb == 6196);
+    SANDWICH_TEST_CHECK(pl_with_ext.host_ram_thrashing_warning);
+    SANDWICH_TEST_CHECK(!pl_with_ext.host_ram_warning.empty());
+    SANDWICH_TEST_CHECK(pl_with_ext.host_ram_warning.find("reserve 10240 MiB") != std::string::npos);
+
+    printf("  [PASS] external engram two-consumers (no symlink): load_without_ext=nullptr, load_with_ext=ok, lazy=%llu B, warm_mb=%d (reserve 10240 MiB), warn=%s\n",
+           (unsigned long long) desc_ext.total_lazy_table_bytes,
+           pl_with_ext.moe_warm_ram_mb,
+           pl_with_ext.host_ram_warning.c_str());
+
+    fs::remove_all(tmp_dir, ec);
+}
+
 int main() {
     printf("=== Running sandwich.cpp Dispatch Subsystem Unit Tests ===\n");
     test_ram_estimator();
@@ -3726,6 +4089,8 @@ int main() {
     test_lazy_table_role_and_gpu_projection_invariance();
     test_analytic_compute_ubatch_selection();
     test_analytic_ubatch_margin_regression();
+    test_moe_warm_ram_mb_user_set_pin();
+    test_external_engram_path_two_consumers();
     printf("=== All Sandwich Dispatch Tests Passed Successfully! ===\n");
     return 0;
 }
