@@ -1600,7 +1600,7 @@ void sandwich_auto_dispatch(common_params & params) {
         LOG_WRN("   Host RAM Warn:     %s\n", plan.host_ram_warning.c_str());
     }
     if (params.flash_attn_native_quants) {
-        LOG_INF("   FA Native Quants:  enabled (-fanq; FP16 KQ accum on sm_120 trades ~5e-3..1e-2 max_abs precision for quantized KV throughput; pass -nofanq for FP32)\n");
+        LOG_INF("   FA Native Quants:  enabled (-fanq; FP16 KQ accum on sm_120 is batch-shape-dependent — mma_f16 vs FP32 vec can alter greedy output at near-ties when speculation/batching changes; pass -nofanq for FP32)\n");
     } else {
         LOG_INF("   FA Native Quants:  disabled (-nofanq; FP32 KQ accumulation)\n");
     }
