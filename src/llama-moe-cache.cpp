@@ -1012,12 +1012,21 @@ struct llama_moe_cache::impl {
                     configured_cap, mem_avail_b, lazy_table_bytes);
 
                 if (!budget.feasible || budget.effective_cap == 0) {
-                    LLAMA_LOG_WARN("%s: Tier 2 WARM DDR5 pool NO-GO (MemAvailable=%.2f GiB, lazy_table=%.2f GiB, reserve=%.2f GiB); leaving Tier-2 unallocated\n",
+                    LLAMA_LOG_WARN("%s: Tier 2 WARM DDR5 pool NO-GO: resident host requirement (%.2f GiB) exceeds MemAvailable (%.2f GiB); leaving Tier-2 unallocated\n",
                         __func__,
-                        mem_avail_b / 1024.0 / 1024.0 / 1024.0,
-                        lazy_table_bytes / 1024.0 / 1024.0 / 1024.0,
-                        budget.total_reserve / 1024.0 / 1024.0 / 1024.0);
+                        budget.min_resident_bytes / 1024.0 / 1024.0 / 1024.0,
+                        mem_avail_b / 1024.0 / 1024.0 / 1024.0);
                 } else {
+                    if (budget.thrashing_warning) {
+                        const uint64_t used_host = (uint64_t) llama_moe_cache_detail::WARM_POOL_HOST_RESERVE_BYTES + (uint64_t) budget.effective_cap;
+                        const uint64_t page_cache_b = (mem_avail_b > used_host) ? (mem_avail_b - used_host) : 0ULL;
+                        LLAMA_LOG_WARN("%s: Tier 2 WARM DDR5 pool reduced to %.2f GiB (reserve %.2f GiB) — sparse lazy table (%.2f GiB) exceeds post-pool page cache (%.2f GiB); expect NVMe demand-paging thrashing (GO)\n",
+                            __func__,
+                            budget.effective_cap / 1024.0 / 1024.0 / 1024.0,
+                            budget.total_reserve / 1024.0 / 1024.0 / 1024.0,
+                            lazy_table_bytes / 1024.0 / 1024.0 / 1024.0,
+                            page_cache_b / 1024.0 / 1024.0 / 1024.0);
+                    }
                     auto plans = llama_moe_cache_detail::partition_warm_pool_groups(group_specs, budget.effective_cap);
                     size_t needed_bytes = 0;
                     for (const auto & pl : plans) {

@@ -583,9 +583,11 @@ constexpr size_t WARM_POOL_MIN_VIABLE_BYTES             = 2048ULL * 1024ULL * 10
 
 struct warm_pool_budget {
     bool   feasible           = true;
+    bool   thrashing_warning  = false;
     size_t effective_cap      = 0;
     size_t total_reserve      = WARM_POOL_HOST_RESERVE_BYTES;
     size_t lazy_extra_reserve = 0;
+    size_t min_resident_bytes = 0;
 };
 
 inline uint64_t read_linux_mem_available_bytes() {
@@ -610,14 +612,16 @@ inline uint64_t read_linux_mem_available_bytes() {
 // Compute effective Tier-2 warm-pool budget and host feasibility while scaling
 // OS page-cache headroom for demand-paged sparse lazy lookup tables (e.g. Engram/PLE):
 //   - extra reserve scales at 50% of lazy_table_bytes, capped at WARM_POOL_MAX_LAZY_EXTRA_RESERVE_BYTES (8 GiB)
-//   - when feasible, effective_cap is floored at min(configured_bytes, min_viable_pool)
-//   - if mem_available_bytes cannot fit base reserve + viable pool OR lazy_table_bytes > mem_available_bytes,
-//     report feasible=false (NO-GO) with effective_cap=0 instead of a zero/negative pool
+//     as a working-set proxy (never blocks feasibility)
+//   - NO-GO keys strictly on RESIDENT requirement (base OS reserve + viable pool floor + non-lazy/KV/recurrent state
+//     via resident_extra_bytes) vs MemAvailable
+//   - thrashing_warning = true (GO with WARN) when lazy_table_bytes exceeds remaining post-pool page cache headroom
 inline warm_pool_budget warm_pool_compute_budget(
         size_t   configured_bytes,
         uint64_t mem_available_bytes,
-        uint64_t lazy_table_bytes = 0,
-        size_t   min_viable_pool  = WARM_POOL_MIN_VIABLE_BYTES) {
+        uint64_t lazy_table_bytes     = 0,
+        uint64_t resident_extra_bytes = 0,
+        size_t   min_viable_pool      = WARM_POOL_MIN_VIABLE_BYTES) {
     warm_pool_budget out;
     const size_t floor_pool = std::min<size_t>(configured_bytes, min_viable_pool);
     const size_t raw_extra  = (lazy_table_bytes / 2ULL > (uint64_t) SIZE_MAX)
@@ -626,25 +630,36 @@ inline warm_pool_budget warm_pool_compute_budget(
     out.lazy_extra_reserve = std::min<size_t>(raw_extra, WARM_POOL_MAX_LAZY_EXTRA_RESERVE_BYTES);
     out.total_reserve      = WARM_POOL_HOST_RESERVE_BYTES + out.lazy_extra_reserve;
 
+    const uint64_t min_needed = (uint64_t) WARM_POOL_HOST_RESERVE_BYTES + (uint64_t) floor_pool + resident_extra_bytes;
+    out.min_resident_bytes = (min_needed > (uint64_t) SIZE_MAX) ? SIZE_MAX : (size_t) min_needed;
+
     if (mem_available_bytes == 0) {
-        out.effective_cap = configured_bytes;
-        out.feasible      = true;
+        out.effective_cap     = configured_bytes;
+        out.feasible          = true;
+        out.thrashing_warning = (lazy_table_bytes > 0);
         return out;
     }
 
-    const uint64_t min_needed = (uint64_t) WARM_POOL_HOST_RESERVE_BYTES + (uint64_t) floor_pool;
-    if (mem_available_bytes < min_needed || lazy_table_bytes > mem_available_bytes) {
-        out.feasible      = false;
-        out.effective_cap = 0;
+    if (mem_available_bytes < min_needed) {
+        out.feasible          = false;
+        out.thrashing_warning = false;
+        out.effective_cap     = 0;
         return out;
     }
 
-    const uint64_t avail_after_reserve = (mem_available_bytes > (uint64_t) out.total_reserve)
-        ? (mem_available_bytes - (uint64_t) out.total_reserve)
+    const uint64_t reserve_plus_resident = (uint64_t) out.total_reserve + resident_extra_bytes;
+    const uint64_t avail_after_reserve   = (mem_available_bytes > reserve_plus_resident)
+        ? (mem_available_bytes - reserve_plus_resident)
         : 0ULL;
-    const size_t runtime_cap = std::max<size_t>(floor_pool, (size_t) std::min<uint64_t>(avail_after_reserve, (uint64_t) SIZE_MAX));
-    out.effective_cap = std::min<size_t>(configured_bytes, runtime_cap);
+    const uint64_t max_safe_pool = mem_available_bytes - (uint64_t) WARM_POOL_HOST_RESERVE_BYTES - resident_extra_bytes;
+    const size_t   capped_pool   = std::min<size_t>(configured_bytes, (size_t) std::min<uint64_t>(max_safe_pool, (uint64_t) SIZE_MAX));
+    const size_t   runtime_cap   = std::max<size_t>(floor_pool, (size_t) std::min<uint64_t>(avail_after_reserve, (uint64_t) SIZE_MAX));
+    out.effective_cap = std::min<size_t>(capped_pool, runtime_cap);
     out.feasible      = (out.effective_cap >= floor_pool);
+
+    const uint64_t used_host = (uint64_t) WARM_POOL_HOST_RESERVE_BYTES + (uint64_t) out.effective_cap + resident_extra_bytes;
+    const uint64_t page_cache_headroom = (mem_available_bytes > used_host) ? (mem_available_bytes - used_host) : 0ULL;
+    out.thrashing_warning = (lazy_table_bytes > 0 && lazy_table_bytes > page_cache_headroom);
     return out;
 }
 
