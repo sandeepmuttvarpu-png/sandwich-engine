@@ -24,6 +24,8 @@ struct DispatchRequest {
     int32_t     moe_cache_slots          = 0;
     size_t      moe_cache_size           = 0;
     int32_t     moe_warm_ram_mb          = 12288;
+    bool        moe_warm_ram_mb_user_set = false;
+    std::string dsv41_engram_path;
     int32_t     cache_ram_mib            = 0;
     bool        chunked_prefill          = false;
     int32_t     n_ubatch                 = 0;

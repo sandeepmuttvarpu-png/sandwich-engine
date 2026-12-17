@@ -488,7 +488,8 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
         : req.n_threads;
 
     // 2. Model Capability Descriptor (derived from GGUF KV + per-layer tensor inventory, no_alloc = true)
-    const ModelCapabilityDescriptor desc = ModelCapabilityDescriptor::from_gguf_context(gguf_ctx.get(), req.model.path);
+    const ModelCapabilityDescriptor desc = ModelCapabilityDescriptor::from_gguf_context(
+        gguf_ctx.get(), req.model.path, req.dsv41_engram_path);
     plan.model_arch       = desc.architecture;
     plan.expert_count     = desc.max_routed_experts > 0
         ? static_cast<int64_t>(desc.max_routed_experts)
@@ -707,14 +708,16 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
             assign_projection(full_moe_proj);
         } else {
 #if defined(_SC_PHYS_PAGES) && defined(_SC_PAGE_SIZE)
-            int64_t total_host_ram_mb = ((int64_t) sysconf(_SC_PHYS_PAGES) * (int64_t) sysconf(_SC_PAGE_SIZE)) / (1024 * 1024);
-            if (total_host_ram_mb >= 22000 && plan.moe_warm_ram_mb <= 14336) {
-                plan.moe_warm_ram_mb = 14336;
+            if (!req.moe_warm_ram_mb_user_set) {
+                int64_t total_host_ram_mb = ((int64_t) sysconf(_SC_PHYS_PAGES) * (int64_t) sysconf(_SC_PAGE_SIZE)) / (1024 * 1024);
+                if (total_host_ram_mb >= 22000 && plan.moe_warm_ram_mb <= 14336) {
+                    plan.moe_warm_ram_mb = 14336;
+                }
+                if (plan.moe_warm_ram_mb > 16552) {
+                    plan.moe_warm_ram_mb = 16384;
+                }
             }
-            if (plan.moe_warm_ram_mb > 16552) {
-                plan.moe_warm_ram_mb = 16384;
-            }
-            // Dynamic host budget: min(configured_guard, MemAvailable - reserve)
+            // Dynamic host budget: min(configured_guard, MemAvailable - reserve) unless user explicitly pinned warm RAM
             if (avail_ram_mb > 0 && plan.moe_warm_ram_mb > 0) {
                 const uint64_t host_kv_recr_mb = kv_policy.long_ctx_host_placement ? (uint64_t) kv_planned_mb : 0ULL;
                 const int64_t  non_expert_blk_mb = bytes_to_mib_ceil(desc.total_non_expert_layer_bytes(true));
@@ -728,7 +731,9 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
                     (uint64_t) plan.moe_warm_ram_mb, avail_ram_mb, plan.projected_lazy_table_mb, resident_extra_mb);
                 plan.host_ram_feasible          = host_eval.feasible;
                 plan.host_ram_thrashing_warning = host_eval.thrashing_warning;
-                plan.moe_warm_ram_mb            = (int32_t) host_eval.effective_cap_mb;
+                if (!req.moe_warm_ram_mb_user_set) {
+                    plan.moe_warm_ram_mb = (int32_t) host_eval.effective_cap_mb;
+                }
                 if (!host_eval.feasible) {
                     plan.host_ram_reason = "NO-GO: resident host requirement (" +
                         std::to_string(host_eval.min_resident_mb) + " MiB: reserve + viable pool + host KV/weights) exceeds MemAvailable (" +
@@ -1046,7 +1051,7 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
         plan.drafter_gpu_layers = 0;
     }
 
-    if (plan.moe_warm_ram_mb > 16552) {
+    if (!req.moe_warm_ram_mb_user_set && plan.moe_warm_ram_mb > 16552) {
         plan.moe_warm_ram_mb = 16384;
     }
 

@@ -1392,9 +1392,11 @@ void sandwich_auto_dispatch(common_params & params) {
     req.explicit_drafter_path   = params.speculative.draft.mparams.path;
     req.drafter_gpu_layers      = params.speculative.draft.n_gpu_layers;
     req.moe_3tier               = params.moe_3tier;
-    req.moe_cache_slots         = params.moe_cache_slots;
-    req.moe_cache_size          = params.moe_cache_size;
-    req.moe_warm_ram_mb         = params.moe_warm_ram_mb;
+    req.moe_cache_slots           = params.moe_cache_slots;
+    req.moe_cache_size            = params.moe_cache_size;
+    req.moe_warm_ram_mb           = params.moe_warm_ram_mb;
+    req.moe_warm_ram_mb_user_set  = params.moe_warm_ram_mb_user_set;
+    req.dsv41_engram_path         = params.dsv41_engram_path;
     req.cache_ram_mib           = params.cache_ram_mib;
     req.chunked_prefill         = params.chunked_prefill;
     req.n_ubatch                = params.n_ubatch;
@@ -1621,6 +1623,9 @@ void sandwich_auto_dispatch(common_params & params) {
     }
     if (params.flash_attn_native_quants) _cmd << " -fanq";
     else _cmd << " -nofanq";
+    if (!params.dsv41_engram_path.empty()) {
+        _cmd << " --dsv41-engram \"" << params.dsv41_engram_path << "\"";
+    }
     if (params.moe_2q) _cmd << " --moe-2q";
     if (params.moe_3tier) _cmd << " --io-uring";
     if (params.turbo_mma) _cmd << " --turbo-mma";

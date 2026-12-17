@@ -135,13 +135,16 @@ struct ModelCapabilityDescriptor {
     RoleQuantProfile             quant;
     std::vector<LayerCapability> layers;
 
-    // Derive from GGUF file(s) across all split shards with no_alloc = true (never maps weights).
-    static ModelCapabilityDescriptor from_gguf(const std::string & primary_path);
+    // Derive from GGUF file(s) across all split shards + optional external Engram/PLE path with no_alloc = true.
+    static ModelCapabilityDescriptor from_gguf(
+        const std::string & primary_path,
+        const std::string & external_engram_path = "");
 
-    // Derive from an already-opened GGUF context (and optional shard files at primary_path).
+    // Derive from an already-opened GGUF context (and optional shard files at primary_path + external Engram/PLE path).
     static ModelCapabilityDescriptor from_gguf_context(
         const struct gguf_context * primary_ctx,
-        const std::string & primary_path = "");
+        const std::string & primary_path = "",
+        const std::string & external_engram_path = "");
 
     uint32_t count_layers(LayerAttentionKind kind, bool include_nextn = false) const noexcept;
     uint32_t count_ffn_layers(LayerFfnKind kind, bool include_nextn = false) const noexcept;

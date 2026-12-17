@@ -251,34 +251,47 @@ bool parse_blk_tensor(const std::string & name, uint32_t & out_layer, std::strin
     return true;
 }
 
-std::vector<std::string> discover_split_shards(const struct gguf_context * primary_ctx, const std::string & primary_path) {
+std::vector<std::string> discover_split_shards(
+    const struct gguf_context * primary_ctx,
+    const std::string & primary_path,
+    const std::string & external_engram_path = "") {
     std::vector<std::string> shards;
     if (primary_path.empty()) {
         return shards;
     }
     shards.push_back(primary_path);
     const int64_t sc = find_kv_i64(primary_ctx, "split.count", 1);
-    if (sc <= 1) {
-        return shards;
+    if (sc > 1) {
+        static const std::regex split_re(R"(^(.*)-(\d{5})-of-(\d{5})\.gguf$)");
+        std::smatch m;
+        if (std::regex_match(primary_path, m, split_re)) {
+            const std::string prefix = m[1].str();
+            const int total = static_cast<int>(sc);
+            for (int i = 0; i < total; ++i) {
+                char buf[64];
+                std::snprintf(buf, sizeof(buf), "-%05d-of-%05d.gguf", i + 1, total);
+                const std::string cand = prefix + buf;
+                if (cand == primary_path) {
+                    continue;
+                }
+                std::error_code ec;
+                if (fs::exists(cand, ec) && fs::is_regular_file(cand, ec)) {
+                    shards.push_back(cand);
+                }
+            }
+        }
     }
 
-    static const std::regex split_re(R"(^(.*)-(\d{5})-of-(\d{5})\.gguf$)");
-    std::smatch m;
-    if (!std::regex_match(primary_path, m, split_re)) {
-        return shards;
-    }
-    const std::string prefix = m[1].str();
-    const int total = static_cast<int>(sc);
-    for (int i = 0; i < total; ++i) {
-        char buf[64];
-        std::snprintf(buf, sizeof(buf), "-%05d-of-%05d.gguf", i + 1, total);
-        const std::string cand = prefix + buf;
-        if (cand == primary_path) {
-            continue;
-        }
+    if (!external_engram_path.empty()) {
         std::error_code ec;
-        if (fs::exists(cand, ec) && fs::is_regular_file(cand, ec)) {
-            shards.push_back(cand);
+        if (fs::exists(external_engram_path, ec) && fs::is_regular_file(external_engram_path, ec)) {
+            const bool already_present = std::any_of(shards.begin(), shards.end(), [&](const std::string & s) {
+                std::error_code eq_ec;
+                return s == external_engram_path || fs::equivalent(s, external_engram_path, eq_ec);
+            });
+            if (!already_present) {
+                shards.push_back(external_engram_path);
+            }
         }
     }
     return shards;
@@ -643,7 +656,9 @@ LayerFfnKind ffn_kind_from_name(const std::string & s) noexcept {
     return LayerFfnKind::UNKNOWN;
 }
 
-ModelCapabilityDescriptor ModelCapabilityDescriptor::from_gguf(const std::string & primary_path) {
+ModelCapabilityDescriptor ModelCapabilityDescriptor::from_gguf(
+    const std::string & primary_path,
+    const std::string & external_engram_path) {
     if (primary_path.empty()) {
         return ModelCapabilityDescriptor{};
     }
@@ -659,12 +674,13 @@ ModelCapabilityDescriptor ModelCapabilityDescriptor::from_gguf(const std::string
     if (!ctx) {
         return ModelCapabilityDescriptor{};
     }
-    return from_gguf_context(ctx.get(), primary_path);
+    return from_gguf_context(ctx.get(), primary_path, external_engram_path);
 }
 
 ModelCapabilityDescriptor ModelCapabilityDescriptor::from_gguf_context(
     const struct gguf_context * primary_ctx,
-    const std::string & primary_path) {
+    const std::string & primary_path,
+    const std::string & external_engram_path) {
     ModelCapabilityDescriptor desc;
     if (primary_ctx == nullptr) {
         return desc;
@@ -710,8 +726,8 @@ ModelCapabilityDescriptor ModelCapabilityDescriptor::from_gguf_context(
     }
     desc.tokenizer_model = find_kv_str(primary_ctx, "tokenizer.ggml.model");
 
-    // 2. Scan primary + all split shards (no_alloc = true, metadata only)
-    const std::vector<std::string> shards = discover_split_shards(primary_ctx, primary_path);
+    // 2. Scan primary + all split shards + optional external Engram/PLE file (no_alloc = true, metadata only)
+    const std::vector<std::string> shards = discover_split_shards(primary_ctx, primary_path, external_engram_path);
     desc.shard_count = static_cast<uint32_t>(shards.empty() ? 1 : shards.size());
 
     if (desc.total_layers > 0) {
