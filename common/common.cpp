@@ -1566,8 +1566,8 @@ void sandwich_auto_dispatch(common_params & params) {
     LOG_INF("   Topology:          %s (arch = %s, experts = %" PRId64 ", layers = %d)\n",
             plan.is_moe ? "MIXTURE OF EXPERTS (MoE)" : "DENSE TRANSFORMER",
             plan.model_arch.c_str(), plan.expert_count, plan.total_layers);
-    LOG_INF("   Offload / KV:      ngl=%d, threads=%d, ctk=%s, ctv=%s, warm_ram=%d MiB\n",
-            params.n_gpu_layers, params.cpuparams.n_threads,
+    LOG_INF("   Offload / KV:      ngl=%d, threads=%d, ub=%d, ctk=%s, ctv=%s, warm_ram=%d MiB\n",
+            params.n_gpu_layers, params.cpuparams.n_threads, params.n_ubatch,
             ggml_type_name(params.cache_type_k), ggml_type_name(params.cache_type_v),
             params.moe_warm_ram_mb);
     if (plan.host_avail_ram_mb > 0 || plan.moe_routed_experts_mb > 0) {
@@ -1599,6 +1599,9 @@ void sandwich_auto_dispatch(common_params & params) {
          << " -ngl " << params.n_gpu_layers
          << " -t " << params.cpuparams.n_threads
          << " -c " << params.n_ctx;
+    if (params.n_ubatch > 0) {
+        _cmd << " -ub " << params.n_ubatch;
+    }
     if (!params.speculative.draft.mparams.path.empty()) {
         _cmd << " -md \"" << params.speculative.draft.mparams.path << "\""
              << " -ngld " << params.speculative.draft.n_gpu_layers;

@@ -3,6 +3,7 @@
 #include "hardware_profiler.hpp"
 #include "common.h"
 
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -49,6 +50,28 @@ struct DispatchRequest {
     int64_t     override_driver_overhead_mb  = -1; // Incremental driver overhead above base CUDA ctx (-1 = derive full - base_ctx)
     int64_t     override_base_cuda_context_mb = -1; // Base CUDA context MiB (-1 = load HostRooflineProfile / fallback 89 MiB)
 };
+
+struct AnalyticComputeVramModel {
+    double base_mb  = 450.09;    // Fixed graph/scheduler/workspace MiB as ub -> 0
+    double slope_mb = 0.2453125; // Marginal MiB per physical micro-batch token
+
+    double compute_mb(int32_t n_ubatch) const noexcept {
+        return base_mb + slope_mb * static_cast<double>(std::max<int32_t>(1, n_ubatch));
+    }
+
+    int64_t compute_mb_ceil(int32_t n_ubatch) const noexcept {
+        return static_cast<int64_t>(std::ceil(compute_mb(n_ubatch)));
+    }
+};
+
+// Explicit Conv(b) safety margin when selecting n_ubatch analytically:
+// 1 MoE Tier-1 64-MiB slab quantum, absorbing ~25 MiB cross-arch linear-fit residual
+// (e.g. flint) plus ~10-20 MiB CUDA VMM/driver alignment rounding under safe_vram_cap_mb.
+constexpr int64_t ANALYTIC_UBATCH_SAFETY_MARGIN_MB = 64;
+
+// Derive linear CUDA compute buffer model compute_mb(ub) = base + slope * ub from descriptor
+// dimensions, calibrated on Flash Next (H=2560, active_ffn=6400 -> base=450.09, slope=0.2453125).
+AnalyticComputeVramModel estimate_analytic_compute_vram(const ModelCapabilityDescriptor & desc) noexcept;
 
 // Detect physical P-core logical CPU IDs on Linux via cpuinfo_max_freq + thread_siblings_list
 void detect_pcore_ids(std::vector<int> & out_pcores);

@@ -447,6 +447,23 @@ ResolvedKvPolicy resolve_auto_kv_policy(
 
 } // namespace
 
+AnalyticComputeVramModel estimate_analytic_compute_vram(const ModelCapabilityDescriptor & desc) noexcept {
+    const double h = (desc.embedding_length > 0)
+        ? static_cast<double>(desc.embedding_length)
+        : 2560.0;
+    const double active_exp_ffn =
+        static_cast<double>(desc.max_active_experts) * static_cast<double>(desc.expert_ffn_length);
+    double f_act = std::max(static_cast<double>(desc.dense_ffn_length), active_exp_ffn);
+    if (f_act <= 0.0) {
+        // Fallback when expert/dense FFN metadata is omitted on minimal test fixtures (2.5x H matches Flash Next).
+        f_act = 2.5 * h;
+    }
+    AnalyticComputeVramModel model;
+    model.base_mb  = 390.09 + 60.0 * (h / 2560.0);
+    model.slope_mb = 0.2453125 * ((h + f_act) / 8960.0);
+    return model;
+}
+
 TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
     TieringPlan plan;
     if (req.model.path.empty()) {
@@ -661,6 +678,7 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
     plan.host_avail_ram_mb = avail_ram_mb;
 
     bool moe_full_fit = false;
+    int32_t selected_moe_ubatch = (plan.prefill_chunk_size > 0) ? plan.prefill_chunk_size : 512;
     if (plan.is_moe) {
         plan.moe_routed_experts_mb = bytes_to_mib_ceil(desc.total_expert_bytes(true));
         const size_t total_free_vram = gpu_free_vram_b;
@@ -734,17 +752,75 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
             plan.moe_cpu_override = true;
 
             const size_t free_vram_mib = total_free_vram / (1024 * 1024);
+            const bool has_compute_override =
+                (req.override_compute_load_mb >= 0 || req.override_compute_lazy_vmm_mb >= 0);
+            const AnalyticComputeVramModel compute_model = estimate_analytic_compute_vram(desc);
+            const int64_t eff_ubatch_ceiling_mb = (safe_vram_cap_mb > ANALYTIC_UBATCH_SAFETY_MARGIN_MB)
+                ? (safe_vram_cap_mb - ANALYTIC_UBATCH_SAFETY_MARGIN_MB)
+                : safe_vram_cap_mb;
             int64_t est_backbone_mb = 0;
+            selected_moe_ubatch = (plan.prefill_chunk_size > 0) ? plan.prefill_chunk_size : 64;
+            int64_t selected_compute_mb = has_compute_override
+                ? compute_vmm_mb
+                : compute_model.compute_mb_ceil(selected_moe_ubatch);
+
             if (plan.moe_3tier) {
                 plan.moe_cache_slots = 0;
+                const double backbone_frac = (plan.expert_count >= 256) ? 0.06 : ((plan.expert_count >= 64) ? 0.16 : 0.22);
+                est_backbone_mb = std::max<int64_t>(600, (int64_t) ((double) model_mb * backbone_frac));
                 if (plan.moe_cache_size == 0) {
-                    // Fill Tier-1 MoE expert slab up to the effective VRAM ceiling after backbone + KV + peak compute/VMM + driver
-                    const double backbone_frac = (plan.expert_count >= 256) ? 0.06 : ((plan.expert_count >= 64) ? 0.16 : 0.22);
-                    est_backbone_mb = std::max<int64_t>(600, (int64_t) ((double) model_mb * backbone_frac));
-                    int64_t slab_mb = safe_vram_cap_mb - est_backbone_mb - kv_planned_mb - compute_vmm_mb - base_budget.driver_overhead_mb;
-                    slab_mb = std::max<int64_t>(1024, std::min<int64_t>(slab_mb, 5600));
-                    slab_mb = (slab_mb / 64) * 64;
-                    plan.moe_cache_size = (size_t) slab_mb * 1024ULL * 1024ULL;
+                    if (plan.prefill_chunk_size > 0) {
+                        selected_moe_ubatch = plan.prefill_chunk_size;
+                        selected_compute_mb = has_compute_override
+                            ? compute_vmm_mb
+                            : compute_model.compute_mb_ceil(selected_moe_ubatch);
+                        int64_t slab_mb = safe_vram_cap_mb - est_backbone_mb - kv_planned_mb - selected_compute_mb - base_budget.driver_overhead_mb;
+                        slab_mb = std::max<int64_t>(1024, std::min<int64_t>(slab_mb, 5600));
+                        slab_mb = (slab_mb / 64) * 64;
+                        plan.moe_cache_size = (size_t) slab_mb * 1024ULL * 1024ULL;
+                    } else {
+                        // Select largest n_ubatch in {512, 256, 128, 64} + 64-MiB aligned Tier-1 slab
+                        // whose projected Conv(b) fits eff_ubatch_ceiling_mb (safe_vram_cap_mb - 64 MiB margin).
+                        bool found = false;
+                        for (const int32_t cand_ub : { 512, 256, 128, 64 }) {
+                            const int64_t cand_compute_mb = has_compute_override
+                                ? compute_vmm_mb
+                                : compute_model.compute_mb_ceil(cand_ub);
+                            const int64_t raw_slab_mb =
+                                eff_ubatch_ceiling_mb - est_backbone_mb - kv_planned_mb - cand_compute_mb - base_budget.driver_overhead_mb;
+                            if (raw_slab_mb >= 1024) {
+                                const int64_t slab_mb = (std::min<int64_t>(raw_slab_mb, 5600) / 64) * 64;
+                                selected_moe_ubatch = cand_ub;
+                                selected_compute_mb = cand_compute_mb;
+                                plan.moe_cache_size = (size_t) slab_mb * 1024ULL * 1024ULL;
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (!found) {
+                            selected_moe_ubatch = 64;
+                            selected_compute_mb = has_compute_override
+                                ? compute_vmm_mb
+                                : compute_model.compute_mb_ceil(64);
+                            plan.moe_cache_size = 1024ULL * 1024ULL * 1024ULL;
+                        }
+                    }
+                } else if (plan.prefill_chunk_size == 0) {
+                    const int64_t fixed_slab_mb = static_cast<int64_t>(plan.moe_cache_size / (1024ULL * 1024ULL));
+                    selected_moe_ubatch = 64;
+                    selected_compute_mb = has_compute_override
+                        ? compute_vmm_mb
+                        : compute_model.compute_mb_ceil(64);
+                    for (const int32_t cand_ub : { 512, 256, 128, 64 }) {
+                        const int64_t cand_compute_mb = has_compute_override
+                            ? compute_vmm_mb
+                            : compute_model.compute_mb_ceil(cand_ub);
+                        if (est_backbone_mb + fixed_slab_mb + kv_planned_mb + cand_compute_mb + base_budget.driver_overhead_mb <= eff_ubatch_ceiling_mb) {
+                            selected_moe_ubatch = cand_ub;
+                            selected_compute_mb = cand_compute_mb;
+                            break;
+                        }
+                    }
                 }
             } else if (plan.moe_cache_slots <= 0 && plan.moe_cache_size == 0) {
                 if (plan.expert_count >= 256) {
@@ -764,14 +840,33 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
                 else                           plan.moe_cache_size = 512ULL * 1024 * 1024;
             }
 
+            if (!plan.moe_3tier && plan.prefill_chunk_size == 0) {
+                const int64_t fixed_slab_mb = static_cast<int64_t>(plan.moe_cache_size / (1024ULL * 1024ULL));
+                selected_moe_ubatch = 64;
+                selected_compute_mb = has_compute_override
+                    ? compute_vmm_mb
+                    : compute_model.compute_mb_ceil(64);
+                for (const int32_t cand_ub : { 512, 256, 128, 64 }) {
+                    const int64_t cand_compute_mb = has_compute_override
+                        ? compute_vmm_mb
+                        : compute_model.compute_mb_ceil(cand_ub);
+                    if (safe_vram_cap_mb <= 0 ||
+                        fixed_slab_mb + kv_planned_mb + cand_compute_mb + base_budget.driver_overhead_mb <= eff_ubatch_ceiling_mb) {
+                        selected_moe_ubatch = cand_ub;
+                        selected_compute_mb = cand_compute_mb;
+                        break;
+                    }
+                }
+            }
+
             const int64_t slab_cache_mb = static_cast<int64_t>(plan.moe_cache_size / (1024ULL * 1024ULL));
             DriverVramProjection tier_proj;
             tier_proj.weights_mb         = est_backbone_mb + slab_cache_mb;
             tier_proj.device_kv_mb       = kv_planned_mb;
             tier_proj.compute_load_mb    = base_budget.compute_load_mb;
-            tier_proj.compute_vmm_mb     = compute_vmm_mb;
+            tier_proj.compute_vmm_mb     = selected_compute_mb;
             tier_proj.driver_overhead_mb = base_budget.driver_overhead_mb;
-            tier_proj.total_driver_mb    = tier_proj.weights_mb + tier_proj.device_kv_mb + compute_vmm_mb + base_budget.driver_overhead_mb;
+            tier_proj.total_driver_mb    = tier_proj.weights_mb + tier_proj.device_kv_mb + selected_compute_mb + base_budget.driver_overhead_mb;
             assign_projection(tier_proj);
 
             plan.moe_2q          = true;
@@ -902,12 +997,28 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
         plan.chunked_prefill = true;
         if (plan.prefill_chunk_size > 0) {
             plan.n_ubatch = plan.prefill_chunk_size;
-        } else if (plan.is_moe) {
-            plan.n_ubatch = (plan.expert_count >= 256) ? 64 : 128;
+        } else if (plan.is_moe && !moe_full_fit) {
+            plan.n_ubatch = selected_moe_ubatch;
             plan.prefill_chunk_size = plan.n_ubatch;
-        } else if (plan.n_ubatch > 512 || plan.n_ubatch == 0) {
-            plan.n_ubatch = 512;
+        } else {
+            const AnalyticComputeVramModel dense_compute = estimate_analytic_compute_vram(desc);
+            const int64_t eff_ceiling = (safe_vram_cap_mb > ANALYTIC_UBATCH_SAFETY_MARGIN_MB)
+                ? (safe_vram_cap_mb - ANALYTIC_UBATCH_SAFETY_MARGIN_MB)
+                : safe_vram_cap_mb;
+            int32_t chosen_ub = 64;
+            for (const int32_t cand_ub : { 512, 256, 128, 64 }) {
+                const int64_t cand_proj =
+                    plan.projected_weights_vram_mb + plan.projected_device_kv_vram_mb +
+                    dense_compute.compute_mb_ceil(cand_ub) + plan.projected_driver_overhead_mb;
+                if (safe_vram_cap_mb <= 0 || cand_proj <= eff_ceiling) {
+                    chosen_ub = cand_ub;
+                    break;
+                }
+            }
+            plan.n_ubatch = chosen_ub;
         }
+    } else if (plan.n_ubatch > 512 || plan.n_ubatch <= 0) {
+        plan.n_ubatch = 512;
     }
 
     if (plan.kva_prefill || (plan.n_ctx_eval >= 32768 && (plan.is_moe || plan.is_mla))) {
