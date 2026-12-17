@@ -317,6 +317,7 @@ void scan_gguf_tensors(
             }
             desc.total_global_weight_bytes += bytes;
             if (name == "token_embd.weight") {
+                desc.total_token_embd_bytes += bytes;
                 desc.quant.embeddings = upper_type_name(ttype);
             } else if (name == "output.weight") {
                 desc.quant.output = upper_type_name(ttype);

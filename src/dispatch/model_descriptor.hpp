@@ -92,6 +92,7 @@ struct ModelCapabilityDescriptor {
 
     uint64_t    total_model_bytes         = 0;
     uint64_t    total_global_weight_bytes = 0;
+    uint64_t    total_token_embd_bytes    = 0; // token_embd.weight bytes (CPU-resident when experts are overridden)
     uint64_t    total_lazy_table_bytes    = 0; // CPU-only sparse lookup tables (e.g. PLE/Engram), excluded from GPU weights
     uint32_t    shard_count               = 0;
     uint32_t    total_layers              = 0;

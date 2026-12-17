@@ -766,8 +766,17 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
 
             if (plan.moe_3tier) {
                 plan.moe_cache_slots = 0;
-                const double backbone_frac = (plan.expert_count >= 256) ? 0.06 : ((plan.expert_count >= 64) ? 0.16 : 0.22);
-                est_backbone_mb = std::max<int64_t>(600, (int64_t) ((double) model_mb * backbone_frac));
+                const uint64_t non_exp_layer_bytes = desc.total_non_expert_layer_bytes(true);
+                const uint64_t non_embd_global_bytes = (desc.total_global_weight_bytes > desc.total_token_embd_bytes)
+                    ? (desc.total_global_weight_bytes - desc.total_token_embd_bytes)
+                    : 0ULL;
+                if (desc.has_tensor_inventory && non_exp_layer_bytes >= 16ULL * 1024ULL * 1024ULL) {
+                    // Exact GPU-resident trunk + non-embedding global head/norms from GGUF inventory.
+                    est_backbone_mb = bytes_to_mib_ceil(non_exp_layer_bytes + non_embd_global_bytes);
+                } else {
+                    const double backbone_frac = (plan.expert_count >= 256) ? 0.06 : ((plan.expert_count >= 64) ? 0.16 : 0.22);
+                    est_backbone_mb = std::max<int64_t>(600, (int64_t) ((double) model_mb * backbone_frac));
+                }
                 if (plan.moe_cache_size == 0) {
                     if (plan.prefill_chunk_size > 0) {
                         selected_moe_ubatch = plan.prefill_chunk_size;
