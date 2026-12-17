@@ -210,12 +210,24 @@ struct TensorScanAccum {
     RoleQuantAccum shared_experts;
     RoleQuantAccum routed_experts;
     RoleQuantAccum routed_experts_down;
+    RoleQuantAccum lazy_lookup_tables;
     RoleQuantAccum all_matrix_weights;
 };
 
 bool starts_with(const std::string & s, const char * prefix) {
     const size_t len = std::strlen(prefix);
     return s.size() >= len && s.compare(0, len, prefix) == 0;
+}
+
+// Sparse CPU-only lookup tables (e.g. per_layer_token_embd.weight / Engram PLE tables)
+// are mapped lazily and gathered via ggml_get_rows, so they never enter GPU weights.
+bool is_sparse_lazy_lookup_table(const std::string & name) {
+    return name == "per_layer_token_embd.weight" ||
+           name == "per_layer_token_embd" ||
+           starts_with(name, "per_layer_token_embd.") ||
+           starts_with(name, "per_layer_tok_embd.") ||
+           starts_with(name, "engram_embd.") ||
+           starts_with(name, "engram_table.");
 }
 
 bool parse_blk_tensor(const std::string & name, uint32_t & out_layer, std::string & out_suffix) {
@@ -298,6 +310,11 @@ void scan_gguf_tensors(
         uint32_t    layer_idx = 0;
         std::string suffix;
         if (!parse_blk_tensor(name, layer_idx, suffix)) {
+            if (is_sparse_lazy_lookup_table(name)) {
+                desc.total_lazy_table_bytes += bytes;
+                qacc.lazy_lookup_tables.add(ttype, bytes);
+                continue;
+            }
             desc.total_global_weight_bytes += bytes;
             if (name == "token_embd.weight") {
                 desc.quant.embeddings = upper_type_name(ttype);
@@ -731,12 +748,13 @@ ModelCapabilityDescriptor ModelCapabilityDescriptor::from_gguf_context(
     }
 
     // 3. Populate per-role FILE quant types (preserving file type; runtime repacks stay in planner)
-    desc.quant.attention      = qacc.attention.dominant();
-    desc.quant.router_gates   = qacc.router_gates.dominant();
-    desc.quant.shared_experts = qacc.shared_experts.dominant();
-    desc.quant.routed_experts = !qacc.routed_experts_down.bytes_by_type.empty()
+    desc.quant.attention          = qacc.attention.dominant();
+    desc.quant.router_gates       = qacc.router_gates.dominant();
+    desc.quant.shared_experts     = qacc.shared_experts.dominant();
+    desc.quant.routed_experts     = !qacc.routed_experts_down.bytes_by_type.empty()
         ? qacc.routed_experts_down.dominant()
         : qacc.routed_experts.dominant();
+    desc.quant.lazy_lookup_tables = qacc.lazy_lookup_tables.dominant();
     if (desc.quant.output == "UNKNOWN" && desc.quant.embeddings != "UNKNOWN") {
         desc.quant.output      = desc.quant.embeddings;
         desc.quant.output_tied = true;
@@ -1055,6 +1073,13 @@ uint64_t ModelCapabilityDescriptor::max_layer_weight_bytes() const noexcept {
     return best;
 }
 
+uint64_t ModelCapabilityDescriptor::gpu_eligible_model_bytes() const noexcept {
+    if (total_model_bytes > total_lazy_table_bytes) {
+        return total_model_bytes - total_lazy_table_bytes;
+    }
+    return total_model_bytes;
+}
+
 uint64_t ModelCapabilityDescriptor::kv_budget_bytes(
     uint32_t  n_ctx,
     ggml_type kv_type_k,
@@ -1173,6 +1198,7 @@ std::string ModelCapabilityDescriptor::to_json() const {
     j["tokenizer_model"]           = tokenizer_model;
     j["total_model_bytes"]         = total_model_bytes;
     j["total_global_weight_bytes"] = total_global_weight_bytes;
+    j["total_lazy_table_bytes"]    = total_lazy_table_bytes;
     j["shard_count"]               = shard_count;
     j["total_layers"]              = total_layers;
     j["trunk_layers"]              = trunk_layers;
@@ -1209,13 +1235,14 @@ std::string ModelCapabilityDescriptor::to_json() const {
     j["indexer_kpool_row"]         = indexer_kpool_row;
 
     j["quant"] = {
-        {"attention",      quant.attention},
-        {"router_gates",   quant.router_gates},
-        {"shared_experts", quant.shared_experts},
-        {"routed_experts", quant.routed_experts},
-        {"embeddings",     quant.embeddings},
-        {"output",         quant.output},
-        {"output_tied",    quant.output_tied},
+        {"attention",          quant.attention},
+        {"router_gates",       quant.router_gates},
+        {"shared_experts",     quant.shared_experts},
+        {"routed_experts",     quant.routed_experts},
+        {"embeddings",         quant.embeddings},
+        {"lazy_lookup_tables", quant.lazy_lookup_tables},
+        {"output",             quant.output},
+        {"output_tied",        quant.output_tied},
     };
 
     json larr = json::array();
@@ -1271,6 +1298,7 @@ ModelCapabilityDescriptor ModelCapabilityDescriptor::from_json(const std::string
         d.tokenizer_model           = j.value("tokenizer_model", "");
         d.total_model_bytes         = j.value("total_model_bytes", 0ULL);
         d.total_global_weight_bytes = j.value("total_global_weight_bytes", 0ULL);
+        d.total_lazy_table_bytes    = j.value("total_lazy_table_bytes", 0ULL);
         d.shard_count               = j.value("shard_count", 0u);
         d.total_layers              = j.value("total_layers", 0u);
         d.trunk_layers              = j.value("trunk_layers", 0u);
@@ -1308,13 +1336,14 @@ ModelCapabilityDescriptor ModelCapabilityDescriptor::from_json(const std::string
 
         if (j.contains("quant") && j["quant"].is_object()) {
             const auto & q = j["quant"];
-            d.quant.attention      = q.value("attention", "UNKNOWN");
-            d.quant.router_gates   = q.value("router_gates", "UNKNOWN");
-            d.quant.shared_experts = q.value("shared_experts", "UNKNOWN");
-            d.quant.routed_experts = q.value("routed_experts", "UNKNOWN");
-            d.quant.embeddings     = q.value("embeddings", "UNKNOWN");
-            d.quant.output         = q.value("output", "UNKNOWN");
-            d.quant.output_tied    = q.value("output_tied", false);
+            d.quant.attention          = q.value("attention", "UNKNOWN");
+            d.quant.router_gates       = q.value("router_gates", "UNKNOWN");
+            d.quant.shared_experts     = q.value("shared_experts", "UNKNOWN");
+            d.quant.routed_experts     = q.value("routed_experts", "UNKNOWN");
+            d.quant.embeddings         = q.value("embeddings", "UNKNOWN");
+            d.quant.lazy_lookup_tables = q.value("lazy_lookup_tables", "UNKNOWN");
+            d.quant.output             = q.value("output", "UNKNOWN");
+            d.quant.output_tied        = q.value("output_tied", false);
         }
 
         if (j.contains("layers") && j["layers"].is_array()) {

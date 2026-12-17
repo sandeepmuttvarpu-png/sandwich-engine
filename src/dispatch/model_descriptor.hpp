@@ -69,13 +69,14 @@ struct LayerCapability {
 
 // File quantization types stored in the GGUF (without baking in runtime repacking assumptions).
 struct RoleQuantProfile {
-    std::string attention      = "UNKNOWN";
-    std::string router_gates   = "UNKNOWN";
-    std::string shared_experts = "UNKNOWN";
-    std::string routed_experts = "UNKNOWN";
-    std::string embeddings     = "UNKNOWN";
-    std::string output         = "UNKNOWN";
-    bool        output_tied    = false;
+    std::string attention          = "UNKNOWN";
+    std::string router_gates       = "UNKNOWN";
+    std::string shared_experts     = "UNKNOWN";
+    std::string routed_experts     = "UNKNOWN";
+    std::string embeddings         = "UNKNOWN";
+    std::string lazy_lookup_tables = "UNKNOWN"; // CPU-only sparse lookup tables (e.g. per_layer_token_embd.weight)
+    std::string output             = "UNKNOWN";
+    bool        output_tied        = false;
 };
 
 // Architecture-agnostic model capability descriptor derived strictly from GGUF headers and tensor inventory.
@@ -91,6 +92,7 @@ struct ModelCapabilityDescriptor {
 
     uint64_t    total_model_bytes         = 0;
     uint64_t    total_global_weight_bytes = 0;
+    uint64_t    total_lazy_table_bytes    = 0; // CPU-only sparse lookup tables (e.g. PLE/Engram), excluded from GPU weights
     uint32_t    shard_count               = 0;
     uint32_t    total_layers              = 0;
     uint32_t    trunk_layers              = 0;
@@ -146,6 +148,7 @@ struct ModelCapabilityDescriptor {
     uint64_t total_expert_bytes(bool include_nextn = false) const noexcept;
     uint64_t active_expert_bytes_per_token(bool include_nextn = false) const noexcept;
     uint64_t max_layer_weight_bytes() const noexcept;
+    uint64_t gpu_eligible_model_bytes() const noexcept;
 
     // Exact KV + recurrent + indexer buffer budget in bytes for (n_ctx, kv_type_k, kv_type_v).
     uint64_t kv_budget_bytes(
