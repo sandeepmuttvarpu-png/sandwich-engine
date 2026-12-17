@@ -3938,9 +3938,17 @@ private:
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
+            const int64_t t_draft_start_us = ggml_time_us();
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
             });
+            const int64_t dt_draft_us = std::max<int64_t>(0, ggml_time_us() - t_draft_start_us);
+            const uint64_t per_slot_us = (uint64_t) dt_draft_us / drafting.size();
+            for (server_slot * slot_ptr : drafting) {
+                if (slot_ptr->stats.is_set()) {
+                    slot_ptr->stats.t_draft_us += per_slot_us;
+                }
+            }
         }
 
         // make checkpoints if needed
@@ -4716,19 +4724,36 @@ private:
         }
 
         bool has_output = false;
+        std::vector<int32_t> gen_slot_ids;
         for (int i = off; i < off + batch.view.size(); ++i) {
-            has_output |= batch.tokens[i].output;
+            const auto & t = batch.tokens[i];
+            has_output |= t.output;
+            if (!t.is_prompt && t.id_slot >= 0 && t.id_slot < (int32_t) slots.size()) {
+                if (std::find(gen_slot_ids.begin(), gen_slot_ids.end(), t.id_slot) == gen_slot_ids.end()) {
+                    gen_slot_ids.push_back(t.id_slot);
+                }
+            }
         }
 
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
+        const int64_t t_verify_start_us = gen_slot_ids.empty() ? 0 : ggml_time_us();
         queue_tasks.yield_to_queue([&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
         });
+        if (!gen_slot_ids.empty()) {
+            const uint64_t per_slot_verify_us =
+                (uint64_t) std::max<int64_t>(0, ggml_time_us() - t_verify_start_us) / gen_slot_ids.size();
+            for (int32_t sid : gen_slot_ids) {
+                if (slots[sid].stats.is_set()) {
+                    slots[sid].stats.t_verify_us += per_slot_verify_us;
+                }
+            }
+        }
 
         if (ret != 0) {
             {
@@ -4788,9 +4813,19 @@ private:
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
             bool ok = true;
+            const int64_t t_proc_start_us = gen_slot_ids.empty() ? 0 : ggml_time_us();
             queue_tasks.yield_to_queue([&]() {
                 ok = common_speculative_process(spec.get(), batch.view);
             });
+            if (!gen_slot_ids.empty()) {
+                const uint64_t per_slot_proc_us =
+                    (uint64_t) std::max<int64_t>(0, ggml_time_us() - t_proc_start_us) / gen_slot_ids.size();
+                for (int32_t sid : gen_slot_ids) {
+                    if (slots[sid].stats.is_set()) {
+                        slots[sid].stats.t_draft_proc_us += per_slot_proc_us;
+                    }
+                }
+            }
 
             if (!ok) {
                 SRV_ERR("%s", "failed to process speculative batch\n");

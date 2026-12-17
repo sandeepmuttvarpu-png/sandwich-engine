@@ -420,6 +420,9 @@ struct server_slot_stats {
     uint64_t n_draft_tokens      = 0;
     uint64_t n_draft_accepted    = 0;
     uint64_t n_draft_verif_steps = 0;
+    uint64_t t_draft_us          = 0; // Draft proposal wall time (common_speculative_draft)
+    uint64_t t_draft_proc_us     = 0; // Draft context state update / feature injection during decode
+    uint64_t t_verify_us         = 0; // Target verification decode + sync wall time (non-prompt batches)
 
     // these are absolute timestamps (in us)
     // note: must be signed - they are subtracted before the later ones are set

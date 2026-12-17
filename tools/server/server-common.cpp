@@ -156,8 +156,18 @@ json server_slot_stats::to_json() const {
     };
 
     if (n_draft_tokens > 0) {
-        base["draft_n"]          = n_draft_tokens;
-        base["draft_n_accepted"] = n_draft_accepted;
+        const uint64_t n_rejected = n_draft_tokens >= n_draft_accepted ? n_draft_tokens - n_draft_accepted : 0;
+        const double mean_committed = n_draft_verif_steps > 0
+            ? 1.0 + (double) n_draft_accepted / (double) n_draft_verif_steps
+            : 0.0;
+        base["draft_n"]              = n_draft_tokens;
+        base["draft_n_accepted"]     = n_draft_accepted;
+        base["draft_n_rejected"]     = n_rejected;
+        base["draft_n_verif_steps"]  = n_draft_verif_steps;
+        base["draft_mean_committed"] = mean_committed;
+        base["draft_ms"]             = (double) t_draft_us / 1000.0;
+        base["draft_inject_ms"]      = (double) t_draft_proc_us / 1000.0;
+        base["verify_ms"]            = (double) t_verify_us / 1000.0;
     }
 
     return base;
