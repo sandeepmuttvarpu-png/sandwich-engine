@@ -1385,10 +1385,14 @@ void sandwich_auto_dispatch(common_params & params) {
     req.n_threads               = params.cpuparams.n_threads;
     req.vram_guard              = params.vram_guard;
     req.sandwich_predict        = params.sandwich_predict;
-    req.explicit_non_model_spec = !params.speculative.types.empty() &&
-        (params.speculative.types[0] == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE ||
-         params.speculative.types[0] == COMMON_SPECULATIVE_TYPE_NGRAM_MOD ||
-         params.speculative.types[0] == COMMON_SPECULATIVE_TYPE_NONE);
+    const bool explicit_draft_mtp = std::any_of(
+        params.speculative.types.begin(), params.speculative.types.end(),
+        [](common_speculative_type t) { return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP; });
+    const bool explicit_non_model_type = !params.speculative.types.empty() &&
+        (params.speculative.types.back() == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE ||
+         params.speculative.types.back() == COMMON_SPECULATIVE_TYPE_NGRAM_MOD ||
+         params.speculative.types.back() == COMMON_SPECULATIVE_TYPE_NONE);
+    req.explicit_non_model_spec = explicit_non_model_type && !params.native_mtp && !explicit_draft_mtp;
     req.explicit_drafter_path   = params.speculative.draft.mparams.path;
     req.drafter_gpu_layers      = params.speculative.draft.n_gpu_layers;
     req.moe_3tier               = params.moe_3tier;
@@ -1411,8 +1415,8 @@ void sandwich_auto_dispatch(common_params & params) {
     req.turboquant_varn         = params.turboquant_varn;
     req.asym_prefetch           = params.asym_prefetch;
     req.kva_prefill             = params.kva_prefill;
-    req.native_mtp              = params.native_mtp;
-    req.load_mtp                = params.load_mtp;
+    req.native_mtp              = params.native_mtp || explicit_draft_mtp;
+    req.load_mtp                = params.load_mtp || explicit_draft_mtp;
     req.jit_down_quant          = params.jit_down_quant;
 
     if (const char * _sp = std::getenv("SANDWICH_DISPATCH_PRINT"); _sp != nullptr && _sp[0] != '\0') {
@@ -1519,9 +1523,14 @@ void sandwich_auto_dispatch(common_params & params) {
     if (plan.is_mla) {
         params.latent_mla = true;
     }
-    if (params.native_mtp || params.load_mtp) {
+    if (params.native_mtp || params.load_mtp || plan.spec_type == "draft-mtp") {
         params.native_mtp = true;
         params.load_mtp   = true;
+        if (plan.spec_type == "draft-mtp" &&
+            std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                      COMMON_SPECULATIVE_TYPE_DRAFT_MTP) == params.speculative.types.end()) {
+            params.speculative.types.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_MTP);
+        }
     }
 
     params.tensor_buft_overrides.clear();
@@ -1607,6 +1616,8 @@ void sandwich_auto_dispatch(common_params & params) {
     if (!params.speculative.draft.mparams.path.empty()) {
         _cmd << " -md \"" << params.speculative.draft.mparams.path << "\""
              << " -ngld " << params.speculative.draft.n_gpu_layers;
+    } else if (params.native_mtp || plan.spec_type == "draft-mtp") {
+        _cmd << " --native-mtp";
     }
     if (params.moe_cache_slots > 0) {
         _cmd << " --moe-cache-slots " << params.moe_cache_slots;

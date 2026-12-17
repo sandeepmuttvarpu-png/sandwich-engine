@@ -896,7 +896,7 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
         plan.kv_type_k     = kv_policy.type_k;
         plan.kv_type_v     = kv_policy.type_v;
 
-        if (plan.drafter_path.empty() && !req.explicit_non_model_spec) {
+        if (plan.drafter_path.empty() && !req.explicit_non_model_spec && !req.native_mtp) {
             plan.drafter_path = find_compatible_drafter(req.model.path, desc);
         }
         if (!plan.drafter_path.empty()) {
@@ -909,6 +909,8 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
             if (plan.drafter_gpu_layers < 0) {
                 plan.drafter_gpu_layers = (plan.gpu_total_vram_mb >= 6000) ? 99 : 0;
             }
+        } else if (req.native_mtp) {
+            plan.spec_type = "draft-mtp";
         }
     } else {
         // DENSE TRANSFORMER
@@ -917,7 +919,7 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
 
         bool route_kv_to_host = kv_policy.long_ctx_host_placement;
 
-        if (plan.drafter_path.empty() && !req.explicit_non_model_spec) {
+        if (plan.drafter_path.empty() && !req.explicit_non_model_spec && !req.native_mtp) {
             plan.drafter_path = find_compatible_drafter(req.model.path, desc);
         }
 
@@ -983,7 +985,9 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
             plan.no_kv_offload = route_kv_to_host;
             plan.kv_type_k     = kv_policy.type_k;
             plan.kv_type_v     = kv_policy.type_v;
-            if (!req.explicit_non_model_spec) {
+            if (req.native_mtp) {
+                plan.spec_type  = "draft-mtp";
+            } else if (!req.explicit_non_model_spec) {
                 plan.spec_type  = "ngram-simple";
                 plan.spec_n_max = 5;
             } else {
