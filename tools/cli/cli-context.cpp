@@ -384,6 +384,12 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
             timings.predicted_ms         = t.value("predicted_ms",         0.0);
             timings.draft_n              = t.value("draft_n",              0);
             timings.draft_n_accepted     = t.value("draft_n_accepted",     0);
+            timings.draft_n_rejected     = t.value("draft_n_rejected",     0);
+            timings.draft_n_verif_steps  = t.value("draft_n_verif_steps",  0);
+            timings.draft_mean_committed = t.value("draft_mean_committed", 0.0);
+            timings.draft_ms             = t.value("draft_ms",             0.0);
+            timings.draft_inject_ms      = t.value("draft_inject_ms",      0.0);
+            timings.verify_ms            = t.value("verify_ms",            0.0);
         }
         if (!chunk.contains("choices") || !chunk.at("choices").is_array() || chunk.at("choices").empty()) {
             return;
@@ -684,8 +690,10 @@ int cli_context::run() {
                     ? (100.0 * (double) timings.draft_n_accepted / (double) timings.draft_n)
                     : 0.0;
                 ui::show_info(string_format(
-                    "[ Speculation: drafts_offered=%d | drafts_accepted=%d | accept_rate=%.1f%% ]",
-                    timings.draft_n, timings.draft_n_accepted, accept_rate
+                    "[ Speculation: drafts_offered=%d | drafts_accepted=%d | drafts_rejected=%d | accept_rate=%.1f%% | verif_cycles=%d | mean_committed=%.2f | draft_ms=%.1f | inject_ms=%.1f | verify_ms=%.1f ]",
+                    timings.draft_n, timings.draft_n_accepted, timings.draft_n_rejected,
+                    accept_rate, timings.draft_n_verif_steps, timings.draft_mean_committed,
+                    timings.draft_ms, timings.draft_inject_ms, timings.verify_ms
                 ));
             }
             sandwich_telemetry_print();

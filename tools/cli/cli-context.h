@@ -22,6 +22,12 @@ struct cli_timings {
     double total_ms             = 0.0;
     int32_t draft_n             = 0;
     int32_t draft_n_accepted    = 0;
+    int32_t draft_n_rejected    = 0;
+    int32_t draft_n_verif_steps = 0;
+    double  draft_mean_committed = 0.0;
+    double  draft_ms            = 0.0;
+    double  draft_inject_ms     = 0.0;
+    double  verify_ms           = 0.0;
 };
 
 struct cli_context_impl;
