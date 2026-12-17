@@ -1005,63 +1005,78 @@ struct llama_moe_cache::impl {
             if (any_active_group) {
                 const size_t configured_cap = warm_ram_bytes > 0 ? warm_ram_bytes : 12ULL * 1024 * 1024 * 1024;
                 const uint64_t mem_avail_b = llama_moe_cache_detail::read_linux_mem_available_bytes();
-                const size_t effective_cap = llama_moe_cache_detail::warm_pool_effective_cap_bytes(configured_cap, mem_avail_b);
+                const uint64_t lazy_table_bytes = (model.per_layer_tok_embd != nullptr)
+                    ? (uint64_t) ggml_nbytes(model.per_layer_tok_embd)
+                    : 0ULL;
+                const auto budget = llama_moe_cache_detail::warm_pool_compute_budget(
+                    configured_cap, mem_avail_b, lazy_table_bytes);
 
-                auto plans = llama_moe_cache_detail::partition_warm_pool_groups(group_specs, effective_cap);
-                size_t needed_bytes = 0;
-                for (const auto & pl : plans) {
-                    needed_bytes += pl.pool_bytes;
-                }
-                // Keep reclaimed headroom above 100% of existing experts unallocated for OS page cache
-                size_t target_cap = std::min<size_t>(effective_cap, needed_bytes);
-                void * mem = nullptr;
-                while (target_cap > 0) {
-                    int ret = posix_memalign(&mem, 2 * 1024 * 1024, target_cap);
-                    if (ret == 0 && mem != nullptr) {
-                        break;
+                if (!budget.feasible || budget.effective_cap == 0) {
+                    LLAMA_LOG_WARN("%s: Tier 2 WARM DDR5 pool NO-GO (MemAvailable=%.2f GiB, lazy_table=%.2f GiB, reserve=%.2f GiB); leaving Tier-2 unallocated\n",
+                        __func__,
+                        mem_avail_b / 1024.0 / 1024.0 / 1024.0,
+                        lazy_table_bytes / 1024.0 / 1024.0 / 1024.0,
+                        budget.total_reserve / 1024.0 / 1024.0 / 1024.0);
+                } else {
+                    auto plans = llama_moe_cache_detail::partition_warm_pool_groups(group_specs, budget.effective_cap);
+                    size_t needed_bytes = 0;
+                    for (const auto & pl : plans) {
+                        needed_bytes += pl.pool_bytes;
                     }
-                    if (target_cap > 1024ULL * 1024 * 1024) {
-                        target_cap -= 1024ULL * 1024 * 1024;
-                    } else if (target_cap > 64ULL * 1024 * 1024) {
-                        target_cap /= 2;
-                    } else {
-                        mem = malloc(target_cap);
-                        break;
-                    }
-                }
-
-                if (mem != nullptr) {
-                    if (target_cap < needed_bytes) {
-                        plans = llama_moe_cache_detail::partition_warm_pool_groups(group_specs, target_cap);
-                    }
-                    tier_engine.pool_mem      = mem;
-                    tier_engine.pool_capacity = target_cap;
-                    tier_engine.group_pools.resize(groups.size());
-
-                    int32_t total_slots = 0;
-                    size_t  total_pool_bytes = 0;
-                    for (size_t ig = 0; ig < groups.size(); ++ig) {
-                        const auto & pl = plans[ig];
-                        uint8_t * seg_base = pl.n_slots > 0 ? ((uint8_t *)mem + pl.base_offset) : nullptr;
-                        tier_engine.group_pools[ig].init_lru(seg_base, pl.base_offset, pl.slot_stride, pl.n_slots);
-                        total_slots      += pl.n_slots;
-                        total_pool_bytes += pl.pool_bytes;
-                        if (pl.slot_stride > 0) {
-                            LLAMA_LOG_INFO("%s: Tier 2 WARM group %zu (%zu layers): stride=%zu B, slots=%d, pool=%.2f MiB, offset=%zu\n",
-                                __func__, ig, groups[ig].layers.size(), pl.slot_stride, pl.n_slots,
-                                pl.pool_bytes / 1024.0 / 1024.0, pl.base_offset);
+                    // Keep reclaimed headroom above 100% of existing experts unallocated for OS page cache
+                    size_t target_cap = std::min<size_t>(budget.effective_cap, needed_bytes);
+                    void * mem = nullptr;
+                    while (target_cap > 0) {
+                        int ret = posix_memalign(&mem, 2 * 1024 * 1024, target_cap);
+                        if (ret == 0 && mem != nullptr) {
+                            break;
+                        }
+                        if (target_cap > 1024ULL * 1024 * 1024) {
+                            target_cap -= 1024ULL * 1024 * 1024;
+                        } else if (target_cap > 64ULL * 1024 * 1024) {
+                            target_cap /= 2;
+                        } else {
+                            mem = malloc(target_cap);
+                            break;
                         }
                     }
-                    GGML_ASSERT(total_pool_bytes <= target_cap);
-                    GGML_ASSERT(target_cap <= effective_cap);
-                    tier_engine.enabled = (total_slots > 0);
+
+                    if (mem != nullptr) {
+                        if (target_cap < needed_bytes) {
+                            plans = llama_moe_cache_detail::partition_warm_pool_groups(group_specs, target_cap);
+                        }
+                        tier_engine.pool_mem      = mem;
+                        tier_engine.pool_capacity = target_cap;
+                        tier_engine.group_pools.resize(groups.size());
+
+                        int32_t total_slots = 0;
+                        size_t  total_pool_bytes = 0;
+                        for (size_t ig = 0; ig < groups.size(); ++ig) {
+                            const auto & pl = plans[ig];
+                            uint8_t * seg_base = pl.n_slots > 0 ? ((uint8_t *)mem + pl.base_offset) : nullptr;
+                            tier_engine.group_pools[ig].init_lru(seg_base, pl.base_offset, pl.slot_stride, pl.n_slots);
+                            total_slots      += pl.n_slots;
+                            total_pool_bytes += pl.pool_bytes;
+                            if (pl.slot_stride > 0) {
+                                LLAMA_LOG_INFO("%s: Tier 2 WARM group %zu (%zu layers): stride=%zu B, slots=%d, pool=%.2f MiB, offset=%zu\n",
+                                    __func__, ig, groups[ig].layers.size(), pl.slot_stride, pl.n_slots,
+                                    pl.pool_bytes / 1024.0 / 1024.0, pl.base_offset);
+                            }
+                        }
+                        GGML_ASSERT(total_pool_bytes <= target_cap);
+                        GGML_ASSERT(target_cap <= budget.effective_cap);
+                        tier_engine.enabled = (total_slots > 0);
 
 #ifdef MADV_HUGEPAGE
-                    madvise(mem, target_cap, MADV_HUGEPAGE);
+                        madvise(mem, target_cap, MADV_HUGEPAGE);
 #endif
-                    LLAMA_LOG_INFO("%s: Tier 2 WARM DDR5 pool allocated: %.2f GiB effective cap (%.2f MiB committed across %zu groups, %d total warm slots, 2MB THP-aligned)\n",
-                        __func__, target_cap / 1024.0 / 1024.0 / 1024.0,
-                        total_pool_bytes / 1024.0 / 1024.0, groups.size(), total_slots);
+                        LLAMA_LOG_INFO("%s: Tier 2 WARM DDR5 pool allocated: %.2f GiB committed (effective cap %.2f GiB, reserve %.2f GiB, reclaimed %.2f MiB, %zu groups, %d slots, 2MB THP-aligned)\n",
+                            __func__, total_pool_bytes / 1024.0 / 1024.0 / 1024.0,
+                            budget.effective_cap / 1024.0 / 1024.0 / 1024.0,
+                            budget.total_reserve / 1024.0 / 1024.0 / 1024.0,
+                            (budget.effective_cap > total_pool_bytes ? (budget.effective_cap - total_pool_bytes) : 0) / 1024.0 / 1024.0,
+                            groups.size(), total_slots);
+                    }
                 }
 
 #ifdef GGML_USE_IO_URING

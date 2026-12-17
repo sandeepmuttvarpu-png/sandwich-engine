@@ -539,6 +539,12 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
     const uint64_t explicit_shard_bytes = sandwich_total_model_file_bytes(req.model, gguf_ctx.get());
     plan.total_model_bytes = (explicit_shard_bytes > desc.total_model_bytes) ? explicit_shard_bytes : desc.total_model_bytes;
     plan.model_total_mb    = plan.total_model_bytes / (1024ULL * 1024ULL);
+    // Sparse CPU-only lookup tables (e.g. per_layer_token_embd) stay demand-paged in host RAM
+    // and never consume GPU VRAM weights or MoE backbone budget.
+    const uint64_t gpu_model_bytes = (plan.total_model_bytes > desc.total_lazy_table_bytes)
+        ? (plan.total_model_bytes - desc.total_lazy_table_bytes)
+        : plan.total_model_bytes;
+    plan.projected_lazy_table_mb = bytes_to_mib_ceil(desc.total_lazy_table_bytes);
 
     plan.n_ctx_eval = (req.n_ctx > 0) ? req.n_ctx : 4096;
 
@@ -636,12 +642,12 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
     bool moe_full_fit = false;
     if (plan.is_moe) {
         const size_t total_free_vram = gpu_free_vram_b;
-        const int64_t model_mb = bytes_to_mib_ceil(plan.total_model_bytes);
+        const int64_t model_mb = bytes_to_mib_ceil(gpu_model_bytes);
         const int64_t compute_vmm_mb = base_budget.compute_load_mb + base_budget.compute_lazy_vmm_mb;
         const DriverVramProjection full_moe_proj = project_driver_vram_for_layers(
-            desc, plan.total_model_bytes, static_cast<uint32_t>(plan.n_ctx_eval),
+            desc, gpu_model_bytes, static_cast<uint32_t>(plan.n_ctx_eval),
             kv_policy.ggml_k, kv_policy.ggml_v, static_cast<int32_t>(total_blocks + 1), false, base_budget);
-        const bool fits_in_vram = (safe_vram_cap_mb > 0 && plan.total_model_bytes > 0 &&
+        const bool fits_in_vram = (safe_vram_cap_mb > 0 && gpu_model_bytes > 0 &&
                                    full_moe_proj.total_driver_mb <= safe_vram_cap_mb);
 
         if (fits_in_vram && plan.moe_cache_size == 0 && plan.moe_cache_slots <= 0) {
@@ -684,7 +690,16 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
                 std::fclose(fmem);
             }
             if (avail_ram_mb > 0 && plan.moe_warm_ram_mb > 0) {
-                plan.moe_warm_ram_mb = (int32_t) effective_host_budget_mb((uint64_t) plan.moe_warm_ram_mb, avail_ram_mb);
+                const HostBudgetEvaluation host_eval = evaluate_host_ram_budget(
+                    (uint64_t) plan.moe_warm_ram_mb, avail_ram_mb, plan.projected_lazy_table_mb);
+                plan.host_ram_feasible = host_eval.feasible;
+                plan.moe_warm_ram_mb   = (int32_t) host_eval.effective_cap_mb;
+                if (!host_eval.feasible) {
+                    plan.host_ram_reason = "NO-GO: sparse lazy table (" +
+                        std::to_string(plan.projected_lazy_table_mb) + " MiB) + viable warm pool exceeds MemAvailable (" +
+                        std::to_string(avail_ram_mb) + " MiB)";
+                    LOG_WRN("🥪 [Sandwich Auto-Dispatch] %s\n", plan.host_ram_reason.c_str());
+                }
             }
 #endif
             plan.gpu_layers       = 99;
@@ -784,7 +799,7 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
             draft_budget.extra_reserved_mb = drafter_headroom_mb;
 
             const int32_t opt_layers = calculate_optimal_layers(
-                desc, plan.total_model_bytes, static_cast<uint32_t>(plan.n_ctx_eval),
+                desc, gpu_model_bytes, static_cast<uint32_t>(plan.n_ctx_eval),
                 kv_policy.ggml_k, kv_policy.ggml_v, route_kv_to_host, safe_vram_cap_mb, draft_budget);
             const int32_t target_gpu_layers = resolve_dense_offload(opt_layers);
             const bool predict_asymmetric_split = (target_gpu_layers == 0);
@@ -794,7 +809,7 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
                 plan.use_split_kv = true;
             }
             const DriverVramProjection chosen_proj = project_driver_vram_for_layers(
-                desc, plan.total_model_bytes, static_cast<uint32_t>(plan.n_ctx_eval),
+                desc, gpu_model_bytes, static_cast<uint32_t>(plan.n_ctx_eval),
                 kv_policy.ggml_k, kv_policy.ggml_v, target_gpu_layers, route_kv_to_host, draft_budget);
             assign_projection(chosen_proj);
 
@@ -813,7 +828,7 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
             plan.early_exit_thresh  = predict_asymmetric_split ? 0.0f : 0.92f;
         } else {
             const int32_t opt_layers = calculate_optimal_layers(
-                desc, plan.total_model_bytes, static_cast<uint32_t>(plan.n_ctx_eval),
+                desc, gpu_model_bytes, static_cast<uint32_t>(plan.n_ctx_eval),
                 kv_policy.ggml_k, kv_policy.ggml_v, route_kv_to_host, safe_vram_cap_mb, base_budget);
             const int32_t target_gpu_layers = resolve_dense_offload(opt_layers);
             const bool push_to_ram = (target_gpu_layers == 0);
@@ -823,7 +838,7 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
                 plan.use_split_kv = true;
             }
             const DriverVramProjection chosen_proj = project_driver_vram_for_layers(
-                desc, plan.total_model_bytes, static_cast<uint32_t>(plan.n_ctx_eval),
+                desc, gpu_model_bytes, static_cast<uint32_t>(plan.n_ctx_eval),
                 kv_policy.ggml_k, kv_policy.ggml_v, target_gpu_layers, route_kv_to_host, base_budget);
             assign_projection(chosen_proj);
 

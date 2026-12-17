@@ -33,17 +33,55 @@ inline int64_t incremental_driver_overhead_mb(int64_t full_driver_overhead_mb, i
     return std::max<int64_t>(0, full_driver_overhead_mb - std::max<int64_t>(0, base_cuda_context_mb));
 }
 constexpr double   RAM_RULE_42_RATIO     = 0.70; // Hard invariant: Technique #42 (70% Max Host RAM = 16,552 MB)
-constexpr uint64_t HOST_RAM_CEILING_MB   = 16552;
-constexpr uint64_t HOST_RAM_RESERVE_MB   = 2048; // OS/desktop reserve subtracted from /proc/meminfo MemAvailable
+constexpr uint64_t HOST_RAM_CEILING_MB                = 16552;
+constexpr uint64_t HOST_RAM_RESERVE_MB                = 2048; // OS/desktop reserve subtracted from /proc/meminfo MemAvailable
+constexpr uint64_t HOST_RAM_MAX_LAZY_EXTRA_RESERVE_MB = 8192; // Cap extra page-cache reserve (50% of lazy table, <= 8 GiB)
+constexpr uint64_t MIN_VIABLE_WARM_POOL_MB            = 2048; // Minimum viable Tier-2 warm pool floor (when feasible)
+
+struct HostBudgetEvaluation {
+    bool     feasible         = true;
+    uint64_t effective_cap_mb = 0;
+    uint64_t total_reserve_mb = HOST_RAM_RESERVE_MB;
+    uint64_t extra_reserve_mb = 0;
+};
+
+// Mirror of runtime warm_pool_compute_budget(): scales reserve with sparse lazy lookup table size,
+// caps extra reserve at 8 GiB, floors viable pool at 2 GiB, and returns feasible=false (NO-GO)
+// when available RAM cannot hold base OS reserve + viable pool or the lazy table exceeds MemAvailable.
+inline HostBudgetEvaluation evaluate_host_ram_budget(
+        uint64_t configured_guard_mb,
+        uint64_t mem_available_mb,
+        uint64_t lazy_table_mb = 0,
+        uint64_t min_viable_mb = MIN_VIABLE_WARM_POOL_MB) {
+    HostBudgetEvaluation out;
+    const uint64_t floor_mb = std::min<uint64_t>(configured_guard_mb, min_viable_mb);
+    out.extra_reserve_mb = std::min<uint64_t>(lazy_table_mb / 2ULL, HOST_RAM_MAX_LAZY_EXTRA_RESERVE_MB);
+    out.total_reserve_mb = HOST_RAM_RESERVE_MB + out.extra_reserve_mb;
+
+    if (mem_available_mb == 0) {
+        out.effective_cap_mb = configured_guard_mb;
+        out.feasible         = true;
+        return out;
+    }
+
+    const uint64_t min_needed_mb = HOST_RAM_RESERVE_MB + floor_mb;
+    if (mem_available_mb < min_needed_mb || lazy_table_mb > mem_available_mb) {
+        out.feasible         = false;
+        out.effective_cap_mb = 0;
+        return out;
+    }
+
+    const uint64_t avail_after_reserve = (mem_available_mb > out.total_reserve_mb)
+        ? (mem_available_mb - out.total_reserve_mb)
+        : 0ULL;
+    const uint64_t runtime_cap = std::max<uint64_t>(floor_mb, avail_after_reserve);
+    out.effective_cap_mb = std::min<uint64_t>(configured_guard_mb, runtime_cap);
+    out.feasible         = (out.effective_cap_mb >= floor_mb);
+    return out;
+}
 
 inline uint64_t effective_host_budget_mb(uint64_t configured_guard_mb, uint64_t mem_available_mb) {
-    if (mem_available_mb == 0) {
-        return configured_guard_mb;
-    }
-    const uint64_t runtime_cap = (mem_available_mb > HOST_RAM_RESERVE_MB)
-        ? (mem_available_mb - HOST_RAM_RESERVE_MB)
-        : (mem_available_mb / 2);
-    return std::min<uint64_t>(configured_guard_mb, runtime_cap);
+    return evaluate_host_ram_budget(configured_guard_mb, mem_available_mb, 0).effective_cap_mb;
 }
 constexpr int      FALLBACK_THREADS      = 6;    // Optimal physical P-cores on i7-13620H
 constexpr uint64_t FALLBACK_VRAM_MB      = 7800;
@@ -167,6 +205,9 @@ struct TieringPlan {
     int32_t     moe_cache_slots          = 0;
     size_t      moe_cache_size           = 0;
     int32_t     moe_warm_ram_mb          = 12288;
+    uint64_t    projected_lazy_table_mb  = 0;
+    bool        host_ram_feasible        = true;
+    std::string host_ram_reason;
     bool        moe_cpu_override         = false;
     int32_t     cache_ram_mib            = 0;
     bool        chunked_prefill          = false;
