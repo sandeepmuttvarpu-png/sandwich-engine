@@ -365,6 +365,7 @@ extern "C" {
         bool         jit_down_quant;             // down-quantize CPU layers in-memory to Q2_K
         int32_t      jit_down_quant_start_layer; // first layer to down-quantize (-1 = first CPU layer)
         const char * cpu_cache_path;             // path to load/save down-quantized CPU layer cache (NULL = auto sidecar)
+        const char * dsv41_engram_path;          // optional external Engram/PLE GGUF shard path (NULL = disabled)
 
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights

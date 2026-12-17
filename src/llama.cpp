@@ -426,7 +426,17 @@ static struct llama_model * llama_model_load_from_file_impl(
         };
     }
 
-    const auto [status, model] = llama_model_load(metadata, set_tensor_data, set_tensor_data_ud, path_model, splits, file, params);
+    std::vector<std::string> effective_splits = splits;
+    if (params.dsv41_engram_path != nullptr && params.dsv41_engram_path[0] != '\0') {
+        if (effective_splits.empty() && !path_model.empty()) {
+            effective_splits.push_back(path_model);
+        }
+        if (std::find(effective_splits.begin(), effective_splits.end(), params.dsv41_engram_path) == effective_splits.end()) {
+            effective_splits.emplace_back(params.dsv41_engram_path);
+        }
+    }
+
+    const auto [status, model] = llama_model_load(metadata, set_tensor_data, set_tensor_data_ud, path_model, effective_splits, file, params);
     GGML_ASSERT(status <= 0);
     if (status < 0) {
         if (status == -1) {

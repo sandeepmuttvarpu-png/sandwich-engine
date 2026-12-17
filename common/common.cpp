@@ -2142,6 +2142,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.jit_down_quant              = params.jit_down_quant;
     mparams.jit_down_quant_start_layer  = params.jit_down_quant_start_layer;
     mparams.cpu_cache_path              = params.cpu_cache_path.empty() ? nullptr : params.cpu_cache_path.c_str();
+    mparams.dsv41_engram_path           = params.dsv41_engram_path.empty() ? nullptr : params.dsv41_engram_path.c_str();
 
     return mparams;
 }

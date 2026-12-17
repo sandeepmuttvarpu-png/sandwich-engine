@@ -3802,6 +3802,7 @@ llama_model_params llama_model_default_params() {
         /*.jit_down_quant              =*/ false,
         /*.jit_down_quant_start_layer  =*/ -1,
         /*.cpu_cache_path              =*/ nullptr,
+        /*.dsv41_engram_path           =*/ nullptr,
         /*.vocab_only                  =*/ false,
         /*.check_tensors               =*/ false,
         /*.use_extra_bufts             =*/ true,
