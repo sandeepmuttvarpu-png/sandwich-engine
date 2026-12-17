@@ -1861,15 +1861,18 @@ static int test_turbo_wht_graph(const std::string & arch_filter, const size_t se
     }
 
     struct target_arch {
-        llm_arch arch;
-        bool     moe;
+        llm_arch     arch;
+        bool         moe;
         const char * label;
+        uint32_t     idx_n_head = 0;
+        uint32_t     idx_key_len = 0;
     };
     const std::vector<target_arch> targets = {
         { LLM_ARCH_LLAMA,      false, "standard KV" },
         { LLM_ARCH_DEEPSEEK2,  true,  "MLA" },
         { LLM_ARCH_GEMMA4,     false, "ISWA" },
-        { LLM_ARCH_QWEN4EXP,   true,  "QSA" },
+        { LLM_ARCH_QWEN4EXP,   true,  "QSA idx 64/64 -> 128 pad", 64, 64 },
+        { LLM_ARCH_QWEN4EXP,   true,  "QSA idx 4/128 aligned",     4,  128 },
         { LLM_ARCH_DEEPSEEK32, true,  "k_dsa" },
         { LLM_ARCH_GLM5_NEXT,  true,  "glm5-next" },
         { LLM_ARCH_KIMI_K31,   true,  "kimi-k31" },
@@ -1887,6 +1890,18 @@ static int test_turbo_wht_graph(const std::string & arch_filter, const size_t se
         const char * aname = llama_arch_name(target.arch);
 
         gguf_context_ptr gguf_ctx = get_gguf_ctx(target.arch, target.moe);
+        if (target.idx_n_head > 0) {
+            kv_writer ms(target.arch, gguf_ctx.get());
+            ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, target.idx_n_head);
+        }
+        if (target.idx_key_len > 0) {
+            kv_writer ms(target.arch, gguf_ctx.get());
+            ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, target.idx_key_len);
+            if (target.idx_key_len == 64 && target.arch == LLM_ARCH_QWEN4EXP) {
+                ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT, uint32_t(64));
+                ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS, std::vector<uint32_t>({ 11, 11, 10, 0 }));
+            }
+        }
         llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, { cpu_dev });
 
         llama_context_params ctx_params = llama_context_default_params();
