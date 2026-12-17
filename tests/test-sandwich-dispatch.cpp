@@ -4054,6 +4054,154 @@ static void test_external_engram_path_two_consumers() {
     fs::remove_all(tmp_dir, ec);
 }
 
+static void test_explicit_mtp_bypasses_drafter_discovery() {
+    namespace fs = std::filesystem;
+    printf("[test_explicit_mtp_bypasses_drafter_discovery] Starting...\n");
+
+    const fs::path tmp_dir = fs::temp_directory_path() / ("sandwich_mtp_bypass_" + std::to_string(static_cast<int>(getpid())));
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir);
+
+    const fs::path target_moe_path   = tmp_dir / "qwen4_target.gguf";
+    const fs::path target_dense_path = tmp_dir / "dense_target.gguf";
+    const fs::path draft_path        = tmp_dir / "qwen4_dflash_draft.gguf";
+
+    // Matching tokenizer vocab=256 and embd=2048 so find_compatible_drafter finds draft_path automatically
+    {
+        struct gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "qwen4exp");
+        gguf_set_val_u32(g, "qwen4exp.block_count", 41);
+        gguf_set_val_u32(g, "qwen4exp.embedding_length", 2048);
+        gguf_set_val_u32(g, "qwen4exp.expert_count", 256);
+        gguf_set_val_u32(g, "qwen4exp.expert_used_count", 8);
+        gguf_set_val_u32(g, "qwen4exp.expert_feed_forward_length", 1024);
+        gguf_set_val_u32(g, "qwen4exp.attention.head_count", 16);
+        gguf_set_val_u32(g, "qwen4exp.attention.head_count_kv", 2);
+        gguf_set_val_u32(g, "qwen4exp.attention.key_length", 256);
+        gguf_set_val_u32(g, "qwen4exp.attention.value_length", 256);
+        gguf_set_val_u32(g, "qwen4exp.full_attention_interval", 4);
+        gguf_set_val_u32(g, "qwen4exp.nextn_predict_layers", 1);
+        gguf_set_val_str(g, "tokenizer.ggml.model", "gpt2");
+        std::vector<std::string> tok_strs(256);
+        std::vector<const char *> tok_ptrs(256);
+        for (int i = 0; i < 256; ++i) {
+            tok_strs[i] = "tok_" + std::to_string(i);
+            tok_ptrs[i] = tok_strs[i].c_str();
+        }
+        gguf_set_arr_str(g, "tokenizer.ggml.tokens", tok_ptrs.data(), tok_ptrs.size());
+        SANDWICH_TEST_CHECK(gguf_write_to_file(g, target_moe_path.c_str(), true));
+        gguf_free(g);
+        fs::resize_file(target_moe_path, 15ULL * 1024ULL * 1024ULL * 1024ULL);
+    }
+    {
+        struct gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "llama");
+        gguf_set_val_u32(g, "llama.block_count", 32);
+        gguf_set_val_u32(g, "llama.embedding_length", 2048);
+        gguf_set_val_u32(g, "llama.attention.head_count", 16);
+        gguf_set_val_u32(g, "llama.attention.head_count_kv", 8);
+        gguf_set_val_str(g, "tokenizer.ggml.model", "gpt2");
+        std::vector<std::string> tok_strs(256);
+        std::vector<const char *> tok_ptrs(256);
+        for (int i = 0; i < 256; ++i) {
+            tok_strs[i] = "tok_" + std::to_string(i);
+            tok_ptrs[i] = tok_strs[i].c_str();
+        }
+        gguf_set_arr_str(g, "tokenizer.ggml.tokens", tok_ptrs.data(), tok_ptrs.size());
+        SANDWICH_TEST_CHECK(gguf_write_to_file(g, target_dense_path.c_str(), true));
+        gguf_free(g);
+        fs::resize_file(target_dense_path, 2000ULL * 1024ULL * 1024ULL);
+    }
+    {
+        struct gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "dflash");
+        gguf_set_val_u32(g, "dflash.block_count", 5);
+        gguf_set_val_u32(g, "dflash.embedding_length", 2048);
+        gguf_set_val_u32(g, "dflash.attention.head_count", 16);
+        gguf_set_val_u32(g, "dflash.attention.head_count_kv", 2);
+        gguf_set_val_str(g, "tokenizer.ggml.model", "gpt2");
+        std::vector<std::string> tok_strs(256);
+        std::vector<const char *> tok_ptrs(256);
+        for (int i = 0; i < 256; ++i) {
+            tok_strs[i] = "tok_" + std::to_string(i);
+            tok_ptrs[i] = tok_strs[i].c_str();
+        }
+        gguf_set_arr_str(g, "tokenizer.ggml.tokens", tok_ptrs.data(), tok_ptrs.size());
+        SANDWICH_TEST_CHECK(gguf_write_to_file(g, draft_path.c_str(), true));
+        gguf_free(g);
+        fs::resize_file(draft_path, 64ULL * 1024ULL * 1024ULL); // >= 50 MiB discovery threshold
+    }
+
+    // 1. Unset speculative request still gets automatic drafter discovery
+    {
+        common_params params;
+        params.sandwich_auto = true;
+        params.model.path = target_moe_path.string();
+        params.n_ctx = 4096;
+        params.speculative.types.clear(); // unset (Router / direct API style)
+        sandwich_auto_dispatch(params);
+        SANDWICH_TEST_CHECK(params.speculative.draft.mparams.path == draft_path.string());
+        SANDWICH_TEST_CHECK(!params.native_mtp);
+    }
+
+    // 2. Explicit --native-mtp bypasses find_compatible_drafter and survives auto-dispatch
+    {
+        common_params params;
+        params.sandwich_auto = true;
+        params.model.path = target_moe_path.string();
+        params.n_ctx = 4096;
+        params.native_mtp = true;
+        params.load_mtp = true;
+        params.speculative.types = { COMMON_SPECULATIVE_TYPE_NONE, COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+        sandwich_auto_dispatch(params);
+        SANDWICH_TEST_CHECK(params.speculative.draft.mparams.path.empty());
+        SANDWICH_TEST_CHECK(params.native_mtp && params.load_mtp);
+        SANDWICH_TEST_CHECK(std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                                      COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end());
+    }
+
+    // 3. Explicit --spec-type draft-mtp (without --native-mtp) ALSO bypasses find_compatible_drafter
+    for (const auto & init_types : std::vector<std::vector<common_speculative_type>>{
+            { COMMON_SPECULATIVE_TYPE_DRAFT_MTP },
+            { COMMON_SPECULATIVE_TYPE_NONE, COMMON_SPECULATIVE_TYPE_DRAFT_MTP } }) {
+        common_params params;
+        params.sandwich_auto = true;
+        params.model.path = target_moe_path.string();
+        params.n_ctx = 4096;
+        params.native_mtp = false;
+        params.load_mtp = false;
+        params.speculative.types = init_types;
+        sandwich_auto_dispatch(params);
+        SANDWICH_TEST_CHECK(params.speculative.draft.mparams.path.empty());
+        SANDWICH_TEST_CHECK(params.native_mtp && params.load_mtp);
+        SANDWICH_TEST_CHECK(std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                                      COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end());
+    }
+
+    // 4. Dense target: unset discovers draft_path, explicit req.native_mtp bypasses discovery AND ngram-simple
+    {
+        sandwich::dispatch::DispatchRequest req_unset;
+        req_unset.model.path = target_dense_path.string();
+        req_unset.n_ctx = 4096;
+        req_unset.override_total_vram_mb = 7767;
+        req_unset.override_free_vram_mb  = 7674;
+        req_unset.override_avail_ram_mb  = 16436;
+        const auto pl_unset = sandwich::dispatch::plan_auto_dispatch(req_unset);
+        SANDWICH_TEST_CHECK(pl_unset.drafter_path == draft_path.string());
+        SANDWICH_TEST_CHECK(pl_unset.spec_type == "draft");
+
+        auto req_mtp = req_unset;
+        req_mtp.native_mtp = true;
+        const auto pl_mtp = sandwich::dispatch::plan_auto_dispatch(req_mtp);
+        SANDWICH_TEST_CHECK(pl_mtp.drafter_path.empty());
+        SANDWICH_TEST_CHECK(pl_mtp.spec_type == "draft-mtp");
+    }
+
+    printf("  [PASS] explicit --native-mtp / --spec-type draft-mtp bypass drafter discovery while unset still discovers\n");
+    fs::remove_all(tmp_dir, ec);
+}
+
 int main() {
     printf("=== Running sandwich.cpp Dispatch Subsystem Unit Tests ===\n");
     test_ram_estimator();
@@ -4091,6 +4239,7 @@ int main() {
     test_analytic_ubatch_margin_regression();
     test_moe_warm_ram_mb_user_set_pin();
     test_external_engram_path_two_consumers();
+    test_explicit_mtp_bypasses_drafter_discovery();
     printf("=== All Sandwich Dispatch Tests Passed Successfully! ===\n");
     return 0;
 }
