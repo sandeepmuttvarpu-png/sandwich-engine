@@ -1570,6 +1570,15 @@ void sandwich_auto_dispatch(common_params & params) {
             params.n_gpu_layers, params.cpuparams.n_threads,
             ggml_type_name(params.cache_type_k), ggml_type_name(params.cache_type_v),
             params.moe_warm_ram_mb);
+    if (plan.host_avail_ram_mb > 0 || plan.moe_routed_experts_mb > 0) {
+        if (plan.moe_routed_experts_mb > 0 && plan.moe_3tier) {
+            LOG_INF("   Host Budget:       MemAvailable=%" PRIu64 " MiB, warm_pool=%d MiB (%.1f%% of %" PRIu64 " MiB routed experts)\n",
+                    plan.host_avail_ram_mb, params.moe_warm_ram_mb,
+                    plan.moe_expert_coverage_pct, plan.moe_routed_experts_mb);
+        } else if (plan.host_avail_ram_mb > 0) {
+            LOG_INF("   Host Budget:       MemAvailable=%" PRIu64 " MiB\n", plan.host_avail_ram_mb);
+        }
+    }
     if (!plan.kv_guard_reason.empty()) {
         LOG_INF("   KV:                %s\n", plan.kv_guard_reason.c_str());
     }

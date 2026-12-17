@@ -221,8 +221,11 @@ struct TieringPlan {
     int32_t     moe_cache_slots          = 0;
     size_t      moe_cache_size           = 0;
     int32_t     moe_warm_ram_mb          = 12288;
-    uint64_t    projected_lazy_table_mb  = 0;
-    bool        host_ram_feasible        = true;
+    uint64_t    projected_lazy_table_mb    = 0;
+    uint64_t    host_avail_ram_mb          = 0;
+    uint64_t    moe_routed_experts_mb      = 0;
+    double      moe_expert_coverage_pct    = 0.0;
+    bool        host_ram_feasible          = true;
     bool        host_ram_thrashing_warning = false;
     std::string host_ram_reason;
     std::string host_ram_warning;

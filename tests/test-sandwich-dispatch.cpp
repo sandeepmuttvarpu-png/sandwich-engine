@@ -3516,6 +3516,8 @@ static void test_lazy_table_role_and_gpu_projection_invariance() {
     SANDWICH_TEST_CHECK(pl0.host_ram_feasible  && !pl0.host_ram_thrashing_warning  && pl0.moe_warm_ram_mb  == 14336);
     SANDWICH_TEST_CHECK(pl10.host_ram_feasible &&  pl10.host_ram_thrashing_warning && pl10.moe_warm_ram_mb == 9268);
     SANDWICH_TEST_CHECK(plq8.host_ram_feasible &&  plq8.host_ram_thrashing_warning && plq8.moe_warm_ram_mb == 6196);
+    SANDWICH_TEST_CHECK(pl0.host_avail_ram_mb == 16436 && plq8.host_avail_ram_mb == 16436);
+    SANDWICH_TEST_CHECK(pl0.moe_routed_experts_mb > 0 && plq8.moe_expert_coverage_pct > 0.0 && plq8.moe_expert_coverage_pct < pl0.moe_expert_coverage_pct);
     SANDWICH_TEST_CHECK(!plq8.host_ram_warning.empty());
     SANDWICH_TEST_CHECK(pl40.host_ram_feasible &&  pl40.host_ram_thrashing_warning && pl40.moe_warm_ram_mb == 6196);
     SANDWICH_TEST_CHECK(!pl_nogo.host_ram_feasible && pl_nogo.moe_warm_ram_mb == 0);

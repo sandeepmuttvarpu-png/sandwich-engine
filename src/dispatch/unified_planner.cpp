@@ -639,8 +639,30 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
         return 0;
     };
 
+    // Probe Linux MemAvailable once for plan visibility & host feasibility budgeting
+    uint64_t avail_ram_mb = 0;
+    if (req.override_avail_ram_mb >= 0) {
+        avail_ram_mb = (uint64_t) req.override_avail_ram_mb;
+    } else {
+#if defined(__linux__)
+        if (FILE * fmem = std::fopen("/proc/meminfo", "r")) {
+            char line[256];
+            while (std::fgets(line, sizeof(line), fmem)) {
+                uint64_t kb = 0;
+                if (std::sscanf(line, "MemAvailable: %llu kB", (unsigned long long *) &kb) == 1) {
+                    avail_ram_mb = kb / 1024ULL;
+                    break;
+                }
+            }
+            std::fclose(fmem);
+        }
+#endif
+    }
+    plan.host_avail_ram_mb = avail_ram_mb;
+
     bool moe_full_fit = false;
     if (plan.is_moe) {
+        plan.moe_routed_experts_mb = bytes_to_mib_ceil(desc.total_expert_bytes(true));
         const size_t total_free_vram = gpu_free_vram_b;
         const int64_t model_mb = bytes_to_mib_ceil(gpu_model_bytes);
         const int64_t compute_vmm_mb = base_budget.compute_load_mb + base_budget.compute_lazy_vmm_mb;
@@ -674,21 +696,7 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
             if (plan.moe_warm_ram_mb > 16552) {
                 plan.moe_warm_ram_mb = 16384;
             }
-            // Dynamic host budget: min(configured_guard, MemAvailable - HOST_RAM_RESERVE_MB)
-            uint64_t avail_ram_mb = 0;
-            if (req.override_avail_ram_mb >= 0) {
-                avail_ram_mb = (uint64_t) req.override_avail_ram_mb;
-            } else if (FILE * fmem = std::fopen("/proc/meminfo", "r")) {
-                char line[256];
-                while (std::fgets(line, sizeof(line), fmem)) {
-                    uint64_t kb = 0;
-                    if (std::sscanf(line, "MemAvailable: %llu kB", (unsigned long long *) &kb) == 1) {
-                        avail_ram_mb = kb / 1024ULL;
-                        break;
-                    }
-                }
-                std::fclose(fmem);
-            }
+            // Dynamic host budget: min(configured_guard, MemAvailable - reserve)
             if (avail_ram_mb > 0 && plan.moe_warm_ram_mb > 0) {
                 const uint64_t host_kv_recr_mb = kv_policy.long_ctx_host_placement ? (uint64_t) kv_planned_mb : 0ULL;
                 const int64_t  non_expert_blk_mb = bytes_to_mib_ceil(desc.total_non_expert_layer_bytes(true));
@@ -716,6 +724,10 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
                         std::to_string(host_eval.total_reserve_mb) + " MiB) — expect NVMe demand-paging thrashing (GO)";
                     LOG_WRN("🥪 [Sandwich Auto-Dispatch] %s\n", plan.host_ram_warning.c_str());
                 }
+            }
+            if (plan.moe_routed_experts_mb > 0 && plan.moe_warm_ram_mb > 0) {
+                plan.moe_expert_coverage_pct = std::min(
+                    100.0, 100.0 * static_cast<double>(plan.moe_warm_ram_mb) / static_cast<double>(plan.moe_routed_experts_mb));
             }
 #endif
             plan.gpu_layers       = 99;
