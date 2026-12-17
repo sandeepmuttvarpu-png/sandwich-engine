@@ -180,43 +180,59 @@ static bool test_tier3_partition_and_assert_contracts() {
         }
     }
 
-    // 1g. Clamped lazy-table reserve policy (0 GiB / 10 GiB / 40 GiB / tight floor)
+    // 1g. Clamped lazy-table reserve policy & resident-only NO-GO (0 / 10 / 20.27 / 40 GiB / infeasible resident)
     {
         constexpr uint64_t GiB = 1024ULL * 1024ULL * 1024ULL;
         constexpr uint64_t MiB = 1024ULL * 1024ULL;
         const uint64_t box_avail = 16436ULL * MiB; // ~16.05 GiB idle MemAvailable on 24 GB DDR5
 
-        // 0 GiB lazy -> base 2 GiB reserve -> 14 GiB cap
+        // 0 GiB lazy -> base 2 GiB reserve -> 14 GiB cap, no thrashing warning
         const auto b0 = llama_moe_cache_detail::warm_pool_compute_budget(14ULL * GiB, box_avail, 0);
-        if (!b0.feasible || b0.lazy_extra_reserve != 0 || b0.effective_cap != 14ULL * GiB) {
+        if (!b0.feasible || b0.thrashing_warning || b0.lazy_extra_reserve != 0 || b0.effective_cap != 14ULL * GiB) {
             std::fprintf(stderr, "warm_pool_compute_budget 0 GiB failed\n");
             return false;
         }
-        // 10 GiB lazy on 16.05 GiB box -> extra=5 GiB, total_reserve=7 GiB -> 9.05 GiB viable cap (GO)
+        // 10 GiB lazy on 16.05 GiB box -> extra=5 GiB, total_reserve=7 GiB -> 9,268 MiB pool (GO + WARN)
         const auto b10 = llama_moe_cache_detail::warm_pool_compute_budget(14ULL * GiB, box_avail, 10ULL * GiB);
-        if (!b10.feasible || b10.lazy_extra_reserve != 5ULL * GiB ||
+        if (!b10.feasible || !b10.thrashing_warning || b10.lazy_extra_reserve != 5ULL * GiB ||
             b10.total_reserve != 7ULL * GiB || b10.effective_cap != box_avail - 7ULL * GiB) {
-            std::fprintf(stderr, "warm_pool_compute_budget 10 GiB failed: feas=%d cap=%zu\n",
-                    (int) b10.feasible, b10.effective_cap);
+            std::fprintf(stderr, "warm_pool_compute_budget 10 GiB failed: feas=%d warn=%d cap=%zu\n",
+                    (int) b10.feasible, (int) b10.thrashing_warning, b10.effective_cap);
             return false;
         }
-        // 40 GiB lazy on 16.05 GiB box -> fundamental non-fit -> explicit NO-GO
+        // 20.27 GiB (Q8_0 ngram) lazy on 16.05 GiB box -> extra clamps 8 GiB, total 10 GiB -> 6,196 MiB (6.05 GiB) GO + WARN!
+        const uint64_t q8_ngram = 21760487616ULL;
+        const auto b20 = llama_moe_cache_detail::warm_pool_compute_budget(14ULL * GiB, box_avail, q8_ngram);
+        if (!b20.feasible || !b20.thrashing_warning || b20.lazy_extra_reserve != 8ULL * GiB ||
+            b20.total_reserve != 10ULL * GiB || b20.effective_cap != box_avail - 10ULL * GiB) {
+            std::fprintf(stderr, "warm_pool_compute_budget 20.27 GiB failed: feas=%d warn=%d cap=%zu\n",
+                    (int) b20.feasible, (int) b20.thrashing_warning, b20.effective_cap);
+            return false;
+        }
+        // 40 GiB lazy on 16.05 GiB box -> STILL GO (demand-paged mmap) with 6.05 GiB pool + WARN
         const auto b40_small = llama_moe_cache_detail::warm_pool_compute_budget(14ULL * GiB, box_avail, 40ULL * GiB);
-        if (b40_small.feasible || b40_small.effective_cap != 0) {
-            std::fprintf(stderr, "warm_pool_compute_budget 40 GiB on 24GB box must return NO-GO\n");
+        if (!b40_small.feasible || !b40_small.thrashing_warning || b40_small.effective_cap != box_avail - 10ULL * GiB) {
+            std::fprintf(stderr, "warm_pool_compute_budget 40 GiB on 24GB box must return GO + WARN\n");
             return false;
         }
-        // 40 GiB lazy on large 64 GiB workstation (56 GiB avail) -> extra reserve capped at 8 GiB -> 46 GiB avail
+        // 40 GiB lazy on 64 GiB workstation (56 GiB avail) -> 40 GiB fits in 40 GiB page cache -> GO, NO warning
         const auto b40_big = llama_moe_cache_detail::warm_pool_compute_budget(14ULL * GiB, 56ULL * GiB, 40ULL * GiB);
-        if (!b40_big.feasible || b40_big.lazy_extra_reserve != 8ULL * GiB || b40_big.effective_cap != 14ULL * GiB) {
-            std::fprintf(stderr, "warm_pool_compute_budget 40 GiB on 64GB box extra-cap failed\n");
+        if (!b40_big.feasible || b40_big.thrashing_warning || b40_big.lazy_extra_reserve != 8ULL * GiB ||
+            b40_big.effective_cap != 14ULL * GiB) {
+            std::fprintf(stderr, "warm_pool_compute_budget 40 GiB on 64GB box failed\n");
             return false;
         }
-        // Floor clamp: 6 GiB lazy under 6.5 GiB avail -> reserve 5 GiB leaves 1.5 GiB -> floored to 2 GiB min viable pool
+        // Floor clamp: 6 GiB lazy under 6.5 GiB avail -> reserve 5 GiB leaves 1.5 GiB -> floored to 2 GiB min viable pool + WARN
         const auto b_floor = llama_moe_cache_detail::warm_pool_compute_budget(14ULL * GiB, 6656ULL * MiB, 6ULL * GiB);
-        if (!b_floor.feasible || b_floor.effective_cap != 2ULL * GiB) {
+        if (!b_floor.feasible || !b_floor.thrashing_warning || b_floor.effective_cap != 2ULL * GiB) {
             std::fprintf(stderr, "warm_pool_compute_budget min-viable floor failed: feas=%d cap=%zu\n",
                     (int) b_floor.feasible, b_floor.effective_cap);
+            return false;
+        }
+        // Genuinely infeasible resident set: 13 GiB non-lazy weights/KV/recurrent + 2 GiB OS reserve + 2 GiB pool floor = 17 GiB > 16.05 GiB -> NO-GO!
+        const auto b_res_nogo = llama_moe_cache_detail::warm_pool_compute_budget(14ULL * GiB, box_avail, 0, 13ULL * GiB);
+        if (b_res_nogo.feasible || b_res_nogo.effective_cap != 0) {
+            std::fprintf(stderr, "warm_pool_compute_budget infeasible resident set must return NO-GO\n");
             return false;
         }
     }
