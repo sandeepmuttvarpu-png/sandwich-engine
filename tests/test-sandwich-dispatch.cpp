@@ -3638,6 +3638,59 @@ static void test_analytic_compute_ubatch_selection() {
            fn_model.compute_mb(512), p_256.n_ubatch, p_128.n_ubatch, p_64.n_ubatch);
 }
 
+static void test_analytic_ubatch_margin_regression() {
+    printf("[test_analytic_ubatch_margin_regression] Starting...\n");
+    // Worst observed cross-architecture analytic compute residual (measured - predicted) and Conv(b)
+    // page/VMM rounding delta. Update these constants whenever a newly profiled model exceeds them.
+    constexpr double WORST_KNOWN_CROSS_ARCH_RESIDUAL_MB = 24.89; // flint ub=512: 577.81 - 552.92 MiB
+    constexpr double WORST_KNOWN_CONVB_ROUNDING_MB      = 10.10; // Flash Next ub=512 live Conv(b) delta
+
+    struct CalibratedPoint {
+        const char * name;
+        uint32_t     embedding_length;
+        uint32_t     dense_ffn_length;
+        uint32_t     max_active_experts;
+        uint32_t     expert_ffn_length;
+        int32_t      n_ubatch;
+        double       measured_compute_mb;
+    };
+
+    const CalibratedPoint calibration_set[] = {
+        { "FlashNext-ub64",   2560,    0, 10, 640,  64, 465.79 },
+        { "FlashNext-ub128",  2560,    0, 10, 640, 128, 481.49 },
+        { "FlashNext-ub256",  2560,    0, 10, 640, 256, 512.89 },
+        { "FlashNext-ub512",  2560,    0, 10, 640, 512, 575.69 },
+        { "flint-ub512",      2048, 6144,  0,   0, 512, 577.81 },
+    };
+
+    double observed_max_underpredict_mb = 0.0;
+    for (const auto & c : calibration_set) {
+        sandwich::dispatch::ModelCapabilityDescriptor d;
+        d.embedding_length   = c.embedding_length;
+        d.dense_ffn_length   = c.dense_ffn_length;
+        d.max_active_experts = c.max_active_experts;
+        d.expert_ffn_length  = c.expert_ffn_length;
+        const auto m = sandwich::dispatch::estimate_analytic_compute_vram(d);
+        const double underpredict_mb = c.measured_compute_mb - m.compute_mb(c.n_ubatch);
+        SANDWICH_TEST_CHECK(underpredict_mb <= WORST_KNOWN_CROSS_ARCH_RESIDUAL_MB + 0.01);
+        if (underpredict_mb > observed_max_underpredict_mb) {
+            observed_max_underpredict_mb = underpredict_mb;
+        }
+    }
+
+    SANDWICH_TEST_CHECK(std::abs(observed_max_underpredict_mb - WORST_KNOWN_CROSS_ARCH_RESIDUAL_MB) < 0.05);
+    SANDWICH_TEST_CHECK(static_cast<double>(sandwich::dispatch::ANALYTIC_UBATCH_SAFETY_MARGIN_MB) >
+                        observed_max_underpredict_mb);
+    SANDWICH_TEST_CHECK(static_cast<double>(sandwich::dispatch::ANALYTIC_UBATCH_SAFETY_MARGIN_MB) >
+                        observed_max_underpredict_mb + WORST_KNOWN_CONVB_ROUNDING_MB);
+
+    printf("  [PASS] analytic ubatch margin regression: margin=%lld MiB > worst_compute_residual=%.2f MiB (flint) + convB_round=%.2f MiB (Flash Next) = %.2f MiB\n",
+           (long long) sandwich::dispatch::ANALYTIC_UBATCH_SAFETY_MARGIN_MB,
+           observed_max_underpredict_mb,
+           WORST_KNOWN_CONVB_ROUNDING_MB,
+           observed_max_underpredict_mb + WORST_KNOWN_CONVB_ROUNDING_MB);
+}
+
 int main() {
     printf("=== Running sandwich.cpp Dispatch Subsystem Unit Tests ===\n");
     test_ram_estimator();
@@ -3672,6 +3725,7 @@ int main() {
     test_kv_budget_matches_final_types();
     test_lazy_table_role_and_gpu_projection_invariance();
     test_analytic_compute_ubatch_selection();
+    test_analytic_ubatch_margin_regression();
     printf("=== All Sandwich Dispatch Tests Passed Successfully! ===\n");
     return 0;
 }
