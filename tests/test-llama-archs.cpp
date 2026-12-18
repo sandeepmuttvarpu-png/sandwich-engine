@@ -8,6 +8,7 @@
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
 #include "../src/llama-context.h"
+#include "../src/llama-model.h"
 #include "../src/llama-kv-cache.h"
 #include "../src/llama-kv-cache-iswa.h"
 #include "../src/llama-kv-cache-dsa.h"
@@ -40,6 +41,13 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <cerrno>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 static bool arch_matches(const std::string & filter, llm_arch arch) {
     if (filter.empty()) {
@@ -196,6 +204,7 @@ static void usage(char ** argv) {
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
     LOG("  --turbo-wht-graph        Verify every TURBO* FLASH_ATTN_EXT node has a forward TURBO_WHT Q ancestor\n");
     LOG("  --memory-delegation      Audit composite memory/context delegation matrix and run CPU behavioral checks\n");
+    LOG("  --graph-invariants       Audit (arch x KV policy) x graph-construction invariants in fork-isolated CPU children\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -2994,10 +3003,1166 @@ static int test_memory_delegation(const std::string & arch_filter, const size_t 
 #endif
 }
 
+namespace graph_inv_audit {
+
+static const char * INV_NAMES[] = {
+    "FA_Mask",
+    "FA_KV_Type",
+    "FA_Head_Dim",
+    "FA_Turbo_WHT",
+    "RoPE",
+    "Norm_Weight",
+    "MoE_Graph",
+    "MoE_SlotStride",
+    "Comp_Mem",
+    "Out_PreReshape",
+};
+static constexpr size_t NUM_INVS = sizeof(INV_NAMES) / sizeof(INV_NAMES[0]);
+
+enum class cell_status : uint8_t {
+    PASS = 0,
+    FAIL = 1,
+    NA   = 2,
+    NC   = 3,
+    ABORT = 4,
+};
+
+struct inv_result {
+    cell_status status = cell_status::NA;
+    std::string detail;
+};
+
+struct target_cfg {
+    llm_arch    arch;
+    bool        moe = false;
+    std::string label;       // "Dense" / "MoE" / "MoE_idx64_64" / "MoE_idx4_128"
+    uint32_t    idx_n_head  = 0;
+    uint32_t    idx_key_len = 0;
+};
+
+static const struct ggml_tensor * find_ancestor_op(
+        const struct ggml_tensor * t,
+        enum ggml_op target_op,
+        int max_depth = 32) {
+    for (int d = 0; t && d < max_depth; ++d) {
+        if (t->op == target_op) {
+            return t;
+        }
+        switch (t->op) {
+            case GGML_OP_NONE:
+            case GGML_OP_VIEW:
+            case GGML_OP_RESHAPE:
+            case GGML_OP_PERMUTE:
+            case GGML_OP_TRANSPOSE:
+            case GGML_OP_CONT:
+            case GGML_OP_TURBO_WHT:
+                t = t->src[0];
+                break;
+            default:
+                return nullptr;
+        }
+    }
+    return nullptr;
+}
+
+static bool has_direct_norm_ancestor(
+        const struct ggml_tensor * t,
+        const struct ggml_tensor * & out_norm) {
+    for (int d = 0; t && d < 16; ++d) {
+        if (t->op == GGML_OP_RMS_NORM || t->op == GGML_OP_NORM ||
+            t->op == GGML_OP_GROUP_NORM || t->op == GGML_OP_L2_NORM) {
+            out_norm = t;
+            return true;
+        }
+        switch (t->op) {
+            case GGML_OP_NONE:
+            case GGML_OP_VIEW:
+            case GGML_OP_RESHAPE:
+            case GGML_OP_PERMUTE:
+            case GGML_OP_TRANSPOSE:
+            case GGML_OP_CONT:
+                t = t->src[0];
+                break;
+            default:
+                return false;
+        }
+    }
+    return false;
+}
+
+static bool has_view_slice_after_fa(
+        const struct ggml_tensor * start,
+        uint32_t expected_hv,
+        const struct ggml_tensor * fa_node) {
+    const struct ggml_tensor * t = start;
+    for (int d = 0; t && d < 24; ++d) {
+        if (t == fa_node) {
+            return false; // reached fa_node without ever seeing an explicit slice/view to expected_hv
+        }
+        if ((t->op == GGML_OP_VIEW || t->op == GGML_OP_CONT || t->op == GGML_OP_RESHAPE) &&
+            t->ne[0] == expected_hv) {
+            return true;
+        }
+        switch (t->op) {
+            case GGML_OP_NONE:
+            case GGML_OP_VIEW:
+            case GGML_OP_RESHAPE:
+            case GGML_OP_PERMUTE:
+            case GGML_OP_TRANSPOSE:
+            case GGML_OP_CONT:
+            case GGML_OP_TURBO_WHT:
+            case GGML_OP_SCALE:
+                t = t->src[0];
+                break;
+            default:
+                return false;
+        }
+    }
+    return false;
+}
+
+struct node_capture_t {
+    std::vector<const struct ggml_tensor *> nodes;
+};
+
+static bool graph_node_capture_cb(struct ggml_tensor * t, bool ask, void * user_data) {
+    if (ask && t) {
+        static_cast<node_capture_t *>(user_data)->nodes.push_back(t);
+    }
+    return false;
+}
+
+static const struct ggml_tensor * unwrap_view_chain(const struct ggml_tensor * t) {
+    int depth = 0;
+    while (t && t->view_src && depth < 16) {
+        t = t->view_src;
+        depth++;
+    }
+    return t;
+}
+
+static void collect_kv_cache_ptrs(
+        const llama_kv_cache * kv,
+        const llama_hparams & hparams,
+        std::set<const void *> & out_ptrs) {
+    if (!kv) {
+        return;
+    }
+    llama_memory_context_ptr mctx = const_cast<llama_kv_cache *>(kv)->init_full();
+    const auto * kctx = dynamic_cast<const llama_kv_cache_context *>(mctx.get());
+    if (!kctx) {
+        return;
+    }
+    struct ggml_init_params gp = { 1024 * 1024, nullptr, true };
+    ggml_context_ptr tmp(ggml_init(gp));
+    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        try {
+            const ggml_tensor * tk = kctx->get_k(tmp.get(), (int32_t) il);
+            if (tk) {
+                const ggml_tensor * base_k = unwrap_view_chain(tk);
+                if (base_k && base_k->data) {
+                    out_ptrs.insert(base_k->data);
+                }
+            }
+        } catch (const std::out_of_range &) {
+        }
+    }
+}
+
+static void collect_recr_ptrs(
+        const llama_memory_recurrent * recr,
+        const llama_hparams & hparams,
+        std::set<const void *> & out_ptrs) {
+    if (!recr) {
+        return;
+    }
+    llama_memory_context_ptr mctx = const_cast<llama_memory_recurrent *>(recr)->init_full();
+    const auto * rctx = dynamic_cast<const llama_memory_recurrent_context *>(mctx.get());
+    if (!rctx) {
+        return;
+    }
+    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        if (const ggml_tensor * tr = rctx->get_r_l((int32_t) il)) {
+            if (tr->data) out_ptrs.insert(tr->data);
+        }
+        if (const ggml_tensor * ts = rctx->get_s_l((int32_t) il)) {
+            if (ts->data) out_ptrs.insert(ts->data);
+        }
+        if (const ggml_tensor * tp = rctx->get_p_l((int32_t) il)) {
+            if (tp->data) out_ptrs.insert(tp->data);
+        }
+    }
+}
+
+static void collect_dsv4_state_ptrs(
+        const llama_dsv4_comp_state * cs,
+        const llama_hparams & hparams,
+        std::set<const void *> & out_ptrs) {
+    if (!cs) {
+        return;
+    }
+    struct ggml_init_params gp = { 1024 * 1024, nullptr, true };
+    ggml_context_ptr tmp(ggml_init(gp));
+    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        try {
+            if (const ggml_tensor * kv = cs->get_kv(tmp.get(), (int32_t) il)) {
+                const ggml_tensor * b = unwrap_view_chain(kv);
+                if (b && b->data) out_ptrs.insert(b->data);
+            }
+            if (const ggml_tensor * sc = cs->get_score(tmp.get(), (int32_t) il)) {
+                const ggml_tensor * b = unwrap_view_chain(sc);
+                if (b && b->data) out_ptrs.insert(b->data);
+            }
+        } catch (const std::out_of_range &) {
+        }
+    }
+}
+
+struct child_audit_packet {
+    int32_t rc = 0; // 0 = ok, 1 = no context (clean nullptr), 2 = decode/encode failed
+    int32_t is_turbo_kv = 0;
+    uint32_t n_nodes = 0;
+    uint32_t n_fa    = 0;
+    uint32_t n_rope  = 0;
+    uint32_t n_norm  = 0;
+    uint32_t n_moe   = 0;
+    uint8_t  status[10] = {};
+    char     detail[10][256] = {};
+    char     ctx_err[256] = {};
+    char     comp_family[64] = {};
+};
+
+static void set_inv(child_audit_packet & pkt, size_t idx, cell_status st, const std::string & msg = "") {
+    pkt.status[idx] = static_cast<uint8_t>(st);
+    if (!msg.empty()) {
+        snprintf(pkt.detail[idx], sizeof(pkt.detail[idx]), "%s", msg.c_str());
+    } else {
+        pkt.detail[idx][0] = '\0';
+    }
+}
+
+static void fail_inv(child_audit_packet & pkt, size_t idx, const std::string & msg) {
+    if (pkt.status[idx] != static_cast<uint8_t>(cell_status::FAIL)) {
+        set_inv(pkt, idx, cell_status::FAIL, msg);
+    }
+}
+
+static void collect_tensor_ptrs_rec(
+        const struct ggml_tensor * t,
+        std::set<const struct ggml_tensor *> & visited,
+        std::set<const void *> & ptrs,
+        int depth = 0) {
+    if (!t || depth > 12 || !visited.insert(t).second) {
+        return;
+    }
+    if (const auto * base = unwrap_view_chain(t)) {
+        if (base->data) {
+            ptrs.insert(base->data);
+        }
+    }
+    if (t->data) {
+        ptrs.insert(t->data);
+    }
+    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+        if (t->src[s]) {
+            collect_tensor_ptrs_rec(t->src[s], visited, ptrs, depth + 1);
+        }
+    }
+}
+
+static void check_graph_bundle(
+        const std::vector<const struct ggml_tensor *> & nodes,
+        const llama_model * model,
+        const llama_context * lctx,
+        bool is_turbo_policy,
+        bool encode_model,
+        child_audit_packet & pkt) {
+    const llama_hparams & hparams = model->hparams;
+    const ggml_type expected_kv_type = is_turbo_policy ? GGML_TYPE_TURBO4_0 : GGML_TYPE_F16;
+
+    // Pre-collect inverse TURBO_WHT -> FLASH_ATTN_EXT links by backwards walk
+    std::set<const struct ggml_tensor *> fa_has_inv_wht;
+    std::set<const struct ggml_tensor *> fa_has_slice;
+    for (const struct ggml_tensor * t : nodes) {
+        if (!t) continue;
+        if (t->op == GGML_OP_TURBO_WHT) {
+            int dir = -1;
+            std::memcpy(&dir, t->op_params, sizeof(int));
+            if (dir == 1) {
+                if (const auto * fa = find_ancestor_op(t->src[0], GGML_OP_FLASH_ATTN_EXT)) {
+                    fa_has_inv_wht.insert(fa);
+                }
+            }
+        }
+        // Track downstream consumers (MUL_MAT / RESHAPE / ADD / VIEW) for V-pad slice verification
+        for (int s = 0; s < 2; ++s) {
+            if (!t->src[s]) continue;
+            if (const auto * fa = find_ancestor_op(t->src[s], GGML_OP_FLASH_ATTN_EXT)) {
+                int il = -1;
+                const char * fn = ggml_get_name(fa);
+                if (fn && strncmp(fn, "fattn_l", 7) == 0) {
+                    il = std::atoi(fn + 7);
+                }
+                if (il >= 0 && (uint32_t) il < hparams.n_layer()) {
+                    const uint32_t hv = hparams.n_embd_head_v((uint32_t) il);
+                    if (hv > 0 && has_view_slice_after_fa(t->src[s], hv, fa)) {
+                        fa_has_slice.insert(fa);
+                    }
+                }
+            }
+        }
+    }
+
+    for (const struct ggml_tensor * t : nodes) {
+        if (!t) continue;
+        pkt.n_nodes++;
+
+        // 1-4 & 10: FLASH_ATTN_EXT checks
+        if (t->op == GGML_OP_FLASH_ATTN_EXT) {
+            pkt.n_fa++;
+            const struct ggml_tensor * q    = t->src[0];
+            const struct ggml_tensor * k    = t->src[1];
+            const struct ggml_tensor * v    = t->src[2];
+            const struct ggml_tensor * mask = t->src[3];
+            const struct ggml_tensor * kv_rows = t->src[5];
+
+            int il = -1;
+            const char * tname = ggml_get_name(t);
+            if (tname && strncmp(tname, "fattn_l", 7) == 0) {
+                il = std::atoi(tname + 7);
+            }
+
+            // INV 0: FA_Mask
+            const bool mask_required = hparams.causal_attn || !encode_model;
+            if (mask_required && mask == nullptr) {
+                fail_inv(pkt, 0, std::string(tname ? tname : "fattn") + ": null kq_mask under causal/decoder attn");
+            } else if (mask != nullptr) {
+                if (mask->type != GGML_TYPE_F16) {
+                    fail_inv(pkt, 0, std::string(tname ? tname : "fattn") + ": mask type != F16");
+                } else {
+                    const int64_t need_kv = kv_rows ? kv_rows->ne[0] : (k ? k->ne[1] : 0);
+                    if (mask->ne[0] < need_kv || mask->ne[1] < (q ? q->ne[1] : 0)) {
+                        fail_inv(pkt, 0, std::string(tname ? tname : "fattn") + ": mask shape too small");
+                    }
+                }
+            }
+
+            // INV 1: FA_KV_Type
+            const bool has_kv_mem = (llama_get_memory(const_cast<llama_context *>(lctx)) != nullptr);
+            if (k && v) {
+                if (has_kv_mem) {
+                    if (k->type != expected_kv_type || v->type != expected_kv_type) {
+                        char buf[200];
+                        snprintf(buf, sizeof(buf), "%s: K=%s V=%s != policy %s",
+                                tname ? tname : "fattn", ggml_type_name(k->type), ggml_type_name(v->type),
+                                ggml_type_name(expected_kv_type));
+                        fail_inv(pkt, 1, buf);
+                    }
+                } else {
+                    if (k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16) {
+                        fail_inv(pkt, 1, std::string(tname ? tname : "fattn") + ": no-mem FA K/V not F16");
+                    }
+                }
+            }
+
+            // INV 2: FA_Head_Dim
+            if (!q || !k || !v || q->ne[0] != k->ne[0] || k->ne[1] != v->ne[1] ||
+                k->ne[2] != v->ne[2] || (q->ne[2] % k->ne[2] != 0) ||
+                (!kv_rows && (q->ne[3] != k->ne[3] || q->ne[3] != v->ne[3]))) {
+                char buf[220];
+                snprintf(buf, sizeof(buf), "%s: Q[%lld,*,*,%lld] K[%lld,%lld,%lld,%lld] V[%lld,%lld,%lld,%lld]",
+                        tname ? tname : "fattn",
+                        q ? (long long)q->ne[0] : -1LL, q ? (long long)q->ne[3] : -1LL,
+                        k ? (long long)k->ne[0] : -1LL, k ? (long long)k->ne[1] : -1LL, k ? (long long)k->ne[2] : -1LL, k ? (long long)k->ne[3] : -1LL,
+                        v ? (long long)v->ne[0] : -1LL, v ? (long long)v->ne[1] : -1LL, v ? (long long)v->ne[2] : -1LL, v ? (long long)v->ne[3] : -1LL);
+                fail_inv(pkt, 2, buf);
+            } else if (il >= 0 && (uint32_t) il < hparams.n_layer()) {
+                const uint32_t hk = hparams.n_embd_head_k((uint32_t) il);
+                const uint32_t hv = hparams.n_embd_head_v((uint32_t) il);
+                const uint32_t hk_pad = (is_turbo_kv_type(k->type) && hk % 128 != 0) ? ((hk + 127) / 128) * 128 : hk;
+                const uint32_t hv_pad = (is_turbo_kv_type(v->type) && !hparams.is_mla() && hv % 128 != 0) ? ((hv + 127) / 128) * 128 : hv;
+                const uint32_t hk_mla = hparams.n_embd_head_k_mla();
+                const uint32_t hv_mla = hparams.n_embd_head_v_mla();
+                const uint32_t hk_mla_pad = (is_turbo_kv_type(k->type) && hk_mla % 128 != 0) ? ((hk_mla + 127) / 128) * 128 : hk_mla;
+                const uint32_t nh = hparams.n_head((uint32_t) il);
+                const uint32_t nh_kv = hparams.n_head_kv((uint32_t) il);
+                const uint32_t idx_hs = hparams.indexer_head_size;
+                const uint32_t idx_hs_pad = (is_turbo_kv_type(k->type) && idx_hs % 128 != 0) ? ((idx_hs + 127) / 128) * 128 : idx_hs;
+                const bool k_ok = (k->ne[0] == hk || k->ne[0] == hk_pad ||
+                                   k->ne[0] == hparams.n_lora_kv + hparams.n_rot((uint32_t) il) ||
+                                   (hk_mla > 0 && (k->ne[0] == hk_mla || k->ne[0] == hk_mla_pad)) ||
+                                   (hparams.n_embd_head_k_mla_swa > 0 && k->ne[0] == hparams.n_embd_head_k_mla_swa) ||
+                                   (idx_hs > 0 && (k->ne[0] == idx_hs || k->ne[0] == idx_hs_pad)));
+                const bool v_ok = (v->ne[0] == hv || v->ne[0] == hv_pad ||
+                                   (hparams.n_lora_kv > 0 && v->ne[0] == hparams.n_lora_kv) ||
+                                   (hv_mla > 0 && v->ne[0] == hv_mla) ||
+                                   (hparams.n_embd_head_v_mla_swa > 0 && v->ne[0] == hparams.n_embd_head_v_mla_swa) ||
+                                   (idx_hs > 0 && (v->ne[0] == idx_hs || v->ne[0] == idx_hs_pad)) ||
+                                   v->ne[0] == k->ne[0]);
+                const bool head_ok = (nh == 0 || q->ne[2] == nh || q->ne[2] == nh_kv ||
+                                      (hparams.indexer_n_head > 0 && q->ne[2] == hparams.indexer_n_head));
+                if (!k_ok || !v_ok || !head_ok) {
+                    char buf[220];
+                    snprintf(buf, sizeof(buf), "%s (il=%d): K0=%lld V0=%lld Q2=%lld vs hparams hk=%u hv=%u nh=%u",
+                            tname ? tname : "fattn", il, (long long)k->ne[0], (long long)v->ne[0], (long long)q->ne[2],
+                            hk, hv, nh);
+                    fail_inv(pkt, 2, buf);
+                }
+            }
+
+            // INV 3: FA_Turbo_WHT
+            if (is_turbo_policy && ((k && is_turbo_kv_type(k->type)) || (v && is_turbo_kv_type(v->type)))) {
+                const bool miss_fwd = (k && is_turbo_kv_type(k->type) && !has_forward_turbo_wht_q_ancestor(q));
+                const bool miss_inv = (v && is_turbo_kv_type(v->type) && !fa_has_inv_wht.count(t));
+                if (miss_fwd && miss_inv) {
+                    fail_inv(pkt, 3, std::string(tname ? tname : "fattn") + ": missing forward TURBO_WHT(Q) AND inverse TURBO_WHT(O)");
+                } else if (miss_fwd) {
+                    fail_inv(pkt, 3, std::string(tname ? tname : "fattn") + ": missing forward TURBO_WHT Q ancestor");
+                } else if (miss_inv) {
+                    fail_inv(pkt, 3, std::string(tname ? tname : "fattn") + ": missing inverse TURBO_WHT consumer");
+                }
+            }
+
+            // INV 9: Out_PreReshape
+            if (v && k && is_turbo_kv_type(v->type) && il >= 0 && (uint32_t) il < hparams.n_layer() && !hparams.is_mla()) {
+                const uint32_t hv = hparams.n_embd_head_v((uint32_t) il);
+                if (v->ne[0] > hv && hv > 0 && !fa_has_slice.count(t)) {
+                    char buf[180];
+                    snprintf(buf, sizeof(buf), "%s (il=%d): padded V=%lld > orig hv=%u without slice before reshape/proj",
+                            tname ? tname : "fattn", il, (long long)v->ne[0], hv);
+                    fail_inv(pkt, 9, buf);
+                }
+            }
+        }
+
+        // INV 4: RoPE
+        if (t->op == GGML_OP_ROPE) {
+            pkt.n_rope++;
+            const struct ggml_tensor * x    = t->src[0];
+            const struct ggml_tensor * pos  = t->src[1];
+            const struct ggml_tensor * freq = t->src[2];
+            int32_t params[16] = {};
+            std::memcpy(params, t->op_params, sizeof(params));
+            const int32_t n_dims = params[1];
+            const int32_t mode   = params[2];
+            const bool    mrope  = (mode & GGML_ROPE_TYPE_MROPE) != 0;
+            if (!x || n_dims <= 0 || n_dims > x->ne[0] || (n_dims % 2 != 0)) {
+                char buf[160];
+                snprintf(buf, sizeof(buf), "RoPE node %s invalid n_dims=%d vs x->ne[0]=%lld",
+                        ggml_get_name(t), n_dims, x ? (long long)x->ne[0] : -1LL);
+                fail_inv(pkt, 4, buf);
+            } else if (!pos || pos->type != GGML_TYPE_I32 || !ggml_is_vector(pos) ||
+                       pos->ne[0] != x->ne[2] * (mrope ? 4 : 1)) {
+                char buf[180];
+                snprintf(buf, sizeof(buf), "RoPE node %s pos invalid (pos0=%lld vs x2=%lld mrope=%d)",
+                        ggml_get_name(t), pos ? (long long)pos->ne[0] : -1LL, (long long)x->ne[2], (int)mrope);
+                fail_inv(pkt, 4, buf);
+            } else if (freq && (freq->type != GGML_TYPE_F32 || freq->ne[0] < n_dims / 2)) {
+                fail_inv(pkt, 4, std::string("RoPE freq invalid on ") + ggml_get_name(t));
+            } else if (mrope) {
+                const int64_t sum_sec = int64_t(params[11]) + params[12] + params[13] + params[14];
+                if (sum_sec <= 0 || sum_sec > n_dims) {
+                    char buf[160];
+                    snprintf(buf, sizeof(buf), "M-RoPE sections sum %lld out of range for n_dims=%d",
+                            (long long)sum_sec, n_dims);
+                    fail_inv(pkt, 4, buf);
+                }
+            }
+        }
+
+        // INV 5: Norm_Weight
+        if (t->op == GGML_OP_RMS_NORM || t->op == GGML_OP_NORM ||
+            t->op == GGML_OP_GROUP_NORM || t->op == GGML_OP_L2_NORM) {
+            pkt.n_norm++;
+            if (t->op == GGML_OP_GROUP_NORM) {
+                int32_t ng = 0;
+                float eps = 0.0f;
+                std::memcpy(&ng,  t->op_params,     sizeof(int32_t));
+                std::memcpy(&eps, t->op_params + 1, sizeof(float));
+                if (ng <= 0 || !t->src[0] || (t->src[0]->ne[0] % ng != 0) || eps < 0.0f) {
+                    fail_inv(pkt, 5, "GROUP_NORM invalid groups or negative eps");
+                }
+            } else {
+                float eps = 0.0f;
+                std::memcpy(&eps, t->op_params, sizeof(float));
+                if (eps < 0.0f || std::isnan(eps)) {
+                    fail_inv(pkt, 5, "NORM invalid negative/NaN eps");
+                }
+            }
+        }
+        if (t->op == GGML_OP_MUL) {
+            for (int s = 0; s < 2; ++s) {
+                const struct ggml_tensor * norm_node = nullptr;
+                if (t->src[s] && has_direct_norm_ancestor(t->src[s], norm_node)) {
+                    const struct ggml_tensor * mw = t->src[1 - s];
+                    if (!mw || !ggml_can_repeat(mw, t->src[s]) ||
+                        (mw->ne[0] != t->src[s]->ne[0] && mw->ne[0] != 1)) {
+                        char buf[180];
+                        snprintf(buf, sizeof(buf), "Norm MUL weight mismatch: norm_in0=%lld mw0=%lld on %s",
+                                (long long)t->src[s]->ne[0], mw ? (long long)mw->ne[0] : -1LL, ggml_get_name(t));
+                        fail_inv(pkt, 5, buf);
+                    }
+                }
+            }
+        }
+
+        // INV 6: MoE_Graph (MUL_MAT_ID graph-checkable properties)
+        if (t->op == GGML_OP_MUL_MAT_ID) {
+            pkt.n_moe++;
+            const struct ggml_tensor * as  = t->src[0];
+            const struct ggml_tensor * b   = t->src[1];
+            const struct ggml_tensor * ids = t->src[2];
+            if (!as || !b || !ids || ids->type != GGML_TYPE_I32 ||
+                b->ne[0] != as->ne[0] || ids->ne[1] != b->ne[2] ||
+                (b->ne[1] != 1 && b->ne[1] != ids->ne[0]) ||
+                ids->ne[0] > as->ne[2] ||
+                (hparams.n_expert > 0 && as->ne[2] != hparams.n_expert && as->ne[2] != 2) ||
+                (as->ne[0] % 2 != 0 || as->ne[1] % 2 != 0)) {
+                char buf[220];
+                snprintf(buf, sizeof(buf), "MUL_MAT_ID mismatch: as=[%lld,%lld,%lld] b=[%lld,%lld,%lld] ids=[%lld,%lld]",
+                        as ? (long long)as->ne[0] : -1LL, as ? (long long)as->ne[1] : -1LL, as ? (long long)as->ne[2] : -1LL,
+                        b ? (long long)b->ne[0] : -1LL, b ? (long long)b->ne[1] : -1LL, b ? (long long)b->ne[2] : -1LL,
+                        ids ? (long long)ids->ne[0] : -1LL, ids ? (long long)ids->ne[1] : -1LL);
+                fail_inv(pkt, 6, buf);
+            }
+        }
+
+        // INV 9: Generic GGML_OP_RESHAPE element-count invariant
+        if (t->op == GGML_OP_RESHAPE) {
+            const struct ggml_tensor * s = t->src[0];
+            if (!s || !ggml_is_contiguous(s) || ggml_nelements(s) != ggml_nelements(t)) {
+                fail_inv(pkt, 9, std::string("RESHAPE mismatch on ") + ggml_get_name(t));
+            }
+        }
+    }
+
+    // INV 8: Comp_Mem — cross-check active graph backing pointers against Axis 4 wrap set
+    llama_memory_t mem = llama_get_memory(const_cast<llama_context *>(lctx));
+    if (mem) {
+        std::set<const struct ggml_tensor *> vis_t;
+        std::set<const void *> graph_ptrs;
+        for (const struct ggml_tensor * n : nodes) {
+            collect_tensor_ptrs_rec(n, vis_t, graph_ptrs);
+        }
+
+        auto any_ptr_used = [&](const std::set<const void *> & child_ptrs) -> bool {
+            for (const void * p : child_ptrs) {
+                if (graph_ptrs.count(p)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        if (const auto * hidx = dynamic_cast<const llama_memory_hybrid_idx *>(mem)) {
+            snprintf(pkt.comp_family, sizeof(pkt.comp_family), "hybrid-idx");
+            std::set<const void *> p_attn, p_recr, p_idx;
+            collect_kv_cache_ptrs(hidx->get_mem_attn(), hparams, p_attn);
+            collect_recr_ptrs(hidx->get_mem_recr(), hparams, p_recr);
+            collect_kv_cache_ptrs(hidx->get_mem_idx(), hparams, p_idx);
+            if (!any_ptr_used(p_attn) || !any_ptr_used(p_recr) || (hidx->get_mem_idx() && !any_ptr_used(p_idx))) {
+                fail_inv(pkt, 8, "hybrid-idx omitted wrapped child in graph");
+            }
+        } else if (const auto * hiswa = dynamic_cast<const llama_memory_hybrid_iswa *>(mem)) {
+            snprintf(pkt.comp_family, sizeof(pkt.comp_family), "hybrid-iswa");
+            std::set<const void *> p_base, p_swa, p_recr;
+            if (hiswa->get_mem_attn()) {
+                collect_kv_cache_ptrs(hiswa->get_mem_attn()->get_base(), hparams, p_base);
+                collect_kv_cache_ptrs(hiswa->get_mem_attn()->get_swa(),  hparams, p_swa);
+            }
+            collect_recr_ptrs(hiswa->get_mem_recr(), hparams, p_recr);
+            if ((!p_base.empty() && !any_ptr_used(p_base)) || (!p_swa.empty() && !any_ptr_used(p_swa)) || !any_ptr_used(p_recr)) {
+                fail_inv(pkt, 8, "hybrid-iswa omitted wrapped child in graph");
+            }
+        } else if (const auto * hyb = dynamic_cast<const llama_memory_hybrid *>(mem)) {
+            snprintf(pkt.comp_family, sizeof(pkt.comp_family), "hybrid");
+            std::set<const void *> p_attn, p_recr;
+            collect_kv_cache_ptrs(hyb->get_mem_attn(), hparams, p_attn);
+            collect_recr_ptrs(hyb->get_mem_recr(), hparams, p_recr);
+            if ((!p_attn.empty() && !any_ptr_used(p_attn)) || (!p_recr.empty() && !any_ptr_used(p_recr))) {
+                fail_inv(pkt, 8, "hybrid omitted wrapped child in graph");
+            }
+        } else if (const auto * iswa = dynamic_cast<const llama_kv_cache_iswa *>(mem)) {
+            snprintf(pkt.comp_family, sizeof(pkt.comp_family), "iswa");
+            std::set<const void *> p_base, p_swa;
+            collect_kv_cache_ptrs(iswa->get_base(), hparams, p_base);
+            collect_kv_cache_ptrs(iswa->get_swa(),  hparams, p_swa);
+            if ((!p_base.empty() && !any_ptr_used(p_base)) || (!p_swa.empty() && !any_ptr_used(p_swa))) {
+                fail_inv(pkt, 8, "iswa omitted wrapped child in graph");
+            }
+        } else if (const auto * diswa = dynamic_cast<const llama_kv_cache_dsa_iswa *>(mem)) {
+            snprintf(pkt.comp_family, sizeof(pkt.comp_family), "dsa-iswa");
+            std::set<const void *> p_mla, p_lid, p_swa;
+            if (diswa->get_dsa()) {
+                collect_kv_cache_ptrs(diswa->get_dsa()->get_mla(), hparams, p_mla);
+                collect_kv_cache_ptrs(diswa->get_dsa()->get_lid(), hparams, p_lid);
+            }
+            collect_kv_cache_ptrs(diswa->get_swa(), hparams, p_swa);
+            if ((!p_mla.empty() && !any_ptr_used(p_mla)) || (!p_lid.empty() && !any_ptr_used(p_lid)) || (!p_swa.empty() && !any_ptr_used(p_swa))) {
+                fail_inv(pkt, 8, "dsa-iswa omitted wrapped child in graph");
+            }
+        } else if (const auto * dsa = dynamic_cast<const llama_kv_cache_dsa *>(mem)) {
+            snprintf(pkt.comp_family, sizeof(pkt.comp_family), "dsa");
+            std::set<const void *> p_mla, p_lid;
+            collect_kv_cache_ptrs(dsa->get_mla(), hparams, p_mla);
+            collect_kv_cache_ptrs(dsa->get_lid(), hparams, p_lid);
+            if ((!p_mla.empty() && !any_ptr_used(p_mla)) || (!p_lid.empty() && !any_ptr_used(p_lid))) {
+                fail_inv(pkt, 8, "dsa omitted wrapped child in graph");
+            }
+        } else if (const auto * msa = dynamic_cast<const llama_kv_cache_msa *>(mem)) {
+            snprintf(pkt.comp_family, sizeof(pkt.comp_family), "msa");
+            std::set<const void *> p_base, p_idx;
+            collect_kv_cache_ptrs(msa->get_base(), hparams, p_base);
+            collect_kv_cache_ptrs(msa->get_idx(),  hparams, p_idx);
+            if ((!p_base.empty() && !any_ptr_used(p_base)) || (!p_idx.empty() && !any_ptr_used(p_idx))) {
+                fail_inv(pkt, 8, "msa omitted wrapped child in graph");
+            }
+        } else if (const auto * dsv4 = dynamic_cast<const llama_kv_cache_dsv4 *>(mem)) {
+            snprintf(pkt.comp_family, sizeof(pkt.comp_family), "dsv4");
+            std::set<const void *> p_raw_base, p_raw_swa, p_csa, p_hca, p_lid, p_st_csa, p_st_hca, p_st_lid;
+            if (dsv4->get_raw()) {
+                collect_kv_cache_ptrs(dsv4->get_raw()->get_base(), hparams, p_raw_base);
+                collect_kv_cache_ptrs(dsv4->get_raw()->get_swa(),  hparams, p_raw_swa);
+            }
+            collect_kv_cache_ptrs(dsv4->get_csa(), hparams, p_csa);
+            collect_kv_cache_ptrs(dsv4->get_hca(), hparams, p_hca);
+            collect_kv_cache_ptrs(dsv4->get_lid(), hparams, p_lid);
+            collect_dsv4_state_ptrs(dsv4->get_csa_state(), hparams, p_st_csa);
+            collect_dsv4_state_ptrs(dsv4->get_hca_state(), hparams, p_st_hca);
+            collect_dsv4_state_ptrs(dsv4->get_lid_state(), hparams, p_st_lid);
+            if ((!p_raw_base.empty() && !any_ptr_used(p_raw_base)) || (!p_raw_swa.empty() && !any_ptr_used(p_raw_swa)) ||
+                (!p_csa.empty() && !any_ptr_used(p_csa)) || (!p_hca.empty() && !any_ptr_used(p_hca)) ||
+                (!p_lid.empty() && !any_ptr_used(p_lid)) || (!p_st_csa.empty() && !any_ptr_used(p_st_csa)) ||
+                (!p_st_hca.empty() && !any_ptr_used(p_st_hca)) || (!p_st_lid.empty() && !any_ptr_used(p_st_lid))) {
+                fail_inv(pkt, 8, "dsv4 omitted wrapped child/state in graph");
+            }
+        }
+    }
+}
+
+static child_audit_packet run_single_child(
+        const target_cfg & tgt,
+        bool is_turbo_kv,
+        ggml_backend_dev_t cpu_dev,
+        size_t seed,
+        float stdev) {
+    child_audit_packet pkt;
+    pkt.is_turbo_kv = is_turbo_kv ? 1 : 0;
+#if defined(__unix__) || defined(__APPLE__)
+    int pipefd[2] = {-1, -1};
+    if (pipe(pipefd) != 0) {
+        pkt.rc = 2;
+        snprintf(pkt.ctx_err, sizeof(pkt.ctx_err), "pipe() failed");
+        return pkt;
+    }
+    fflush(nullptr);
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        pkt.rc = 2;
+        snprintf(pkt.ctx_err, sizeof(pkt.ctx_err), "fork() failed");
+        return pkt;
+    }
+    if (pid == 0) {
+        close(pipefd[0]);
+        child_audit_packet cpkt;
+        cpkt.is_turbo_kv = is_turbo_kv ? 1 : 0;
+        for (size_t i = 0; i < NUM_INVS; ++i) {
+            set_inv(cpkt, i, cell_status::PASS);
+        }
+
+        // Capture last error log in child so init failures are explanatory
+        struct log_cap_t {
+            char last_err[256] = {};
+        } lcap;
+        llama_log_set([](ggml_log_level level, const char * text, void * ud) {
+            if (level == GGML_LOG_LEVEL_ERROR && text && *text) {
+                auto * lc = static_cast<log_cap_t *>(ud);
+                std::string s(text);
+                while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+                snprintf(lc->last_err, sizeof(lc->last_err), "%s", s.c_str());
+            }
+        }, &lcap);
+
+        try {
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(tgt.arch, tgt.moe);
+            if (tgt.arch == LLM_ARCH_BAILINGMOE3) {
+                GGML_ASSERT(gguf_remove_key(gguf_ctx.get(), "bailingmoe3.kda.safe_gate") >= 0);
+            }
+            if (tgt.idx_n_head > 0) {
+                kv_writer ms(tgt.arch, gguf_ctx.get());
+                ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, tgt.idx_n_head);
+            }
+            if (tgt.idx_key_len > 0) {
+                kv_writer ms(tgt.arch, gguf_ctx.get());
+                ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, tgt.idx_key_len);
+                if (tgt.idx_key_len == 64 && tgt.arch == LLM_ARCH_QWEN4EXP) {
+                    ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT, uint32_t(64));
+                    ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS, std::vector<uint32_t>({ 11, 11, 10, 0 }));
+                }
+            }
+
+            llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, { cpu_dev });
+
+            llama_context_params ctx_params = llama_context_default_params();
+            ctx_params.n_ctx           = 0;
+            ctx_params.n_batch         = 64;
+            ctx_params.n_ubatch        = 64;
+            ctx_params.n_threads       = 2;
+            ctx_params.n_threads_batch = 2;
+            ctx_params.type_k          = is_turbo_kv ? GGML_TYPE_TURBO4_0 : GGML_TYPE_F16;
+            ctx_params.type_v          = is_turbo_kv ? GGML_TYPE_TURBO4_0 : GGML_TYPE_F16;
+            ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+
+            node_capture_t cap;
+            ctx_params.cb_eval           = graph_node_capture_cb;
+            ctx_params.cb_eval_user_data = &cap;
+
+            llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+            if (!lctx) {
+                cpkt.rc = 1;
+                snprintf(cpkt.ctx_err, sizeof(cpkt.ctx_err), "%s",
+                        lcap.last_err[0] ? lcap.last_err : "llama_init_from_model returned nullptr");
+            } else {
+                const bool encode_model =
+                    tgt.arch == LLM_ARCH_T5 || tgt.arch == LLM_ARCH_DREAM ||
+                    tgt.arch == LLM_ARCH_LLADA || tgt.arch == LLM_ARCH_LLADA_MOE ||
+                    tgt.arch == LLM_ARCH_RND1;
+
+                const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+                const auto tokens = get_tokens(4, n_vocab, seed);
+                common_batch batch(lctx.get());
+                for (uint32_t pos = 0; pos < tokens.size(); ++pos) {
+                    batch.add(tokens[pos], (llama_pos) pos, 0, true);
+                }
+
+                if (encode_model) {
+                    cap.nodes.clear();
+                    if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_ENCODE, batch.get()) != 0) {
+                        cpkt.rc = 2;
+                        snprintf(cpkt.ctx_err, sizeof(cpkt.ctx_err), "llama_process(ENCODE) failed: %s", lcap.last_err);
+                    } else {
+                        check_graph_bundle(cap.nodes, model.get(), lctx.get(), is_turbo_kv, true, cpkt);
+                    }
+                }
+                if (cpkt.rc == 0) {
+                    cap.nodes.clear();
+                    if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                        cpkt.rc = 2;
+                        snprintf(cpkt.ctx_err, sizeof(cpkt.ctx_err), "llama_process(DECODE) failed: %s", lcap.last_err);
+                    } else {
+                        check_graph_bundle(cap.nodes, model.get(), lctx.get(), is_turbo_kv, encode_model, cpkt);
+                    }
+                }
+
+                if (cpkt.rc == 0) {
+                    // Finalize NOT-APPLICABLE vs NOT-CHECKABLE cells
+                    if (cpkt.n_fa == 0) {
+                        set_inv(cpkt, 0, cell_status::NA);
+                        set_inv(cpkt, 1, cell_status::NA);
+                        set_inv(cpkt, 2, cell_status::NA);
+                        set_inv(cpkt, 3, cell_status::NA);
+                    } else if (!is_turbo_kv) {
+                        set_inv(cpkt, 3, cell_status::NA);
+                    }
+                    if (cpkt.n_rope == 0) {
+                        set_inv(cpkt, 4, cell_status::NA);
+                    }
+                    if (cpkt.n_norm == 0) {
+                        set_inv(cpkt, 5, cell_status::NA);
+                    }
+                    if (cpkt.n_moe == 0 && model->hparams.n_expert == 0) {
+                        set_inv(cpkt, 6, cell_status::NA);
+                        set_inv(cpkt, 7, cell_status::NA);
+                    } else {
+                        if (cpkt.n_moe == 0) {
+                            set_inv(cpkt, 6, cell_status::NA);
+                        }
+                        // Slot stride lives in llama_moe_cache runtime, not ggml_cgraph
+                        set_inv(cpkt, 7, cell_status::NC, "MoE cache slot_stride requires runtime weights/Tier-3 cache");
+                    }
+                    if (cpkt.comp_family[0] == '\0') {
+                        set_inv(cpkt, 8, cell_status::NA);
+                    }
+                }
+            }
+        } catch (const std::exception & err) {
+            cpkt.rc = 2;
+            snprintf(cpkt.ctx_err, sizeof(cpkt.ctx_err), "exception: %s", err.what());
+        }
+
+        const uint8_t * ptr = reinterpret_cast<const uint8_t *>(&cpkt);
+        size_t rem = sizeof(cpkt);
+        while (rem > 0) {
+            const ssize_t n = write(pipefd[1], ptr, rem);
+            if (n <= 0) break;
+            ptr += n;
+            rem -= static_cast<size_t>(n);
+        }
+        close(pipefd[1]);
+        _exit(0);
+    }
+
+    close(pipefd[1]);
+    std::vector<uint8_t> buf;
+    buf.reserve(sizeof(child_audit_packet));
+    uint8_t tmp[512];
+    for (;;) {
+        const ssize_t n = read(pipefd[0], tmp, sizeof(tmp));
+        if (n > 0) {
+            buf.insert(buf.end(), tmp, tmp + n);
+        } else if (n == 0) {
+            break;
+        } else if (errno != EINTR) {
+            break;
+        }
+    }
+    close(pipefd[0]);
+
+    int wstatus = 0;
+    while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {}
+
+    if (WIFSIGNALED(wstatus)) {
+        pkt.rc = 3;
+        snprintf(pkt.ctx_err, sizeof(pkt.ctx_err), "CHILD_SIGNALED(sig=%d)", WTERMSIG(wstatus));
+        for (size_t i = 0; i < NUM_INVS; ++i) {
+            set_inv(pkt, i, cell_status::FAIL, pkt.ctx_err);
+        }
+        return pkt;
+    }
+    if (!WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0 || buf.size() != sizeof(child_audit_packet)) {
+        pkt.rc = 2;
+        snprintf(pkt.ctx_err, sizeof(pkt.ctx_err), "child exited abnormally (status=%d, bytes=%zu)", wstatus, buf.size());
+        return pkt;
+    }
+    std::memcpy(&pkt, buf.data(), sizeof(pkt));
+#else
+    (void) tgt; (void) cpu_dev; (void) seed; (void) stdev;
+    pkt.rc = 2;
+    snprintf(pkt.ctx_err, sizeof(pkt.ctx_err), "fork isolation requires POSIX");
+#endif
+    return pkt;
+}
+
+} // namespace graph_inv_audit
+
+static int test_graph_invariants(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity) {
+    struct user_data_t {
+        struct {
+            ggml_log_callback callback;
+            void * user_data;
+        } log_old;
+        int verbosity;
+        user_data_t(int v) : verbosity(v) {
+            llama_log_get(&log_old.callback, &log_old.user_data);
+        }
+    };
+    user_data_t ud(verbosity);
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const auto * u = static_cast<const user_data_t *>(user_data);
+        if (common_log_get_verbosity(level) <= u->verbosity) {
+            u->log_old.callback(level, text, u->log_old.user_data);
+        }
+    }, &ud);
+
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (!cpu_dev) {
+        LOG_ERR("%s: CPU backend device not found\n", __func__);
+        llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+        return 1;
+    }
+
+    using namespace graph_inv_audit;
+
+    std::vector<target_cfg> targets;
+    for (const llm_arch & arch : llama_arch_all()) {
+        if (arch == LLM_ARCH_UNKNOWN || !arch_matches(arch_filter, arch) || !arch_supported(arch)) {
+            continue;
+        }
+        if (arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+            continue;
+        }
+        for (bool moe : {false, true}) {
+            if (moe && !moe_implemented(arch)) continue;
+            if (!moe && moe_mandatory(arch)) continue;
+            targets.push_back({ arch, moe, moe ? "MoE" : "Dense", 0, 0 });
+        }
+    }
+    if (arch_matches(arch_filter, LLM_ARCH_QWEN4EXP)) {
+        targets.push_back({ LLM_ARCH_QWEN4EXP, true, "MoE_idx64_64", 64, 64 });
+        targets.push_back({ LLM_ARCH_QWEN4EXP, true, "MoE_idx4_128", 4, 128 });
+    }
+
+    struct expected_gap_t {
+        std::string arch;
+        std::string label;
+        std::string kv;
+        std::string inv;       // primary invariant name, "CHILD_SIGNAL", or "KNOWN-ABORT"
+        std::string alt_inv;   // optional secondary manifestation (e.g. UB crash vs FA_KV_Type)
+        std::string severity;  // "LIVE-BUG" | "DORMANT-BUG" | "BENIGN" | "UNKNOWN"
+        std::string reason;
+    };
+    const std::vector<expected_gap_t> expected_gaps = {
+        { "deepseek4",  "MoE",   "TURBO4", "KNOWN-ABORT",  "",           "DORMANT-BUG", "src/models/deepseek4.cpp:1207 ggml_reshape_3d(out, n_embd_head=64, n_head, nt) vs 128-padded TURBO4 out" },
+        { "deepseek41", "MoE",   "TURBO4", "KNOWN-ABORT",  "",           "DORMANT-BUG", "src/models/deepseek41.cpp:751 ggml_reshape_3d(out, n_embd_head=64, n_head, nt) vs 128-padded TURBO4 out" },
+        { "minimax-m3", "MoE",   "TURBO4", "FA_Turbo_WHT", "",           "DORMANT-BUG", "src/models/minimax-m3.cpp:197-207 build_attn_msa_fa calls ggml_flash_attn_ext directly without fwd/inv TURBO_WHT" },
+        { "t5",         "Dense", "TURBO4", "CHILD_SIGNAL", "FA_KV_Type", "DORMANT-BUG", "src/llama-context.cpp:5025-5034 + llama-graph.cpp:3206,3316 + t5.cpp:147-151 kq_b!=nullptr forces non-FA cont(transpose(TURBO4 V))" },
+    };
+    auto find_gap = [&](const char * a, const std::string & l, const char * kv, const char * inv) -> const expected_gap_t * {
+        for (const auto & g : expected_gaps) {
+            if (g.arch == a && g.label == l && g.kv == kv && (g.inv == inv || (!g.alt_inv.empty() && g.alt_inv == inv))) {
+                return &g;
+            }
+        }
+        return nullptr;
+    };
+    std::set<std::string> matched_gaps;
+
+    const std::set<std::string> known_target_keys = {
+        "llama:Dense", "llama:MoE", "llama4:MoE", "deci:Dense", "falcon:Dense", "baichuan:Dense",
+        "grok:MoE", "gpt2:Dense", "gptneox:Dense", "mpt:Dense", "starcoder:Dense", "refact:Dense",
+        "refact:MoE", "bloom:Dense", "stablelm:Dense", "qwen:Dense", "qwen2:Dense", "qwen2moe:MoE",
+        "qwen2vl:Dense", "sensenova_u1:Dense", "qwen3:Dense", "qwen3moe:MoE", "flint:MoE", "qwen3next:MoE",
+        "qwen3vl:Dense", "qwen3vlmoe:MoE", "qwen35:Dense", "qwen35moe:MoE", "clover_moe:MoE", "qwen4exp:MoE",
+        "phi2:Dense", "phi3:Dense", "phimoe:MoE", "plamo:Dense", "plamo2:Dense", "plamo3:Dense",
+        "codeshell:Dense", "orion:Dense", "internlm2:Dense", "minicpm:Dense", "minicpm:MoE", "minicpm3:Dense",
+        "gemma:Dense", "gemma2:Dense", "gemma3:Dense", "gemma3n:Dense", "gemma4:Dense", "starcoder2:Dense",
+        "mamba:Dense", "mamba2:Dense", "maple:MoE", "jamba:Dense", "falcon-h1:Dense", "xverse:Dense",
+        "command-r:Dense", "cohere2:Dense", "cohere2moe:MoE", "dbrx:MoE", "olmo:Dense", "olmo2:Dense",
+        "olmoe:MoE", "muse-glimmer:Dense", "muse-spark:MoE", "openelm:Dense", "arctic:MoE", "deepseek:MoE",
+        "deepseek2:MoE", "deepseek32:MoE", "deepseek4:MoE", "deepseek41:MoE", "xing4_0:MoE", "chatglm:Dense",
+        "glm4:Dense", "glm4moe:MoE", "glm-dsa:MoE", "bitnet:Dense", "t5:Dense", "jais:Dense",
+        "jais2:Dense", "nemotron:Dense", "nemotron_h:Dense", "nemotron_h_moe:Dense", "metis16:MoE", "exaone:Dense",
+        "exaone4:Dense", "exaone-moe:MoE", "granite:Dense", "granite:MoE", "granitemoe:Dense", "granitemoe:MoE",
+        "granitehybrid:Dense", "granite_swa:Dense", "bailingmoe:MoE", "bailingmoe2:MoE", "bailingmoe3:MoE", "dots1:MoE",
+        "dots3note:MoE", "arcee:Dense", "afmoe:MoE", "laguna:MoE", "ernie4_5:MoE", "ernie4_5-moe:MoE",
+        "hunyuan-moe:MoE", "hunyuan-dense:Dense", "hunyuan_vl:Dense", "hy_v3:MoE", "hy_v4:MoE", "smollm3:Dense",
+        "gpt-oss:MoE", "lfm2:Dense", "lfm2moe:MoE", "lfm3:Dense", "dream:Dense", "smallthinker:MoE",
+        "llada:Dense", "llada-moe:MoE", "seed_oss:Dense", "grovemoe:MoE", "apertus:Dense", "minimax-m2:MoE",
+        "cogvlm:Dense", "rnd1:MoE", "pangu-embedded:Dense", "mistral3:Dense", "mistral3:MoE", "mistral4:MoE",
+        "mistral-large4:MoE", "paddleocr:MoE", "mimo2:MoE", "step35:MoE", "spark2_5:Dense", "maincoder:Dense",
+        "maion-coder:MoE", "kimi-linear:MoE", "kimi-k3:MoE", "kimi-k31:MoE", "glm5-next:MoE", "talkie:Dense",
+        "mellum:MoE", "minimax-m3:MoE", "nanbeige:Dense", "qwen3tts:Dense", "pockettts:Dense", "minimax-01:MoE",
+        "hrm_text:Dense", "k2-horizon:Dense", "k2-horizon:MoE", "beam:MoE", "kolibri1:MoE", "limite:Dense",
+        "ricursive:Dense", "qwen4exp:MoE_idx64_64", "qwen4exp:MoE_idx4_128",
+    };
+    std::set<std::string> discovered_target_keys;
+
+    size_t n_cols = 0;
+    size_t n_assertions = 0;
+    size_t n_unexpected_fails = 0;
+    size_t n_known_abort = 0;
+    size_t n_na_cols = 0;
+    size_t n_cell_pass = 0;
+    size_t n_cell_fail_exp = 0;
+    size_t n_cell_fail_unexp = 0;
+    size_t n_cell_na = 0;
+    size_t n_cell_nc = 0;
+    std::array<size_t, NUM_INVS> inv_pass = {};
+    std::array<size_t, NUM_INVS> inv_fail = {};
+    std::array<size_t, NUM_INVS> inv_na   = {};
+    std::array<size_t, NUM_INVS> inv_nc   = {};
+    std::array<size_t, NUM_INVS> inv_abt  = {};
+    std::map<std::string, size_t> comp_counts;
+
+    for (const auto & tgt : targets) {
+        const char * aname = llama_arch_name(tgt.arch);
+        discovered_target_keys.insert(std::string(aname) + ":" + tgt.label);
+        if (verbosity >= LOG_LEVEL_INFO) {
+            LOG("TARGET_KEY: \"%s:%s\"\n", aname, tgt.label.c_str());
+        }
+        for (bool is_turbo : {false, true}) {
+            n_cols++;
+            const char * kv_lbl = is_turbo ? "TURBO4" : "F16";
+
+            // Pre-classified KNOWN-ABORTs (never executed)
+            if (const auto * kg = find_gap(aname, tgt.label, kv_lbl, "KNOWN-ABORT")) {
+                n_known_abort++;
+                n_assertions++;
+                matched_gaps.insert(kg->arch + ":" + kg->label + ":" + kg->kv);
+                // Out_PreReshape = ABORT; remaining 9 cells = NA (aborted before graph completion)
+                inv_abt[9]++;
+                for (size_t i = 0; i + 1 < NUM_INVS; ++i) {
+                    n_cell_na++;
+                    inv_na[i]++;
+                }
+                LOG("KNOWN-ABORT [%s (%s) x %s] (%s): %s\n",
+                        aname, tgt.label.c_str(), kv_lbl, kg->severity.c_str(), kg->reason.c_str());
+                continue;
+            }
+
+            const child_audit_packet pkt = run_single_child(tgt, is_turbo, cpu_dev, seed, stdev);
+            if (pkt.rc == 3) {
+                n_assertions++;
+                if (const auto * eg = find_gap(aname, tgt.label, kv_lbl, "CHILD_SIGNAL")) {
+                    matched_gaps.insert(eg->arch + ":" + eg->label + ":" + eg->kv);
+                    // Mark signal-terminated column's active failure on FA_KV_Type / column signal & remaining NA
+                    n_cell_fail_exp++;
+                    inv_fail[1]++;
+                    for (size_t i = 0; i < NUM_INVS; ++i) {
+                        if (i != 1) { n_cell_na++; inv_na[i]++; }
+                    }
+                    LOG("EXPECTED-FAIL [%s (%s) x %s] CHILD_SIGNAL (%s): %s (%s)\n",
+                            aname, tgt.label.c_str(), kv_lbl, eg->severity.c_str(), pkt.ctx_err, eg->reason.c_str());
+                } else {
+                    n_unexpected_fails++;
+                    n_cell_fail_unexp++;
+                    inv_fail[9]++;
+                    for (size_t i = 0; i + 1 < NUM_INVS; ++i) {
+                        n_cell_na++;
+                        inv_na[i]++;
+                    }
+                    LOG("UNEXPECTED-SIGNAL-FAIL [%s (%s) x %s]: %s\n",
+                            aname, tgt.label.c_str(), kv_lbl, pkt.ctx_err);
+                }
+                continue;
+            }
+            if (pkt.rc == 1) {
+                n_assertions++;
+                if (is_turbo && tgt.arch == LLM_ARCH_GROK) {
+                    n_na_cols++;
+                    n_cell_na += NUM_INVS;
+                    for (size_t i = 0; i < NUM_INVS; ++i) inv_na[i]++;
+                } else {
+                    n_unexpected_fails++;
+                    n_cell_fail_unexp += NUM_INVS;
+                    for (size_t i = 0; i < NUM_INVS; ++i) inv_fail[i]++;
+                    LOG("UNEXPECTED-NO-CTX [%s (%s) x %s]: %s\n", aname, tgt.label.c_str(), kv_lbl, pkt.ctx_err);
+                }
+                continue;
+            }
+            if (pkt.rc == 2) {
+                n_assertions++;
+                n_unexpected_fails++;
+                n_cell_fail_unexp += NUM_INVS;
+                for (size_t i = 0; i < NUM_INVS; ++i) inv_fail[i]++;
+                LOG("UNEXPECTED-PROC-FAIL [%s (%s) x %s]: %s\n", aname, tgt.label.c_str(), kv_lbl, pkt.ctx_err);
+                continue;
+            }
+
+            if (pkt.comp_family[0] != '\0') {
+                comp_counts[pkt.comp_family]++;
+            }
+
+            size_t col_active = 0;
+            for (size_t inv = 0; inv < NUM_INVS; ++inv) {
+                const auto st = static_cast<cell_status>(pkt.status[inv]);
+                n_assertions++;
+                if (st == cell_status::PASS) {
+                    n_cell_pass++;
+                    inv_pass[inv]++;
+                    col_active++;
+                } else if (st == cell_status::NA) {
+                    n_cell_na++;
+                    inv_na[inv]++;
+                } else if (st == cell_status::NC) {
+                    n_cell_nc++;
+                    inv_nc[inv]++;
+                    col_active++;
+                } else if (st == cell_status::FAIL) {
+                    col_active++;
+                    if (const auto * eg = find_gap(aname, tgt.label, kv_lbl, INV_NAMES[inv])) {
+                        matched_gaps.insert(eg->arch + ":" + eg->label + ":" + eg->kv);
+                        n_cell_fail_exp++;
+                        inv_fail[inv]++;
+                        LOG("EXPECTED-FAIL [%s (%s) x %s] %s (%s): %s\n",
+                                aname, tgt.label.c_str(), kv_lbl, INV_NAMES[inv], eg->severity.c_str(), pkt.detail[inv]);
+                    } else {
+                        n_unexpected_fails++;
+                        n_cell_fail_unexp++;
+                        inv_fail[inv]++;
+                        LOG("UNEXPECTED-INV-FAIL [%s (%s) x %s] %s: %s\n",
+                                aname, tgt.label.c_str(), kv_lbl, INV_NAMES[inv], pkt.detail[inv]);
+                    }
+                }
+            }
+            if (col_active == 0) {
+                n_unexpected_fails++;
+                LOG("COVERAGE-FAIL [%s (%s) x %s]: zero active invariants checked\n",
+                        aname, tgt.label.c_str(), kv_lbl);
+            }
+            if (verbosity >= LOG_LEVEL_INFO) {
+                auto st_ch = [](uint8_t s) -> char {
+                    switch (static_cast<cell_status>(s)) {
+                        case cell_status::PASS: return 'P';
+                        case cell_status::FAIL: return 'F';
+                        case cell_status::NA:   return '.';
+                        case cell_status::NC:   return '?';
+                        default:                return 'A';
+                    }
+                };
+                LOG("COL [%s:%s x %s] %c%c%c%c%c%c%c%c%c%c comp=%s\n",
+                        aname, tgt.label.c_str(), kv_lbl,
+                        st_ch(pkt.status[0]), st_ch(pkt.status[1]), st_ch(pkt.status[2]), st_ch(pkt.status[3]),
+                        st_ch(pkt.status[4]), st_ch(pkt.status[5]), st_ch(pkt.status[6]), st_ch(pkt.status[7]),
+                        st_ch(pkt.status[8]), st_ch(pkt.status[9]),
+                        pkt.comp_family[0] ? pkt.comp_family : "-");
+            }
+        }
+    }
+
+    if (arch_filter.empty()) {
+        n_assertions++;
+        if (discovered_target_keys != known_target_keys) {
+            n_unexpected_fails++;
+            LOG("SURFACE-LOCK-FAIL: discovered=%zu vs known=%zu target configs (new arch/config requires invariant audit)\n",
+                    discovered_target_keys.size(), known_target_keys.size());
+        }
+        n_assertions++;
+        if (matched_gaps.size() != expected_gaps.size()) {
+            n_unexpected_fails++;
+            LOG("GAP-DRIFT: matched %zu of %zu expected gaps\n", matched_gaps.size(), expected_gaps.size());
+        }
+        n_assertions++;
+        if (comp_counts.size() != 8) {
+            n_unexpected_fails++;
+            LOG("COMP-COVERAGE-FAIL: observed %zu composite families, expected 8\n", comp_counts.size());
+        }
+    }
+
+    LOG("Graph Invariants Matrix: %zu invariants x %zu (arch/config, KV) cols = %zu cells (targets=%zu, unsupported_cols=%zu)\n",
+            NUM_INVS, n_cols, NUM_INVS * n_cols, targets.size(), n_na_cols);
+    LOG("Cell Totals: PASS=%zu, FAIL(expected)=%zu, FAIL(unexpected)=%zu, KNOWN-ABORT=%zu, NOT-APPLICABLE=%zu, NOT-CHECKABLE=%zu, assertions=%zu\n",
+            n_cell_pass, n_cell_fail_exp, n_cell_fail_unexp, n_known_abort, n_cell_na, n_cell_nc, n_assertions);
+    for (size_t i = 0; i < NUM_INVS; ++i) {
+        LOG("  %-14s: PASS=%3zu  FAIL=%zu  ABORT=%zu  NC=%3zu  NA=%3zu\n",
+                INV_NAMES[i], inv_pass[i], inv_fail[i], inv_abt[i], inv_nc[i], inv_na[i]);
+    }
+    std::string comp_summary;
+    for (const auto & kv : comp_counts) {
+        if (!comp_summary.empty()) comp_summary += ", ";
+        comp_summary += kv.first + "=" + std::to_string(kv.second);
+    }
+    LOG("Composite Families (%zu/8 cols): %s\n", comp_counts.size(), comp_summary.c_str());
+
+    llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+    return n_unexpected_fails == 0 ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
     common_init();
+
+    bool req_graph_invariants = false;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--graph-invariants") == 0) {
+            req_graph_invariants = true;
+            break;
+        }
+    }
+    if (req_graph_invariants && ggml_backend_reg_count() == 0) {
+        std::error_code ec;
+        std::filesystem::path exe_dir = std::filesystem::read_symlink("/proc/self/exe", ec).parent_path();
+        if (ec || exe_dir.empty()) {
+            exe_dir = std::filesystem::path(argv[0]).parent_path();
+        }
+        const std::filesystem::path cpu_so = exe_dir / "libggml-cpu.so";
+        if (std::filesystem::exists(cpu_so, ec)) {
+            ggml_backend_load(cpu_so.c_str());
+        }
+    }
     llama_backend_init();
 
     std::random_device rd;
@@ -3010,6 +4175,7 @@ int main(int argc, char ** argv) {
     bool kv_shift = false;
     bool turbo_wht_graph = false;
     bool memory_delegation = false;
+    bool graph_invariants = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -3083,6 +4249,8 @@ int main(int argc, char ** argv) {
             turbo_wht_graph = true;
         } else if (strcmp(argv[i], "--memory-delegation") == 0) {
             memory_delegation = true;
+        } else if (strcmp(argv[i], "--graph-invariants") == 0) {
+            graph_invariants = true;
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -3109,6 +4277,9 @@ int main(int argc, char ** argv) {
         }
         if (memory_delegation) {
             return test_memory_delegation(arch_filter, seed, stdev, verbosity);
+        }
+        if (graph_invariants) {
+            return test_graph_invariants(arch_filter, seed, stdev, verbosity);
         }
         return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
     } catch (const std::exception & err) {
