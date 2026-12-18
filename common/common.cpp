@@ -1544,7 +1544,9 @@ void sandwich_auto_dispatch(common_params & params) {
         params.speculative.draft.mparams.path   = plan.drafter_path;
         params.speculative.draft.n_gpu_layers   = plan.drafter_gpu_layers;
         params.speculative.draft.n_max          = plan.spec_n_max;
-        params.speculative.draft.p_min          = plan.spec_p_min;
+        if (!params.speculative.draft.p_min_user_set) {
+            params.speculative.draft.p_min      = plan.spec_p_min;
+        }
         params.speculative.draft.cache_type_k   = sandwich_kv_type_from_name(plan.drafter_kv_type);
         params.speculative.draft.cache_type_v   = sandwich_kv_type_from_name(plan.drafter_kv_type);
         if (plan.spec_tree) {
