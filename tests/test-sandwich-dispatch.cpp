@@ -4143,6 +4143,21 @@ static void test_explicit_mtp_bypasses_drafter_discovery() {
         sandwich_auto_dispatch(params);
         SANDWICH_TEST_CHECK(params.speculative.draft.mparams.path == draft_path.string());
         SANDWICH_TEST_CHECK(!params.native_mtp);
+        SANDWICH_TEST_CHECK(std::fabs(params.speculative.draft.p_min - 0.75f) < 1e-6f);
+    }
+
+    // 1b. Explicit --draft-p-min (p_min_user_set) survives --sandwich-auto drafter assignment
+    {
+        common_params params;
+        params.sandwich_auto = true;
+        params.model.path = target_moe_path.string();
+        params.n_ctx = 4096;
+        params.speculative.types.clear();
+        params.speculative.draft.p_min = 0.30f;
+        params.speculative.draft.p_min_user_set = true;
+        sandwich_auto_dispatch(params);
+        SANDWICH_TEST_CHECK(params.speculative.draft.mparams.path == draft_path.string());
+        SANDWICH_TEST_CHECK(std::fabs(params.speculative.draft.p_min - 0.30f) < 1e-6f);
     }
 
     // 2. Explicit --native-mtp bypasses find_compatible_drafter and survives auto-dispatch
