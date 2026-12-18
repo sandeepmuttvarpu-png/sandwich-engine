@@ -306,7 +306,8 @@ uint64_t project_device_kv_bytes(
     ggml_type kv_type_k,
     ggml_type kv_type_v,
     int32_t gpu_layers,
-    bool no_kv_offload) {
+    bool no_kv_offload,
+    bool flash_attn = true) {
 
     if (no_kv_offload || desc.unknown_architecture || desc.trunk_layers == 0) {
         return 0;
@@ -315,7 +316,7 @@ uint64_t project_device_kv_bytes(
         // Wait: gpu_layers == 0 only uses GPU KV under split_kv; caller handles no_kv_offload.
         return desc.kv_budget_bytes(
             n_ctx_eval, kv_type_k, kv_type_v,
-            512, 1, 0, false, true, false, true);
+            512, 1, 0, false, flash_attn, false, true);
     }
 
     const int64_t i_gpu_start = std::max<int64_t>(static_cast<int64_t>(desc.total_layers) + 1 - gpu_layers, 0);
@@ -333,7 +334,7 @@ uint64_t project_device_kv_bytes(
     gpu_sub.trunk_layers = gpu_sub.total_layers;
     return gpu_sub.kv_budget_bytes(
         n_ctx_eval, kv_type_k, kv_type_v,
-        512, 1, 0, false, true, false, true);
+        512, 1, 0, false, flash_attn, false, true);
 }
 
 struct DriverVramBudgetParams {
@@ -360,11 +361,12 @@ DriverVramProjection project_driver_vram_for_layers(
     ggml_type kv_type_v,
     int32_t gpu_layers,
     bool no_kv_offload,
-    const DriverVramBudgetParams & budget) {
+    const DriverVramBudgetParams & budget,
+    bool flash_attn = true) {
 
     DriverVramProjection p;
     const uint64_t w_bytes = project_device_weights_bytes(desc, file_bytes, gpu_layers);
-    const uint64_t kv_bytes = project_device_kv_bytes(desc, n_ctx_eval, kv_type_k, kv_type_v, gpu_layers, no_kv_offload);
+    const uint64_t kv_bytes = project_device_kv_bytes(desc, n_ctx_eval, kv_type_k, kv_type_v, gpu_layers, no_kv_offload, flash_attn);
 
     p.weights_mb         = bytes_to_mib_ceil(w_bytes);
     p.device_kv_mb       = bytes_to_mib_ceil(kv_bytes);
@@ -384,7 +386,8 @@ int32_t calculate_optimal_layers(
     ggml_type kv_type_v,
     bool no_kv_offload,
     int64_t safe_vram_cap_mb,
-    const DriverVramBudgetParams & budget) {
+    const DriverVramBudgetParams & budget,
+    bool flash_attn = true) {
 
     const int64_t total_blocks = static_cast<int64_t>(desc.total_layers);
     if (desc.unknown_architecture || total_blocks <= 0 || file_bytes == 0 || safe_vram_cap_mb <= 0) {
@@ -394,12 +397,16 @@ int32_t calculate_optimal_layers(
     // Check 100% offload (`total_blocks + 1` including output head) first, then step down to 1.
     for (int32_t k = static_cast<int32_t>(total_blocks + 1); k >= 1; --k) {
         const DriverVramProjection proj = project_driver_vram_for_layers(
-            desc, file_bytes, n_ctx_eval, kv_type_k, kv_type_v, k, no_kv_offload, budget);
+            desc, file_bytes, n_ctx_eval, kv_type_k, kv_type_v, k, no_kv_offload, budget, flash_attn);
         if (proj.total_driver_mb <= safe_vram_cap_mb) {
             return (k > total_blocks) ? -1 : k;
         }
     }
     return 0;
+}
+
+static bool is_turbo_kv_name(const std::string & s) {
+    return s == "turbo4" || s == "turbo3" || s == "turbo2";
 }
 
 struct ResolvedKvPolicy {
@@ -412,12 +419,15 @@ struct ResolvedKvPolicy {
 };
 
 // Single source of truth for auto-dispatch KV precision vs. long-context host placement.
-// Precision gating keeps default KV at turbo4 (unless explicit asym squeeze),
+// Precision gating keeps default KV at turbo4 (unless explicit -ctk/-ctv or asym squeeze),
 // requiring --sandwich-predict opt-in for turbo3/turbo2 while keeping >=32k host placement active.
+// If Flash Attention is disabled (-fa off), invert dependency: fall back from turbo/quantized-V
+// KV to f16 so KV budget & context allocation stay valid.
 ResolvedKvPolicy resolve_auto_kv_policy(
     const ModelCapabilityDescriptor & desc,
     const DispatchRequest & req,
-    int64_t n_ctx_eval) {
+    int64_t n_ctx_eval,
+    bool flash_attn) {
     (void) desc;
     ResolvedKvPolicy pol;
     const bool asym_requested = req.asym_kv_squeeze || (req.kv_is_turbo4_k && req.kv_is_turbo2_v);
@@ -435,7 +445,35 @@ ResolvedKvPolicy resolve_auto_kv_policy(
     } else {
         pol.type_k = "turbo4";
         pol.type_v = "turbo4";
-        if (pol.long_ctx_host_placement) {
+    }
+
+    if (req.kv_type_k_user_set && !req.user_kv_type_k.empty()) {
+        pol.type_k = req.user_kv_type_k;
+    }
+    if (req.kv_type_v_user_set && !req.user_kv_type_v.empty()) {
+        pol.type_v = req.user_kv_type_v;
+    }
+
+    if (!flash_attn) {
+        bool forced_fa_fallback = false;
+        if (is_turbo_kv_name(pol.type_k)) {
+            pol.type_k = "f16";
+            forced_fa_fallback = true;
+        }
+        const ggml_type v_cur = kv_type_from_string(pol.type_v);
+        if (is_turbo_kv_name(pol.type_v) || ggml_is_quantized(v_cur)) {
+            pol.type_v = "f16";
+            forced_fa_fallback = true;
+        }
+        if (forced_fa_fallback) {
+            pol.guard_reason = "f16 (fallback: -fa off disables TurboQuant / quantized V KV)";
+        }
+    }
+
+    if (pol.guard_reason.empty()) {
+        if (req.kv_type_k_user_set || req.kv_type_v_user_set) {
+            pol.guard_reason = "user-pinned (-ctk " + pol.type_k + " -ctv " + pol.type_v + ")";
+        } else if (pol.long_ctx_host_placement && pol.type_k == "turbo4" && pol.type_v == "turbo4") {
             pol.guard_reason = "turbo4 (low-bit ladder opt-in only — #44 retired, turbo3 unvalidated)";
         }
     }
@@ -481,11 +519,15 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
         return plan;
     }
 
-    // 1. P-core affinity
+    // 1. P-core affinity (explicit -t N wins when user specified)
     detect_pcore_ids(plan.p_core_ids);
-    plan.threads = !plan.p_core_ids.empty()
-        ? (int32_t) plan.p_core_ids.size()
-        : req.n_threads;
+    if (req.n_threads_user_set && req.n_threads > 0) {
+        plan.threads = req.n_threads;
+    } else {
+        plan.threads = !plan.p_core_ids.empty()
+            ? (int32_t) plan.p_core_ids.size()
+            : req.n_threads;
+    }
 
     // 2. Model Capability Descriptor (derived from GGUF KV + per-layer tensor inventory, no_alloc = true)
     const ModelCapabilityDescriptor desc = ModelCapabilityDescriptor::from_gguf_context(
@@ -566,11 +608,12 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
 
     plan.n_ctx_eval = (req.n_ctx > 0) ? req.n_ctx : 4096;
 
+    const bool resolved_fa = req.flash_attn_user_set ? req.user_flash_attn : true;
     const uint32_t plan_n_rs_seq = req.native_mtp ? 3u : 0u;
-    const ResolvedKvPolicy kv_policy = resolve_auto_kv_policy(desc, req, plan.n_ctx_eval);
+    const ResolvedKvPolicy kv_policy = resolve_auto_kv_policy(desc, req, plan.n_ctx_eval, resolved_fa);
     const uint64_t kv_planned_bytes = desc.kv_budget_bytes(
         static_cast<uint32_t>(plan.n_ctx_eval), kv_policy.ggml_k, kv_policy.ggml_v,
-        512, 1, plan_n_rs_seq, false, true, false, true);
+        512, 1, plan_n_rs_seq, false, resolved_fa, false, true);
     const int64_t kv_planned_mb = bytes_to_mib_ceil(kv_planned_bytes);
     plan.kv_guard_reason = kv_policy.guard_reason;
 
@@ -630,7 +673,7 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
     // Never silently force Q2_K down-quantization
     plan.jit_down_quant = req.jit_down_quant;
     plan.thp_align      = true;
-    plan.flash_attn     = true;
+    plan.flash_attn     = resolved_fa;
     plan.parallel_decoding = true;
     plan.n_parallel     = (req.n_parallel < 0) ? 4 : req.n_parallel;
     plan.cont_batching  = true;
@@ -691,7 +734,7 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
         const int64_t compute_vmm_mb = base_budget.compute_load_mb + base_budget.compute_lazy_vmm_mb;
         const DriverVramProjection full_moe_proj = project_driver_vram_for_layers(
             desc, gpu_model_bytes, static_cast<uint32_t>(plan.n_ctx_eval),
-            kv_policy.ggml_k, kv_policy.ggml_v, static_cast<int32_t>(total_blocks + 1), false, base_budget);
+            kv_policy.ggml_k, kv_policy.ggml_v, static_cast<int32_t>(total_blocks + 1), false, base_budget, resolved_fa);
         const bool fits_in_vram = (safe_vram_cap_mb > 0 && gpu_model_bytes > 0 &&
                                    full_moe_proj.total_driver_mb <= safe_vram_cap_mb);
 
@@ -910,7 +953,7 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
             plan.spec_type          = "draft";
             plan.spec_n_max         = is_mtp ? 1 : 6;
             plan.spec_p_min         = 0.75f;
-            plan.drafter_kv_type    = "turbo4";
+            plan.drafter_kv_type    = plan.flash_attn ? "turbo4" : "f16";
             if (plan.drafter_gpu_layers < 0) {
                 plan.drafter_gpu_layers = (plan.gpu_total_vram_mb >= 6000) ? 99 : 0;
             }
@@ -944,7 +987,7 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
 
             const int32_t opt_layers = calculate_optimal_layers(
                 desc, gpu_model_bytes, static_cast<uint32_t>(plan.n_ctx_eval),
-                kv_policy.ggml_k, kv_policy.ggml_v, route_kv_to_host, safe_vram_cap_mb, draft_budget);
+                kv_policy.ggml_k, kv_policy.ggml_v, route_kv_to_host, safe_vram_cap_mb, draft_budget, resolved_fa);
             const int32_t target_gpu_layers = resolve_dense_offload(opt_layers);
             const bool predict_asymmetric_split = (target_gpu_layers == 0);
 
@@ -954,7 +997,7 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
             }
             const DriverVramProjection chosen_proj = project_driver_vram_for_layers(
                 desc, gpu_model_bytes, static_cast<uint32_t>(plan.n_ctx_eval),
-                kv_policy.ggml_k, kv_policy.ggml_v, target_gpu_layers, route_kv_to_host, draft_budget);
+                kv_policy.ggml_k, kv_policy.ggml_v, target_gpu_layers, route_kv_to_host, draft_budget, resolved_fa);
             assign_projection(chosen_proj);
 
             plan.gpu_layers         = target_gpu_layers;
@@ -968,12 +1011,12 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
             plan.spec_n_max         = 5;
             plan.spec_p_min         = 0.75f;
             plan.spec_tree          = true;
-            plan.drafter_kv_type    = is_assistant ? "f16" : "turbo4";
+            plan.drafter_kv_type    = (is_assistant || !plan.flash_attn) ? "f16" : "turbo4";
             plan.early_exit_thresh  = predict_asymmetric_split ? 0.0f : 0.92f;
         } else {
             const int32_t opt_layers = calculate_optimal_layers(
                 desc, gpu_model_bytes, static_cast<uint32_t>(plan.n_ctx_eval),
-                kv_policy.ggml_k, kv_policy.ggml_v, route_kv_to_host, safe_vram_cap_mb, base_budget);
+                kv_policy.ggml_k, kv_policy.ggml_v, route_kv_to_host, safe_vram_cap_mb, base_budget, resolved_fa);
             const int32_t target_gpu_layers = resolve_dense_offload(opt_layers);
             const bool push_to_ram = (target_gpu_layers == 0);
 
@@ -983,7 +1026,7 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
             }
             const DriverVramProjection chosen_proj = project_driver_vram_for_layers(
                 desc, gpu_model_bytes, static_cast<uint32_t>(plan.n_ctx_eval),
-                kv_policy.ggml_k, kv_policy.ggml_v, target_gpu_layers, route_kv_to_host, base_budget);
+                kv_policy.ggml_k, kv_policy.ggml_v, target_gpu_layers, route_kv_to_host, base_budget, resolved_fa);
             assign_projection(chosen_proj);
 
             plan.gpu_layers    = target_gpu_layers;
@@ -1009,11 +1052,19 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
         plan.logits_topk_default = (req.logits_topk <= 0);
     }
 
-    if (gpu_free_vram_b > 0) {
+    if (req.flash_attn_native_quants_user_set) {
+        plan.flash_attn_native_quants = req.flash_attn_native_quants;
+    } else if (gpu_free_vram_b > 0 && plan.flash_attn) {
         plan.flash_attn_native_quants = true;
-        if (plan.turboquant_varn || plan.kv_type_k == "turbo4" || plan.kv_type_k == "turbo3" || plan.kv_type_k == "turbo2") {
-            plan.turboquant_varn = true;
-        }
+    } else {
+        plan.flash_attn_native_quants = false;
+    }
+
+    if (!plan.flash_attn || (!is_turbo_kv_name(plan.kv_type_k) && !is_turbo_kv_name(plan.kv_type_v))) {
+        plan.turboquant_varn = false;
+        plan.turbo_mma       = false;
+    } else if (gpu_free_vram_b > 0) {
+        plan.turboquant_varn = true;
     }
 
     if (plan.chunked_prefill || plan.n_ctx_eval >= 32768 || (plan.is_moe && !moe_full_fit)) {

@@ -15,6 +15,7 @@ struct DispatchRequest {
     common_params_model model;
     int32_t     n_ctx                    = 0;
     int32_t     n_threads                = -1;
+    bool        n_threads_user_set       = false;
     std::string vram_guard;
     bool        sandwich_predict         = false;
     bool        explicit_non_model_spec  = false;
@@ -32,6 +33,14 @@ struct DispatchRequest {
     int32_t     prefill_chunk_size       = 0;
     int32_t     n_parallel               = -1;
     bool        split_kv                 = false;
+    bool        flash_attn_user_set      = false;
+    bool        user_flash_attn          = true;
+    bool        flash_attn_native_quants = false;
+    bool        flash_attn_native_quants_user_set = false;
+    bool        kv_type_k_user_set       = false;
+    bool        kv_type_v_user_set       = false;
+    std::string user_kv_type_k;
+    std::string user_kv_type_v;
     int32_t     logits_topk              = 0;
     bool        asym_kv_squeeze          = false;
     bool        kv_is_turbo4_k           = false;
