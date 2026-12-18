@@ -4191,10 +4191,41 @@ static void test_explicit_mtp_bypasses_drafter_discovery() {
         SANDWICH_TEST_CHECK(pl_unset.drafter_path == draft_path.string());
         SANDWICH_TEST_CHECK(pl_unset.spec_type == "draft");
 
+        auto req_nospec = req_unset;
+        req_nospec.explicit_non_model_spec = true;
+        const auto pl_nospec = sandwich::dispatch::plan_auto_dispatch(req_nospec);
+
         auto req_mtp = req_unset;
         req_mtp.native_mtp = true;
         const auto pl_mtp = sandwich::dispatch::plan_auto_dispatch(req_mtp);
         SANDWICH_TEST_CHECK(pl_mtp.drafter_path.empty());
+        SANDWICH_TEST_CHECK(pl_mtp.spec_type == "draft-mtp");
+        SANDWICH_TEST_CHECK(pl_mtp.projected_driver_vram_mb ==
+                            pl_nospec.projected_driver_vram_mb + sandwich::dispatch::NATIVE_MTP_RESERVED_VRAM_MB);
+    }
+
+    // 5. MoE Tier-1 target: native_mtp analytically reserves NATIVE_MTP_RESERVED_VRAM_MB from Tier-1 slab
+    {
+        sandwich::dispatch::DispatchRequest req_moe_nospec;
+        req_moe_nospec.model.path = target_moe_path.string();
+        req_moe_nospec.n_ctx = 4096;
+        req_moe_nospec.moe_3tier = true;
+        req_moe_nospec.explicit_non_model_spec = true;
+        req_moe_nospec.override_total_vram_mb = 7767;
+        req_moe_nospec.override_free_vram_mb  = 7000; // keep raw slab inside (1024, 5600) unclamped range
+        req_moe_nospec.override_avail_ram_mb  = 16436;
+        const auto pl_nospec = sandwich::dispatch::plan_auto_dispatch(req_moe_nospec);
+
+        auto req_moe_mtp = req_moe_nospec;
+        req_moe_mtp.explicit_non_model_spec = false;
+        req_moe_mtp.native_mtp = true;
+        const auto pl_mtp = sandwich::dispatch::plan_auto_dispatch(req_moe_mtp);
+
+        const int64_t slab_nospec_mb = static_cast<int64_t>(pl_nospec.moe_cache_size / (1024ULL * 1024ULL));
+        const int64_t slab_mtp_mb    = static_cast<int64_t>(pl_mtp.moe_cache_size / (1024ULL * 1024ULL));
+        SANDWICH_TEST_CHECK(slab_nospec_mb > slab_mtp_mb);
+        SANDWICH_TEST_CHECK(slab_nospec_mb - slab_mtp_mb == sandwich::dispatch::NATIVE_MTP_RESERVED_VRAM_MB);
+        SANDWICH_TEST_CHECK(pl_mtp.projected_driver_vram_mb <= pl_mtp.safe_vram_cap_mb);
         SANDWICH_TEST_CHECK(pl_mtp.spec_type == "draft-mtp");
     }
 
