@@ -235,6 +235,43 @@ static bool test_tier3_partition_and_assert_contracts() {
             std::fprintf(stderr, "warm_pool_compute_budget infeasible resident set must return NO-GO\n");
             return false;
         }
+#ifdef __linux__
+        // SANDWICH_LAZY_RESERVE_MB overrides ONLY extra lazy reserve while fixed 2 GiB OS reserve stays intact.
+        setenv("SANDWICH_LAZY_RESERVE_MB", "4096", 1);
+        const auto b_ovr4 = llama_moe_cache_detail::warm_pool_compute_budget(14ULL * GiB, box_avail, q8_ngram);
+        setenv("SANDWICH_LAZY_RESERVE_MB", "2048", 1);
+        const auto b_ovr2 = llama_moe_cache_detail::warm_pool_compute_budget(14ULL * GiB, box_avail, q8_ngram);
+        const auto b_nolazy = llama_moe_cache_detail::warm_pool_compute_budget(14ULL * GiB, box_avail, 0);
+        setenv("SANDWICH_LAZY_RESERVE_MB", "12abc", 1);
+        const auto b_bad = llama_moe_cache_detail::warm_pool_compute_budget(14ULL * GiB, box_avail, q8_ngram);
+        unsetenv("SANDWICH_LAZY_RESERVE_MB");
+        if (!b_ovr4.feasible || b_ovr4.lazy_extra_reserve != 4ULL * GiB || b_ovr4.total_reserve != 6ULL * GiB ||
+            b_ovr4.effective_cap != box_avail - 6ULL * GiB ||
+            !b_ovr2.feasible || b_ovr2.lazy_extra_reserve != 2ULL * GiB || b_ovr2.total_reserve != 4ULL * GiB ||
+            b_ovr2.effective_cap != box_avail - 4ULL * GiB ||
+            b_nolazy.lazy_extra_reserve != 0 || b_nolazy.total_reserve != 2ULL * GiB ||
+            b_bad.lazy_extra_reserve != 8ULL * GiB || b_bad.total_reserve != 10ULL * GiB) {
+            std::fprintf(stderr, "SANDWICH_LAZY_RESERVE_MB override test failed\n");
+            return false;
+        }
+        // Composition check: at MemAvailable=17613 MiB & SANDWICH_LAZY_RESERVE_MB=2048,
+        // budget gives ~13517 MiB > 11980 MiB, so the 100%-expert slot cap binds at 11980 MiB (needed_bytes).
+        setenv("SANDWICH_LAZY_RESERVE_MB", "2048", 1);
+        const auto b_comp = llama_moe_cache_detail::warm_pool_compute_budget(14ULL * GiB, 17613ULL * MiB, q8_ngram);
+        unsetenv("SANDWICH_LAZY_RESERVE_MB");
+        const size_t expert_b = 11980ULL * MiB / (40ULL * 256ULL); // ~1.17 MiB/expert across 40x256=10240 experts
+        std::vector<llama_moe_cache_detail::warm_group_spec> comp_specs = {
+            { expert_b, expert_b * 10240ULL, 10240ULL }
+        };
+        const auto comp_plans = llama_moe_cache_detail::partition_warm_pool_groups(comp_specs, b_comp.effective_cap);
+        const size_t needed_b = comp_plans[0].pool_bytes;
+        const size_t target_cap = std::min<size_t>(b_comp.effective_cap, needed_b);
+        if (b_comp.effective_cap != 13517ULL * MiB || comp_plans[0].n_slots != 10240 || target_cap >= b_comp.effective_cap) {
+            std::fprintf(stderr, "SANDWICH_LAZY_RESERVE_MB=2048 slot-cap composition failed: cap=%zu slots=%d needed=%zu\n",
+                    b_comp.effective_cap, comp_plans[0].n_slots, needed_b);
+            return false;
+        }
+#endif
     }
 
 #ifdef __linux__
