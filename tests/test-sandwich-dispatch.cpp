@@ -9,6 +9,7 @@
 #include "sandwich_tui_backend.h"
 #include "common.h"
 #include "arg.h"
+#include "log.h"
 #include "unified_planner.hpp"
 #include "model_descriptor.hpp"
 #include "model_scanner.hpp"
@@ -4248,6 +4249,270 @@ static void test_explicit_mtp_bypasses_drafter_discovery() {
     fs::remove_all(tmp_dir, ec);
 }
 
+static void test_explicit_diagnostic_knobs_and_override_warnings() {
+    printf("[test_explicit_diagnostic_knobs_and_override_warnings] Starting...\n");
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir = fs::temp_directory_path() / ("sandwich_diag_knobs_" + std::to_string((int) getpid()));
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+
+    const fs::path dense_path = tmp_dir / "Dense-7B-Q4_K_M.gguf";
+    {
+        struct gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "qwen3");
+        gguf_set_val_u32(g, "qwen3.block_count", 32);
+        gguf_set_val_u32(g, "qwen3.attention.head_count", 32);
+        gguf_set_val_u32(g, "qwen3.attention.head_count_kv", 8);
+        gguf_set_val_u32(g, "qwen3.attention.key_length", 128);
+        gguf_set_val_u32(g, "qwen3.attention.value_length", 128);
+        gguf_set_val_u32(g, "qwen3.embedding_length", 4096);
+        gguf_set_val_u32(g, "qwen3.feed_forward_length", 11008);
+        gguf_set_val_u32(g, "qwen3.context_length", 32768);
+        gguf_set_val_str(g, "tokenizer.ggml.model", "gpt2");
+        const char * toks[4] = { "<unk>", "<s>", "a", "b" };
+        gguf_set_arr_str(g, "tokenizer.ggml.tokens", toks, 4);
+        SANDWICH_TEST_CHECK(gguf_write_to_file(g, dense_path.c_str(), true));
+        gguf_free(g);
+        fs::resize_file(dense_path, 4096ULL * 1024ULL * 1024ULL);
+    }
+
+    const fs::path moe_path = tmp_dir / "MoE-30B-Q4_K_M.gguf";
+    {
+        struct gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "qwen3moe");
+        gguf_set_val_u32(g, "qwen3moe.block_count", 32);
+        gguf_set_val_u32(g, "qwen3moe.attention.head_count", 32);
+        gguf_set_val_u32(g, "qwen3moe.attention.head_count_kv", 4);
+        gguf_set_val_u32(g, "qwen3moe.attention.key_length", 128);
+        gguf_set_val_u32(g, "qwen3moe.attention.value_length", 128);
+        gguf_set_val_u32(g, "qwen3moe.embedding_length", 2048);
+        gguf_set_val_u32(g, "qwen3moe.expert_count", 256);
+        gguf_set_val_u32(g, "qwen3moe.expert_used_count", 8);
+        gguf_set_val_u32(g, "qwen3moe.expert_feed_forward_length", 768);
+        gguf_set_val_u32(g, "qwen3moe.context_length", 32768);
+        gguf_set_val_str(g, "tokenizer.ggml.model", "gpt2");
+        const char * toks[4] = { "<unk>", "<s>", "a", "b" };
+        gguf_set_arr_str(g, "tokenizer.ggml.tokens", toks, 4);
+        SANDWICH_TEST_CHECK(gguf_write_to_file(g, moe_path.c_str(), true));
+        gguf_free(g);
+        fs::resize_file(moe_path, 16000ULL * 1024ULL * 1024ULL);
+    }
+
+    const fs::path draft_path = tmp_dir / "Dense-7B-DFlash2-BF16.gguf";
+    {
+        struct gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "dflash");
+        gguf_set_val_u32(g, "dflash.block_count", 4);
+        gguf_set_val_u32(g, "dflash.attention.head_count", 8);
+        gguf_set_val_u32(g, "dflash.attention.head_count_kv", 2);
+        gguf_set_val_u32(g, "dflash.embedding_length", 1024);
+        gguf_set_val_str(g, "tokenizer.ggml.model", "gpt2");
+        const char * toks[4] = { "<unk>", "<s>", "a", "b" };
+        gguf_set_arr_str(g, "tokenizer.ggml.tokens", toks, 4);
+        SANDWICH_TEST_CHECK(gguf_write_to_file(g, draft_path.c_str(), true));
+        gguf_free(g);
+        fs::resize_file(draft_path, 400ULL * 1024ULL * 1024ULL);
+    }
+
+    // 1. -nofanq is explicit-wins under --sandwich-auto; unset still enables -fanq on GPU
+    {
+        sandwich::dispatch::DispatchRequest req_unset;
+        req_unset.model.path = dense_path.string();
+        req_unset.n_ctx = 4096;
+        req_unset.override_total_vram_mb = 7767;
+        req_unset.override_free_vram_mb  = 7674;
+        req_unset.override_avail_ram_mb  = 16436;
+        const auto pl_unset = sandwich::dispatch::plan_auto_dispatch(req_unset);
+        SANDWICH_TEST_CHECK(pl_unset.flash_attn_native_quants == true);
+
+        auto req_nofanq = req_unset;
+        req_nofanq.flash_attn_native_quants = false;
+        req_nofanq.flash_attn_native_quants_user_set = true;
+        const auto pl_nofanq = sandwich::dispatch::plan_auto_dispatch(req_nofanq);
+        SANDWICH_TEST_CHECK(pl_nofanq.flash_attn_native_quants == false);
+
+        common_params params;
+        std::string mpath = dense_path.string();
+        char a0[] = "test", a1[] = "--sandwich-auto", a2[] = "-m", a3[] = "-nofanq", a4[] = "-c", a5[] = "4096";
+        char * argv[] = { a0, a1, a2, const_cast<char *>(mpath.c_str()), a3, a4, a5 };
+        SANDWICH_TEST_CHECK(common_params_parse(7, argv, params, LLAMA_EXAMPLE_CLI));
+        sandwich_auto_dispatch(params);
+        SANDWICH_TEST_CHECK(params.flash_attn_native_quants_user_set);
+        SANDWICH_TEST_CHECK(!params.flash_attn_native_quants);
+    }
+
+    // 2. Coupling 3a: user -ctk f16 -ctv f16 scales KV budget ~4x vs turbo4 and stays inside ceiling
+    {
+        sandwich::dispatch::DispatchRequest req_t4;
+        req_t4.model.path = moe_path.string();
+        req_t4.n_ctx = 16384;
+        req_t4.moe_3tier = true;
+        req_t4.explicit_non_model_spec = true;
+        req_t4.override_total_vram_mb = 7767;
+        req_t4.override_free_vram_mb  = 7674;
+        req_t4.override_avail_ram_mb  = 16436;
+        const auto pl_t4 = sandwich::dispatch::plan_auto_dispatch(req_t4);
+        SANDWICH_TEST_CHECK(pl_t4.kv_type_k == "turbo4" && pl_t4.kv_type_v == "turbo4");
+
+        auto req_f16 = req_t4;
+        req_f16.kv_type_k_user_set = true;
+        req_f16.kv_type_v_user_set = true;
+        req_f16.user_kv_type_k = "f16";
+        req_f16.user_kv_type_v = "f16";
+        const auto pl_f16 = sandwich::dispatch::plan_auto_dispatch(req_f16);
+        SANDWICH_TEST_CHECK(pl_f16.kv_type_k == "f16" && pl_f16.kv_type_v == "f16");
+        SANDWICH_TEST_CHECK(pl_f16.projected_device_kv_vram_mb >= 3 * pl_t4.projected_device_kv_vram_mb);
+        SANDWICH_TEST_CHECK(pl_f16.projected_driver_vram_mb <= pl_f16.safe_vram_cap_mb);
+        SANDWICH_TEST_CHECK(!pl_f16.turboquant_varn);
+
+        common_params params;
+        std::string mpath = moe_path.string();
+        char a0[] = "test", a1[] = "--sandwich-auto", a2[] = "-m", a3[] = "-ctk", a4[] = "f16", a5[] = "-ctv", a6[] = "f16";
+        char * argv[] = { a0, a1, a2, const_cast<char *>(mpath.c_str()), a3, a4, a5, a6 };
+        SANDWICH_TEST_CHECK(common_params_parse(8, argv, params, LLAMA_EXAMPLE_CLI));
+        sandwich_auto_dispatch(params);
+        SANDWICH_TEST_CHECK(params.cache_type_k == GGML_TYPE_F16);
+        SANDWICH_TEST_CHECK(params.cache_type_v == GGML_TYPE_F16);
+    }
+
+    // 3. Coupling 3b: -fa off forces non-turbo f16 KV + f16-sized budget + drafter f16, never turbo KV with FA off
+    {
+        sandwich::dispatch::DispatchRequest req_fa_off;
+        req_fa_off.model.path = moe_path.string();
+        req_fa_off.n_ctx = 16384;
+        req_fa_off.moe_3tier = true;
+        req_fa_off.explicit_non_model_spec = true;
+        req_fa_off.flash_attn_user_set = true;
+        req_fa_off.user_flash_attn = false;
+        req_fa_off.override_total_vram_mb = 7767;
+        req_fa_off.override_free_vram_mb  = 7674;
+        req_fa_off.override_avail_ram_mb  = 16436;
+        const auto pl_fa_off = sandwich::dispatch::plan_auto_dispatch(req_fa_off);
+        SANDWICH_TEST_CHECK(!pl_fa_off.flash_attn);
+        SANDWICH_TEST_CHECK(pl_fa_off.kv_type_k == "f16" && pl_fa_off.kv_type_v == "f16");
+        SANDWICH_TEST_CHECK(!pl_fa_off.turboquant_varn && !pl_fa_off.turbo_mma);
+        SANDWICH_TEST_CHECK(pl_fa_off.projected_driver_vram_mb <= pl_fa_off.safe_vram_cap_mb);
+
+        // Even if caller also asks for turbo4 or --asym-kv-squeeze, -fa off must never emit turbo KV
+        auto req_combo = req_fa_off;
+        req_combo.kv_type_k_user_set = true;
+        req_combo.kv_type_v_user_set = true;
+        req_combo.user_kv_type_k = "turbo4";
+        req_combo.user_kv_type_v = "turbo4";
+        req_combo.asym_kv_squeeze = true;
+        const auto pl_combo = sandwich::dispatch::plan_auto_dispatch(req_combo);
+        SANDWICH_TEST_CHECK(!pl_combo.flash_attn);
+        SANDWICH_TEST_CHECK(pl_combo.kv_type_k == "f16" && pl_combo.kv_type_v == "f16");
+
+        // Compare KV budget parity with explicit f16 request
+        auto req_f16 = req_fa_off;
+        req_f16.flash_attn_user_set = true;
+        req_f16.user_flash_attn = true;
+        req_f16.kv_type_k_user_set = true;
+        req_f16.kv_type_v_user_set = true;
+        req_f16.user_kv_type_k = "f16";
+        req_f16.user_kv_type_v = "f16";
+        const auto pl_f16 = sandwich::dispatch::plan_auto_dispatch(req_f16);
+        SANDWICH_TEST_CHECK(pl_fa_off.projected_device_kv_vram_mb == pl_f16.projected_device_kv_vram_mb);
+
+        common_params params;
+        std::string mpath = dense_path.string();
+        char a0[] = "test", a1[] = "--sandwich-auto", a2[] = "-m", a3[] = "-fa", a4[] = "off";
+        char * argv[] = { a0, a1, a2, const_cast<char *>(mpath.c_str()), a3, a4 };
+        SANDWICH_TEST_CHECK(common_params_parse(6, argv, params, LLAMA_EXAMPLE_CLI));
+        sandwich_auto_dispatch(params);
+        SANDWICH_TEST_CHECK(params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED);
+        SANDWICH_TEST_CHECK(params.cache_type_k == GGML_TYPE_F16 && params.cache_type_v == GGML_TYPE_F16);
+        SANDWICH_TEST_CHECK(params.speculative.draft.cache_type_k == GGML_TYPE_F16);
+        SANDWICH_TEST_CHECK(params.speculative.draft.cache_type_v == GGML_TYPE_F16);
+    }
+
+    // 4. -t is explicit-wins (2 threads and 12 threads both survive)
+    {
+        for (const int req_t : { 2, 12 }) {
+            common_params params;
+            std::string mpath = dense_path.string();
+            std::string tstr = std::to_string(req_t);
+            char a0[] = "test", a1[] = "--sandwich-auto", a2[] = "-m", a3[] = "-t";
+            char * argv[] = { a0, a1, a2, const_cast<char *>(mpath.c_str()), a3, const_cast<char *>(tstr.c_str()) };
+            SANDWICH_TEST_CHECK(common_params_parse(6, argv, params, LLAMA_EXAMPLE_CLI));
+            sandwich_auto_dispatch(params);
+            SANDWICH_TEST_CHECK(params.cpuparams.n_threads == req_t);
+            SANDWICH_TEST_CHECK(params.cpuparams_batch.n_threads == req_t);
+            if (req_t == 12) {
+                // Must not clamp 12 threads into a 6-core cpumask
+                std::vector<int> pcores;
+                sandwich::dispatch::detect_pcore_ids(pcores);
+                if (!pcores.empty() && pcores.size() < 12) {
+                    SANDWICH_TEST_CHECK(!params.cpuparams.mask_valid);
+                }
+            }
+        }
+    }
+
+    // 5. --override-tensor preserves user rule first alongside MoE ffn_exps=CPU rule
+    {
+        common_params params;
+        std::string mpath = moe_path.string();
+        char a0[] = "test", a1[] = "--sandwich-auto", a2[] = "-m", a3[] = "-ot", a4[] = "blk\\.0\\.attn_q.*=CPU";
+        char * argv[] = { a0, a1, a2, const_cast<char *>(mpath.c_str()), a3, a4 };
+        SANDWICH_TEST_CHECK(common_params_parse(6, argv, params, LLAMA_EXAMPLE_CLI));
+        sandwich_auto_dispatch(params);
+        SANDWICH_TEST_CHECK(!params.tensor_buft_overrides.empty());
+        SANDWICH_TEST_CHECK(params.tensor_buft_overrides[0].pattern != nullptr);
+        SANDWICH_TEST_CHECK(std::string(params.tensor_buft_overrides[0].pattern) == "blk\\.0\\.attn_q.*");
+        bool saw_exps_override = false;
+        for (const auto & ov : params.tensor_buft_overrides) {
+            if (ov.pattern != nullptr && std::string(ov.pattern) == LLM_FFN_EXPS_REGEX) {
+                saw_exps_override = true;
+                break;
+            }
+        }
+        SANDWICH_TEST_CHECK(saw_exps_override);
+    }
+
+    // 6. Loud override warnings: explicit overwritten flags warn; clean unset invocation is silent
+    {
+        const fs::path log_path = tmp_dir / "override_warn.log";
+        common_log_set_file(common_log_main(), log_path.c_str());
+
+        common_params params_warn;
+        std::string mpath = moe_path.string();
+        char a0[] = "test", a1[] = "--sandwich-auto", a2[] = "-m",
+             a3[] = "-ngl", a4[] = "12",
+             a5[] = "--no-moe-2q",
+             a6[] = "--draft-max", a7[] = "3";
+        char * argv_w[] = { a0, a1, a2, const_cast<char *>(mpath.c_str()), a3, a4, a5, a6, a7 };
+        SANDWICH_TEST_CHECK(common_params_parse(9, argv_w, params_warn, LLAMA_EXAMPLE_CLI));
+        sandwich_auto_dispatch(params_warn);
+        common_log_flush(common_log_main());
+        common_log_set_file(common_log_main(), nullptr);
+
+        std::ifstream ifs(log_path);
+        std::string log_text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        SANDWICH_TEST_CHECK(log_text.find("auto overrode -ngl (user 12 -> auto 99)") != std::string::npos);
+        SANDWICH_TEST_CHECK(log_text.find("auto overrode --moe-2q (user disabled -> auto enabled)") != std::string::npos);
+
+        const fs::path clean_log_path = tmp_dir / "clean_auto.log";
+        common_log_set_file(common_log_main(), clean_log_path.c_str());
+        common_params params_clean;
+        char c0[] = "test", c1[] = "--sandwich-auto", c2[] = "-m";
+        char * argv_c[] = { c0, c1, c2, const_cast<char *>(mpath.c_str()) };
+        SANDWICH_TEST_CHECK(common_params_parse(4, argv_c, params_clean, LLAMA_EXAMPLE_CLI));
+        sandwich_auto_dispatch(params_clean);
+        common_log_flush(common_log_main());
+        common_log_set_file(common_log_main(), nullptr);
+
+        std::ifstream cfs(clean_log_path);
+        std::string clean_text((std::istreambuf_iterator<char>(cfs)), std::istreambuf_iterator<char>());
+        SANDWICH_TEST_CHECK(clean_text.find("auto overrode ") == std::string::npos);
+    }
+
+    printf("  [PASS] explicit diagnostic knobs (-nofanq, -ctk/-ctv, -fa off, -t, -ot) + budget couplings + override warnings\n");
+    fs::remove_all(tmp_dir, ec);
+}
+
 int main() {
     printf("=== Running sandwich.cpp Dispatch Subsystem Unit Tests ===\n");
     test_ram_estimator();
@@ -4286,6 +4551,7 @@ int main() {
     test_moe_warm_ram_mb_user_set_pin();
     test_external_engram_path_two_consumers();
     test_explicit_mtp_bypasses_drafter_discovery();
+    test_explicit_diagnostic_knobs_and_override_warnings();
     printf("=== All Sandwich Dispatch Tests Passed Successfully! ===\n");
     return 0;
 }

@@ -102,7 +102,12 @@ static ParsedPlan parse_plan_from_stderr(const std::string & err_text) {
         } else if (t == "-ctv" && i + 1 < toks.size()) {
             p.ctv = toks[++i];
         } else if (t == "-fa") {
-            p.fa = true;
+            if (i + 1 < toks.size() && toks[i + 1] == "off") {
+                p.fa = false;
+                ++i;
+            } else {
+                p.fa = true;
+            }
         } else if (t == "-md" && i + 1 < toks.size()) {
             p.draft = toks[++i];
         } else if (t == "-ngld" && i + 1 < toks.size()) {
