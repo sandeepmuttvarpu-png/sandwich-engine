@@ -228,11 +228,18 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 endif()
 
 llama_build(test-llama-archs.cpp)
+target_compile_definitions(test-llama-archs PRIVATE LLAMA_TEST_SRC_DIR="${PROJECT_SOURCE_DIR}/src")
 llama_test(
     test-llama-archs
     NAME test-turbo-wht-graph
     LABEL "main behavior backend"
     ARGS --turbo-wht-graph
+)
+llama_test(
+    test-llama-archs
+    NAME test-memory-delegation
+    LABEL "main behavior"
+    ARGS --memory-delegation
 )
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     llama_build(test-fp8.cpp)
