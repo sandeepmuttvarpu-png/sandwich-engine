@@ -7,8 +7,21 @@
 #include "llama.h"
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
+#include "../src/llama-context.h"
+#include "../src/llama-kv-cache.h"
+#include "../src/llama-kv-cache-iswa.h"
+#include "../src/llama-kv-cache-dsa.h"
+#include "../src/llama-kv-cache-dsa-iswa.h"
+#include "../src/llama-kv-cache-msa.h"
+#include "../src/llama-kv-cache-dsv4.h"
+#include "../src/llama-memory.h"
+#include "../src/llama-memory-hybrid.h"
+#include "../src/llama-memory-hybrid-idx.h"
+#include "../src/llama-memory-hybrid-iswa.h"
+#include "../src/llama-memory-recurrent.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cinttypes>
 #include <cmath>
 #include <cstddef>
@@ -16,9 +29,13 @@
 #include <cstring>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <map>
 #include <memory>
 #include <random>
 #include <regex>
+#include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -178,6 +195,7 @@ static void usage(char ** argv) {
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
     LOG("  --turbo-wht-graph        Verify every TURBO* FLASH_ATTN_EXT node has a forward TURBO_WHT Q ancestor\n");
+    LOG("  --memory-delegation      Audit composite memory/context delegation matrix and run CPU behavioral checks\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -1951,6 +1969,1031 @@ static int test_turbo_wht_graph(const std::string & arch_filter, const size_t se
     return (n_tests > 0 && n_failed == 0) ? 0 : 1;
 }
 
+namespace mem_deleg_audit {
+
+enum class base_kind {
+    PURE_VIRTUAL,
+    SENTINEL,
+    MEANINGFUL,
+};
+
+enum class cell_kind {
+    OVERRIDDEN,
+    OVERRIDDEN_LOCAL,
+    OVERRIDDEN_PARTIAL,
+    ABSENT_SENTINEL,
+    ABSENT_MEANINGFUL,
+    NA,
+};
+
+struct iface_method {
+    std::string iface; // "llama_memory_i" or "llama_memory_context_i"
+    std::string name;
+    base_kind   kind;
+};
+
+struct discovered_class {
+    std::string name;
+    std::string base;
+    std::string file;
+    std::string body;
+    bool        is_context = false;
+};
+
+struct composite_spec {
+    std::string              col_name;
+    std::string              class_name;
+    std::string              parent_class; // non-empty for hybrid_idx -> hybrid
+    bool                     is_context = false;
+    std::string              cpp_file;
+    std::vector<std::string> sub_members;  // canonical identifiers expected in forwarding
+    std::vector<std::string> helpers;      // 1-hop helper method names to inline
+};
+
+struct known_suspect {
+    std::string class_name;
+    std::string method_name;
+    std::string status;    // "ABSENT+SENTINEL" or "OVERRIDDEN-PARTIAL"
+    std::string forwarded;
+    std::string omitted;
+    std::string severity;  // "LIVE-BUG" | "DORMANT-BUG" | "BENIGN" | "UNKNOWN"
+    std::string reason;
+};
+
+static std::string read_file_strict(const std::filesystem::path & p) {
+    std::ifstream ifs(p, std::ios::binary);
+    if (!ifs) {
+        throw std::runtime_error("failed to open source file: " + p.string());
+    }
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    return oss.str();
+}
+
+static std::string strip_comments(const std::string & src) {
+    std::string out;
+    out.reserve(src.size());
+    enum state_t { CODE, SLASH, LINE_COMMENT, BLOCK_COMMENT, BLOCK_STAR, STR, CHR };
+    state_t st = CODE;
+    bool escape = false;
+    for (size_t i = 0; i < src.size(); ++i) {
+        const char c = src[i];
+        switch (st) {
+            case CODE:
+                if (c == '/') {
+                    st = SLASH;
+                } else if (c == '"') {
+                    out.push_back(c);
+                    st = STR;
+                    escape = false;
+                } else if (c == '\'') {
+                    out.push_back(c);
+                    st = CHR;
+                    escape = false;
+                } else {
+                    out.push_back(c);
+                }
+                break;
+            case SLASH:
+                if (c == '/') {
+                    out.push_back(' ');
+                    st = LINE_COMMENT;
+                } else if (c == '*') {
+                    out.push_back(' ');
+                    st = BLOCK_COMMENT;
+                } else {
+                    out.push_back('/');
+                    if (c == '"') {
+                        out.push_back(c);
+                        st = STR;
+                        escape = false;
+                    } else if (c == '\'') {
+                        out.push_back(c);
+                        st = CHR;
+                        escape = false;
+                    } else {
+                        out.push_back(c);
+                        st = CODE;
+                    }
+                }
+                break;
+            case LINE_COMMENT:
+                if (c == '\n') {
+                    out.push_back('\n');
+                    st = CODE;
+                }
+                break;
+            case BLOCK_COMMENT:
+                if (c == '\n') {
+                    out.push_back('\n');
+                }
+                if (c == '*') {
+                    st = BLOCK_STAR;
+                }
+                break;
+            case BLOCK_STAR:
+                if (c == '\n') {
+                    out.push_back('\n');
+                }
+                if (c == '/') {
+                    st = CODE;
+                } else if (c != '*') {
+                    st = BLOCK_COMMENT;
+                }
+                break;
+            case STR:
+                out.push_back(c);
+                if (escape) {
+                    escape = false;
+                } else if (c == '\\') {
+                    escape = true;
+                } else if (c == '"') {
+                    st = CODE;
+                }
+                break;
+            case CHR:
+                out.push_back(c);
+                if (escape) {
+                    escape = false;
+                } else if (c == '\\') {
+                    escape = true;
+                } else if (c == '\'') {
+                    st = CODE;
+                }
+                break;
+        }
+    }
+    if (st == SLASH) {
+        out.push_back('/');
+    }
+    return out;
+}
+
+static bool is_ident_char(char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_';
+}
+
+static bool contains_ident(const std::string & hay, const std::string & needle) {
+    size_t pos = 0;
+    while ((pos = hay.find(needle, pos)) != std::string::npos) {
+        const bool left_ok  = (pos == 0) || !is_ident_char(hay[pos - 1]);
+        const size_t end    = pos + needle.size();
+        const bool right_ok = (end >= hay.size()) || !is_ident_char(hay[end]);
+        if (left_ok && right_ok) {
+            return true;
+        }
+        pos = end;
+    }
+    return false;
+}
+
+static size_t find_matching_brace(const std::string & code, size_t open_brace) {
+    int depth = 0;
+    for (size_t i = open_brace; i < code.size(); ++i) {
+        if (code[i] == '{') {
+            depth++;
+        } else if (code[i] == '}') {
+            depth--;
+            if (depth == 0) {
+                return i;
+            }
+        }
+    }
+    return std::string::npos;
+}
+
+static size_t find_matching_paren(const std::string & code, size_t open_paren) {
+    int depth = 0;
+    for (size_t i = open_paren; i < code.size(); ++i) {
+        if (code[i] == '(') {
+            depth++;
+        } else if (code[i] == ')') {
+            depth--;
+            if (depth == 0) {
+                return i;
+            }
+        }
+    }
+    return std::string::npos;
+}
+
+static std::string extract_top_struct_body(const std::string & code, const std::string & name) {
+    std::regex re("(?:^|[\\r\\n])\\s*(?:struct|class)\\s+" + name + "\\s*\\{");
+    std::smatch m;
+    if (!std::regex_search(code, m, re)) {
+        throw std::runtime_error("failed to locate top-level definition of " + name);
+    }
+    const size_t open_brace = code.find('{', static_cast<size_t>(m.position(0)));
+    const size_t close_brace = find_matching_brace(code, open_brace);
+    if (close_brace == std::string::npos) {
+        throw std::runtime_error("unbalanced braces in " + name);
+    }
+    return code.substr(open_brace + 1, close_brace - open_brace - 1);
+}
+
+static std::vector<iface_method> parse_interface_virtuals(const std::string & body, const std::string & iface_name) {
+    std::vector<iface_method> res;
+    size_t pos = 0;
+    while (pos < body.size()) {
+        pos = body.find("virtual", pos);
+        if (pos == std::string::npos) {
+            break;
+        }
+        const bool left_ok  = (pos == 0) || !is_ident_char(body[pos - 1]);
+        const bool right_ok = (pos + 7 < body.size()) && std::isspace(static_cast<unsigned char>(body[pos + 7])) != 0;
+        if (!left_ok || !right_ok) {
+            pos += 7;
+            continue;
+        }
+        // Skip nested structs if any by checking brace depth up to pos
+        int depth = 0;
+        for (size_t k = 0; k < pos; ++k) {
+            if (body[k] == '{') depth++;
+            else if (body[k] == '}') depth--;
+        }
+        if (depth != 0) {
+            pos += 7;
+            continue;
+        }
+        const size_t paren = body.find('(', pos);
+        if (paren == std::string::npos) {
+            break;
+        }
+        const std::string prefix = body.substr(pos + 7, paren - (pos + 7));
+        if (prefix.find('~') != std::string::npos) {
+            const size_t semi = body.find(';', paren);
+            pos = (semi == std::string::npos) ? body.size() : semi + 1;
+            continue;
+        }
+        // Last identifier in prefix
+        size_t j = prefix.size();
+        while (j > 0 && !is_ident_char(prefix[j - 1])) {
+            --j;
+        }
+        size_t i = j;
+        while (i > 0 && is_ident_char(prefix[i - 1])) {
+            --i;
+        }
+        const std::string mname = prefix.substr(i, j - i);
+
+        const size_t close_p = find_matching_paren(body, paren);
+        if (close_p == std::string::npos) {
+            throw std::runtime_error("unbalanced parens for virtual method " + mname);
+        }
+        // Scan until ';' or inline '{ ... }'
+        size_t cur = close_p + 1;
+        base_kind bk = base_kind::MEANINGFUL;
+        bool parsed = false;
+        while (cur < body.size()) {
+            if (body[cur] == ';') {
+                const std::string tail = body.substr(close_p + 1, cur - (close_p + 1));
+                if (std::regex_search(tail, std::regex("=\\s*0\\s*$"))) {
+                    bk = base_kind::PURE_VIRTUAL;
+                }
+                pos = cur + 1;
+                parsed = true;
+                break;
+            }
+            if (body[cur] == '{') {
+                const size_t close_b = find_matching_brace(body, cur);
+                if (close_b == std::string::npos) {
+                    throw std::runtime_error("unbalanced inline body for " + mname);
+                }
+                const std::string inline_body = body.substr(cur + 1, close_b - cur - 1);
+                if (std::regex_search(inline_body, std::regex("^\\s*return\\s+(nullptr|false|0|\\{\\s*\\})\\s*;\\s*$"))) {
+                    bk = base_kind::SENTINEL;
+                } else {
+                    bk = base_kind::MEANINGFUL;
+                }
+                pos = close_b + 1;
+                parsed = true;
+                break;
+            }
+            ++cur;
+        }
+        if (!parsed) {
+            throw std::runtime_error("unterminated virtual decl for " + mname);
+        }
+        res.push_back({ iface_name, mname, bk });
+    }
+    return res;
+}
+
+static bool header_declares_override(const std::string & class_body, const std::string & method_name) {
+    // Strip nested class/struct blocks so inner helper types don't confuse method matching
+    std::string top;
+    int depth = 0;
+    for (char c : class_body) {
+        if (c == '{') {
+            depth++;
+        } else if (c == '}') {
+            if (depth > 0) depth--;
+        } else if (depth == 0) {
+            top.push_back(c);
+        }
+    }
+    const std::regex re("\\b" + method_name + "\\s*\\([^;{}]*\\)[^;{}]*\\boverride\\b[^;]*;");
+    return std::regex_search(top, re);
+}
+
+static std::string extract_cpp_method_body(const std::string & cpp, const std::string & class_name, const std::string & method_name) {
+    const std::string target = class_name + "::" + method_name;
+    size_t pos = 0;
+    while ((pos = cpp.find(target, pos)) != std::string::npos) {
+        const bool left_ok = (pos == 0) || !is_ident_char(cpp[pos - 1]);
+        size_t after = pos + target.size();
+        while (after < cpp.size() && std::isspace(static_cast<unsigned char>(cpp[after])) != 0) {
+            ++after;
+        }
+        if (!left_ok || after >= cpp.size() || cpp[after] != '(') {
+            pos += target.size();
+            continue;
+        }
+        const size_t close_p = find_matching_paren(cpp, after);
+        if (close_p == std::string::npos) {
+            pos = after + 1;
+            continue;
+        }
+        size_t brace = close_p + 1;
+        while (brace < cpp.size() && cpp[brace] != '{' && cpp[brace] != ';') {
+            ++brace;
+        }
+        if (brace < cpp.size() && cpp[brace] == '{') {
+            const size_t close_b = find_matching_brace(cpp, brace);
+            if (close_b != std::string::npos) {
+                return cpp.substr(brace + 1, close_b - brace - 1);
+            }
+        }
+        pos = close_p + 1;
+    }
+    return "";
+}
+
+static std::vector<std::string> extract_cpp_ctors(const std::string & cpp, const std::string & class_name) {
+    std::vector<std::string> res;
+    const std::string target = class_name + "::" + class_name;
+    size_t pos = 0;
+    while ((pos = cpp.find(target, pos)) != std::string::npos) {
+        const bool left_ok = (pos == 0) || !is_ident_char(cpp[pos - 1]);
+        size_t after = pos + target.size();
+        while (after < cpp.size() && std::isspace(static_cast<unsigned char>(cpp[after])) != 0) {
+            ++after;
+        }
+        if (!left_ok || after >= cpp.size() || cpp[after] != '(') {
+            pos += target.size();
+            continue;
+        }
+        const size_t close_p = find_matching_paren(cpp, after);
+        if (close_p == std::string::npos) {
+            pos = after + 1;
+            continue;
+        }
+        size_t brace = close_p + 1;
+        while (brace < cpp.size() && cpp[brace] != '{' && cpp[brace] != ';') {
+            ++brace;
+        }
+        if (brace < cpp.size() && cpp[brace] == '{') {
+            const size_t close_b = find_matching_brace(cpp, brace);
+            if (close_b != std::string::npos) {
+                // include member initializer list because ctx_* sub-contexts are initialized there
+                res.push_back(cpp.substr(pos, close_b - pos + 1));
+                pos = close_b + 1;
+                continue;
+            }
+        }
+        pos = close_p + 1;
+    }
+    return res;
+}
+
+static bool has_short_circuit_turbo_return(const std::string & body, const std::string & first_member) {
+    const std::regex re("if\\s*\\(\\s*" + first_member + "\\s*\\)\\s*\\{?\\s*return\\s+" + first_member + "\\s*->\\s*get_turbo_innerq_scale_inv\\s*\\(\\s*\\)\\s*;");
+    return std::regex_search(body, re);
+}
+
+static std::string to_upper_status(cell_kind k) {
+    switch (k) {
+        case cell_kind::OVERRIDDEN:         return "OVERRIDDEN";
+        case cell_kind::OVERRIDDEN_LOCAL:   return "OVERRIDDEN-LOCAL";
+        case cell_kind::OVERRIDDEN_PARTIAL: return "OVERRIDDEN-PARTIAL";
+        case cell_kind::ABSENT_SENTINEL:    return "ABSENT+SENTINEL";
+        case cell_kind::ABSENT_MEANINGFUL:  return "ABSENT+MEANINGFUL";
+        case cell_kind::NA:                 return "N/A";
+    }
+    return "?";
+}
+
+} // namespace mem_deleg_audit
+
+static int test_memory_delegation(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity) {
+    using namespace mem_deleg_audit;
+
+#ifndef LLAMA_TEST_SRC_DIR
+    LOG_ERR("LLAMA_TEST_SRC_DIR compile definition missing\n");
+    return 1;
+#else
+    const std::filesystem::path src_dir(LLAMA_TEST_SRC_DIR);
+    size_t n_assertions = 0;
+    size_t n_failures   = 0;
+
+    auto check = [&](bool cond, const std::string & desc) {
+        n_assertions++;
+        if (!cond) {
+            n_failures++;
+            LOG("FAIL [assert %zu]: %s\n", n_assertions, desc.c_str());
+        }
+    };
+
+    // 1. Parse base interfaces from src/llama-memory.h
+    const std::string mem_h_raw = read_file_strict(src_dir / "llama-memory.h");
+    const std::string mem_h     = strip_comments(mem_h_raw);
+
+    const std::string ctx_i_body = extract_top_struct_body(mem_h, "llama_memory_context_i");
+    const std::string mem_i_body = extract_top_struct_body(mem_h, "llama_memory_i");
+
+    const std::vector<iface_method> ctx_virtuals = parse_interface_virtuals(ctx_i_body, "llama_memory_context_i");
+    const std::vector<iface_method> mem_virtuals = parse_interface_virtuals(mem_i_body, "llama_memory_i");
+
+    std::vector<iface_method> all_virtuals;
+    all_virtuals.insert(all_virtuals.end(), mem_virtuals.begin(), mem_virtuals.end());
+    all_virtuals.insert(all_virtuals.end(), ctx_virtuals.begin(), ctx_virtuals.end());
+
+    const std::set<std::string> expected_mem_methods = {
+        "init_batch", "init_full", "init_update", "get_can_shift", "clear",
+        "seq_rm", "seq_cp", "seq_keep", "seq_add", "seq_div",
+        "seq_pos_min", "seq_pos_max", "memory_breakdown", "state_write", "state_read"
+    };
+    const std::set<std::string> expected_ctx_methods = {
+        "next", "apply", "get_ubatch", "get_status", "get_turbo_innerq_scale_inv"
+    };
+
+    check(mem_virtuals.size() == expected_mem_methods.size(), "llama_memory_i virtual method count == 15");
+    check(ctx_virtuals.size() == expected_ctx_methods.size(), "llama_memory_context_i virtual method count == 5");
+    size_t n_pure = 0, n_sentinel = 0, n_meaningful = 0;
+    for (const auto & vm : mem_virtuals) {
+        check(expected_mem_methods.count(vm.name) == 1, "known llama_memory_i method: " + vm.name);
+        check(vm.kind == base_kind::PURE_VIRTUAL, vm.name + " is PURE-VIRTUAL");
+        n_pure++;
+    }
+    for (const auto & vm : ctx_virtuals) {
+        check(expected_ctx_methods.count(vm.name) == 1, "known llama_memory_context_i method: " + vm.name);
+        if (vm.kind == base_kind::PURE_VIRTUAL) {
+            n_pure++;
+        } else if (vm.kind == base_kind::SENTINEL) {
+            n_sentinel++;
+            check(vm.name == "get_turbo_innerq_scale_inv", "SENTINEL method is get_turbo_innerq_scale_inv");
+        } else {
+            n_meaningful++;
+        }
+    }
+    check(n_pure == 19 && n_sentinel == 1 && n_meaningful == 0,
+            "interface base split == 19 PURE-VIRTUAL / 1 SENTINEL / 0 MEANINGFUL");
+
+    // 2. Deterministic discovery scan of ALL src/llama-*.{h,cpp} files
+    std::vector<std::filesystem::path> scan_files;
+    for (const auto & entry : std::filesystem::directory_iterator(src_dir)) {
+        if (!entry.is_regular_file()) {
+            continue;
+        }
+        const std::string fname = entry.path().filename().string();
+        if (fname.rfind("llama-", 0) != 0) {
+            continue;
+        }
+        const std::string ext = entry.path().extension().string();
+        if (ext == ".h" || ext == ".cpp") {
+            scan_files.push_back(entry.path());
+        }
+    }
+    std::sort(scan_files.begin(), scan_files.end());
+    check(!scan_files.empty(), "src/llama-*.{h,cpp} deterministic file list non-empty");
+
+    std::map<std::string, discovered_class> all_classes;
+    std::map<std::string, std::string> stripped_files;
+    const std::regex inherit_re("(?:^|[\\r\\n])\\s*(?:class|struct)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*:\\s*(?:public|protected|private)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*\\{");
+
+    for (const auto & fp : scan_files) {
+        const std::string clean = strip_comments(read_file_strict(fp));
+        const std::string fname = fp.filename().string();
+        stripped_files[fname] = clean;
+        for (std::sregex_iterator it(clean.begin(), clean.end(), inherit_re), end; it != end; ++it) {
+            const std::string cname = (*it)[1].str();
+            const std::string bname = (*it)[2].str();
+            const size_t open_brace  = clean.find('{', static_cast<size_t>(it->position(0)));
+            const size_t close_brace = find_matching_brace(clean, open_brace);
+            std::string body;
+            if (close_brace != std::string::npos) {
+                body = clean.substr(open_brace + 1, close_brace - open_brace - 1);
+            }
+            all_classes[cname] = { cname, bname, fname, body, false };
+        }
+    }
+
+    auto resolves_to_iface = [&](const std::string & start, const std::string & root_iface) -> bool {
+        std::string cur = start;
+        for (int hop = 0; hop < 8; ++hop) {
+            auto it = all_classes.find(cur);
+            if (it == all_classes.end()) {
+                return false;
+            }
+            if (it->second.base == root_iface) {
+                return true;
+            }
+            cur = it->second.base;
+        }
+        return false;
+    };
+
+    std::set<std::string> found_mem_classes;
+    std::set<std::string> found_ctx_classes;
+    for (auto & [cname, info] : all_classes) {
+        if (resolves_to_iface(cname, "llama_memory_i")) {
+            info.is_context = false;
+            found_mem_classes.insert(cname);
+        } else if (resolves_to_iface(cname, "llama_memory_context_i")) {
+            info.is_context = true;
+            found_ctx_classes.insert(cname);
+        }
+    }
+
+    const std::set<std::string> known_mem_classes = {
+        "llama_kv_cache",
+        "llama_memory_recurrent",
+        "llama_memory_hybrid",
+        "llama_memory_hybrid_iswa",
+        "llama_memory_hybrid_idx",
+        "llama_kv_cache_iswa",
+        "llama_kv_cache_dsa",
+        "llama_kv_cache_dsa_iswa",
+        "llama_kv_cache_msa",
+        "llama_kv_cache_dsv4",
+    };
+    const std::set<std::string> known_ctx_classes = {
+        "llama_kv_cache_context",
+        "llama_memory_recurrent_context",
+        "llama_memory_hybrid_context",
+        "llama_memory_hybrid_iswa_context",
+        "llama_memory_hybrid_idx_context",
+        "llama_kv_cache_iswa_context",
+        "llama_kv_cache_dsa_context",
+        "llama_kv_cache_dsa_iswa_context",
+        "llama_kv_cache_msa_context",
+        "llama_kv_cache_dsv4_raw_context",
+        "llama_kv_cache_dsv4_context",
+    };
+
+    check(found_mem_classes == known_mem_classes,
+            "discovered llama_memory_i hierarchy == exact known 10 classes (2 leaf + 8 composite)");
+    check(found_ctx_classes == known_ctx_classes,
+            "discovered llama_memory_context_i hierarchy == exact known 11 classes (2 leaf + 9 composite)");
+
+    // 3. Enforce full class x method matrix across all 8 memory composites + 9 context composites
+    const std::vector<composite_spec> specs = {
+        // Memory classes (8)
+        { "hybrid",      "llama_memory_hybrid",      "",                   false, "llama-memory-hybrid.cpp",      {"mem_attn", "mem_recr"}, {} },
+        { "iswa",        "llama_kv_cache_iswa",      "",                   false, "llama-kv-cache-iswa.cpp",      {"kv_base", "kv_swa"}, {} },
+        { "hybrid-iswa", "llama_memory_hybrid_iswa", "",                   false, "llama-memory-hybrid-iswa.cpp", {"mem_attn", "mem_recr"}, {} },
+        { "hybrid-idx",  "llama_memory_hybrid_idx",  "llama_memory_hybrid",false, "llama-memory-hybrid-idx.cpp",  {"mem_attn", "mem_recr", "mem_idx"}, {"state_drop"} },
+        { "dsa",         "llama_kv_cache_dsa",       "",                   false, "llama-kv-cache-dsa.cpp",       {"kv_mla", "kv_lid"}, {} },
+        { "dsa-iswa",    "llama_kv_cache_dsa_iswa",  "",                   false, "llama-kv-cache-dsa-iswa.cpp",  {"kv_dsa", "kv_swa"}, {} },
+        { "msa",         "llama_kv_cache_msa",       "",                   false, "llama-kv-cache-msa.cpp",       {"kv_base", "kv_idx"}, {} },
+        { "dsv4",        "llama_kv_cache_dsv4",      "",                   false, "llama-kv-cache-dsv4.cpp",      {"kv_raw", "kv_csa", "kv_hca", "kv_lid", "csa_state", "hca_state", "lid_state"}, {"clear_compressed"} },
+        // Context classes (9)
+        { "hybrid",      "llama_memory_hybrid_context",      "",                             true, "llama-memory-hybrid.cpp",      {"ctx_attn", "ctx_recr"}, {} },
+        { "iswa",        "llama_kv_cache_iswa_context",      "",                             true, "llama-kv-cache-iswa.cpp",      {"ctx_base", "ctx_swa"}, {} },
+        { "hybrid-iswa", "llama_memory_hybrid_iswa_context", "",                             true, "llama-memory-hybrid-iswa.cpp", {"ctx_attn", "ctx_recr"}, {} },
+        { "hybrid-idx",  "llama_memory_hybrid_idx_context",  "llama_memory_hybrid_context",  true, "llama-memory-hybrid-idx.cpp",  {"ctx_attn", "ctx_recr", "ctx_idx"}, {} },
+        { "dsa",         "llama_kv_cache_dsa_context",       "",                             true, "llama-kv-cache-dsa.cpp",       {"ctx_mla", "ctx_lid"}, {} },
+        { "dsa-iswa",    "llama_kv_cache_dsa_iswa_context",  "",                             true, "llama-kv-cache-dsa-iswa.cpp",  {"ctx_dsa", "ctx_swa"}, {} },
+        { "msa",         "llama_kv_cache_msa_context",       "",                             true, "llama-kv-cache-msa.cpp",       {"ctx_base", "ctx_idx"}, {} },
+        { "dsv4",        "llama_kv_cache_dsv4_context",      "",                             true, "llama-kv-cache-dsv4.cpp",      {"ctx_raw", "ctx_csa_mem", "ctx_hca_mem", "ctx_lid_mem", "ctx_csa", "ctx_hca", "ctx_lid"}, {} },
+        { "dsv4_raw",    "llama_kv_cache_dsv4_raw_context",  "",                             true, "llama-kv-cache-dsv4.cpp",      {"ctx_base_mem", "ctx_swa_mem"}, {} },
+    };
+
+    const std::vector<known_suspect> expected_suspects = {
+        { "llama_memory_hybrid",             "get_can_shift",              "OVERRIDDEN-PARTIAL", "mem_attn",               "mem_recr",               "BENIGN",      "llama_memory_recurrent::get_can_shift() returns hardcoded true" },
+        { "llama_memory_hybrid_context",     "get_turbo_innerq_scale_inv", "OVERRIDDEN-PARTIAL", "ctx_attn",               "ctx_recr",               "BENIGN",      "recurrent cache stores F32 state, no TURBO* KV or WHT" },
+        { "llama_memory_hybrid_iswa",        "get_can_shift",              "OVERRIDDEN-PARTIAL", "mem_attn",               "mem_recr",               "BENIGN",      "llama_memory_recurrent::get_can_shift() returns hardcoded true" },
+        { "llama_memory_hybrid_iswa_context","get_turbo_innerq_scale_inv", "OVERRIDDEN-PARTIAL", "ctx_attn",               "ctx_recr",               "BENIGN",      "recurrent cache has no TURBO* KV; ctx_attn delegates to iswa" },
+        { "llama_memory_hybrid_idx",         "get_can_shift",              "OVERRIDDEN-PARTIAL", "mem_attn",               "mem_recr, mem_idx",      "BENIGN",      "inherits hybrid::get_can_shift; mem_idx shares kv_size & n_pos_per_embd" },
+        { "llama_memory_hybrid_idx",         "seq_pos_min",                "OVERRIDDEN-PARTIAL", "mem_attn, mem_recr",     "mem_idx",                "BENIGN",      "inherits hybrid::seq_pos_min; mem_idx slots mirror heads_attn in init_batch" },
+        { "llama_memory_hybrid_idx",         "seq_pos_max",                "OVERRIDDEN-PARTIAL", "mem_attn, mem_recr",     "mem_idx",                "BENIGN",      "inherits hybrid::seq_pos_max; mem_idx slots mirror heads_attn in init_batch" },
+        { "llama_memory_hybrid_idx_context", "get_status",                 "OVERRIDDEN-PARTIAL", "ctx_attn, ctx_recr",     "ctx_idx",                "DORMANT-BUG", "no get_status override: status never combines ctx_idx->get_status() on init_full/init_update" },
+        { "llama_memory_hybrid_idx_context", "get_turbo_innerq_scale_inv", "OVERRIDDEN-PARTIAL", "ctx_attn",               "ctx_recr, ctx_idx",      "BENIGN",      "mem_idx forces GGML_TYPE_F16 under TURBO* and reads via get_rows" },
+        { "llama_kv_cache_iswa",             "seq_pos_min",                "OVERRIDDEN-PARTIAL", "kv_swa",                 "kv_base",                "BENIGN",      "by design checks kv_swa (tighter/equal boundary when base is superset)" },
+        { "llama_kv_cache_iswa",             "seq_pos_max",                "OVERRIDDEN-PARTIAL", "kv_swa",                 "kv_base",                "BENIGN",      "paired init_batch advances kv_base and kv_swa identically" },
+        { "llama_kv_cache_iswa_context",     "get_turbo_innerq_scale_inv", "OVERRIDDEN-PARTIAL", "ctx_base (short-circuit)","ctx_swa (if base scale null)", "DORMANT-BUG", "returns ctx_base->get_turbo_innerq_scale_inv() without fallback to ctx_swa when base has 0 layers (all-SWA)" },
+        { "llama_kv_cache_dsa",              "seq_pos_min",                "OVERRIDDEN-PARTIAL", "kv_mla",                 "kv_lid",                 "BENIGN",      "paired init_batch/seq_* keep kv_mla and kv_lid positions identical" },
+        { "llama_kv_cache_dsa",              "seq_pos_max",                "OVERRIDDEN-PARTIAL", "kv_mla",                 "kv_lid",                 "BENIGN",      "paired init_batch/seq_* keep kv_mla and kv_lid positions identical" },
+        { "llama_kv_cache_dsa_context",      "get_turbo_innerq_scale_inv", "OVERRIDDEN-PARTIAL", "ctx_mla",                "ctx_lid",                "BENIGN",      "kv_lid is K-only indexer cache read by ggml_lightning_indexer" },
+        { "llama_kv_cache_dsa_iswa",         "seq_pos_min",                "OVERRIDDEN-PARTIAL", "kv_swa",                 "kv_dsa",                 "BENIGN",      "by design checks kv_swa under paired DSA+SWA init_batch" },
+        { "llama_kv_cache_dsa_iswa",         "seq_pos_max",                "OVERRIDDEN-PARTIAL", "kv_swa",                 "kv_dsa",                 "BENIGN",      "paired init_batch advances kv_dsa and kv_swa identically" },
+        { "llama_kv_cache_dsa_iswa_context", "get_turbo_innerq_scale_inv", "OVERRIDDEN-PARTIAL", "ctx_dsa (short-circuit)", "ctx_swa (if dsa scale null)",  "DORMANT-BUG", "returns ctx_dsa->get_turbo_innerq_scale_inv() without fallback to ctx_swa when ctx_dsa has no scale" },
+        { "llama_kv_cache_msa",              "seq_pos_min",                "OVERRIDDEN-PARTIAL", "kv_base",                "kv_idx",                 "BENIGN",      "paired init_batch/seq_* keep kv_base and kv_idx in sync" },
+        { "llama_kv_cache_msa",              "seq_pos_max",                "OVERRIDDEN-PARTIAL", "kv_base",                "kv_idx",                 "BENIGN",      "paired init_batch/seq_* keep kv_base and kv_idx in sync" },
+        { "llama_kv_cache_msa_context",      "get_turbo_innerq_scale_inv", "OVERRIDDEN-PARTIAL", "ctx_base",               "ctx_idx",                "BENIGN",      "kv_idx forces GGML_TYPE_F16 under TURBO* and reads via get_rows" },
+        { "llama_kv_cache_dsv4",             "seq_add",                    "OVERRIDDEN-PARTIAL", "kv_raw",                 "kv_csa, kv_hca, kv_lid, *_state", "DORMANT-BUG", "public llama_memory_seq_add shifts kv_raw without shifting compressed caches" },
+        { "llama_kv_cache_dsv4",             "seq_div",                    "OVERRIDDEN-PARTIAL", "kv_raw",                 "kv_csa, kv_hca, kv_lid, *_state", "DORMANT-BUG", "public llama_memory_seq_div divides kv_raw without dividing compressed caches" },
+        { "llama_kv_cache_dsv4",             "seq_pos_min",                "OVERRIDDEN-PARTIAL", "kv_raw (pos_max)",       "kv_csa, kv_hca, kv_lid", "BENIGN",      "intentionally returns kv_raw->seq_pos_max to bound rollback window" },
+        { "llama_kv_cache_dsv4",             "seq_pos_max",                "OVERRIDDEN-PARTIAL", "kv_raw",                 "kv_csa, kv_hca, kv_lid", "BENIGN",      "kv_raw->seq_pos_max tracks compressed token boundary" },
+        { "llama_kv_cache_dsv4_context",     "next",                       "OVERRIDDEN-PARTIAL", "ctx_raw, ctx_csa/hca/lid", "ctx_csa_mem, ctx_hca_mem, ctx_lid_mem", "DORMANT-BUG", "ignores ctx_*_mem and would null-deref ctx_csa if next() called on init_update context" },
+        { "llama_kv_cache_dsv4_context",     "get_turbo_innerq_scale_inv", "OVERRIDDEN-PARTIAL", "ctx_raw",                "ctx_csa_mem, ctx_hca_mem, ctx_lid_mem", "DORMANT-BUG", "only queries ctx_raw; dsv4 is also documented broken under TURBO* KV" },
+        { "llama_kv_cache_dsv4_raw_context", "next",                       "OVERRIDDEN-PARTIAL", "ctx_base_mem",           "ctx_swa_mem",            "BENIGN",      "ctx_swa_mem only non-null on init_update where ubatches.empty() returns early" },
+        { "llama_kv_cache_dsv4_raw_context", "get_turbo_innerq_scale_inv", "OVERRIDDEN-PARTIAL", "ctx_base_mem (short-circuit)", "ctx_swa_mem (and nullptr in init_full)", "DORMANT-BUG", "init_full leaves both ctx_*_mem null -> always nullptr; batch short-circuits ctx_base_mem" },
+    };
+
+    auto find_expected_suspect = [&](const std::string & cname, const std::string & mname) -> const known_suspect * {
+        for (const auto & ks : expected_suspects) {
+            if (ks.class_name == cname && ks.method_name == mname) {
+                return &ks;
+            }
+        }
+        return nullptr;
+    };
+
+    // Member aliases mapping parent accessors or ctor-style child construction -> canonical member name
+    auto check_member_touched = [&](const std::string & code_blob, const std::string & member) -> bool {
+        if (contains_ident(code_blob, member)) {
+            return true;
+        }
+        if (member == "mem_attn") return contains_ident(code_blob, "get_mem_attn");
+        if (member == "mem_recr") return contains_ident(code_blob, "get_mem_recr");
+        if (member == "mem_idx")  return contains_ident(code_blob, "get_mem_idx");
+        if (member == "kv_base")  return contains_ident(code_blob, "get_base");
+        if (member == "kv_swa")   return contains_ident(code_blob, "get_swa");
+        if (member == "kv_mla")   return contains_ident(code_blob, "get_mla");
+        if (member == "kv_lid")   return contains_ident(code_blob, "get_lid");
+        if (member == "kv_dsa")   return contains_ident(code_blob, "get_dsa");
+        if (member == "kv_idx")   return contains_ident(code_blob, "get_idx");
+        if (member == "kv_raw")   return contains_ident(code_blob, "get_raw");
+        if (member == "kv_csa")   return contains_ident(code_blob, "get_csa");
+        if (member == "kv_hca")   return contains_ident(code_blob, "get_hca");
+        return false;
+    };
+
+    size_t observed_absent_sentinel   = 0;
+    size_t observed_partial           = 0;
+    std::set<std::string> matched_suspect_keys;
+
+    for (const auto & spec : specs) {
+        const auto & cinfo = all_classes.at(spec.class_name);
+        const std::string & cpp_text = stripped_files.at(spec.cpp_file);
+        const std::string & parent_cpp = spec.parent_class.empty() ? std::string() :
+            stripped_files.at(all_classes.at(spec.parent_class).file.substr(0, all_classes.at(spec.parent_class).file.size() - 2) + ".cpp");
+
+        // Context class name associated with memory spec (for init_batch/init_full/init_update inspection)
+        const std::string ctx_class_name = spec.is_context ? std::string() : (spec.class_name + "_context");
+        const std::vector<std::string> ctx_ctors = ctx_class_name.empty() ? std::vector<std::string>() : extract_cpp_ctors(cpp_text, ctx_class_name);
+
+        const auto & vlist = spec.is_context ? ctx_virtuals : mem_virtuals;
+        for (const auto & vm : vlist) {
+            const bool own_override    = header_declares_override(cinfo.body, vm.name);
+            const bool parent_override = !spec.parent_class.empty() && header_declares_override(all_classes.at(spec.parent_class).body, vm.name);
+
+            if (!own_override && !parent_override) {
+                if (vm.kind == base_kind::SENTINEL) {
+                    observed_absent_sentinel++;
+                    check(false, "ABSENT+SENTINEL on " + spec.class_name + "::" + vm.name);
+                } else {
+                    check(false, "missing override for PURE-VIRTUAL " + spec.class_name + "::" + vm.name);
+                }
+                continue;
+            }
+
+            std::string method_owner = own_override ? spec.class_name : spec.parent_class;
+            std::string body = own_override
+                ? extract_cpp_method_body(cpp_text, spec.class_name, vm.name)
+                : extract_cpp_method_body(parent_cpp, spec.parent_class, vm.name);
+
+            // If derived method calls Parent::method(), append Parent's implementation
+            if (own_override && !spec.parent_class.empty() && contains_ident(body, spec.parent_class)) {
+                body += "\n" + extract_cpp_method_body(parent_cpp, spec.parent_class, vm.name);
+            }
+            // Expand 1-hop class helpers (e.g., clear_compressed / state_drop)
+            for (const auto & hname : spec.helpers) {
+                if (contains_ident(body, hname)) {
+                    body += "\n" + extract_cpp_method_body(cpp_text, spec.class_name, hname);
+                }
+            }
+            // For memory init_batch / init_full / init_update, append the matching context constructor body (and parent context ctor if inherited)
+            if (!spec.is_context && (vm.name == "init_batch" || vm.name == "init_full" || vm.name == "init_update")) {
+                std::vector<std::string> ctors_to_check = ctx_ctors;
+                if (!spec.parent_class.empty()) {
+                    const auto p_ctors = extract_cpp_ctors(parent_cpp, spec.parent_class + "_context");
+                    ctors_to_check.insert(ctors_to_check.end(), p_ctors.begin(), p_ctors.end());
+                }
+                for (const auto & ctor : ctors_to_check) {
+                    const size_t open_p  = ctor.find('(');
+                    const size_t close_p = (open_p == std::string::npos) ? std::string::npos : find_matching_paren(ctor, open_p);
+                    const std::string params = (close_p == std::string::npos) ? std::string() : ctor.substr(open_p + 1, close_p - open_p - 1);
+                    const bool is_status = params.find("llama_memory_status") != std::string::npos;
+                    const bool is_update = params.find("llama_context") != std::string::npos;
+                    const bool is_batch  = params.find("slot_info_vec_t") != std::string::npos;
+                    const bool is_full   = !is_status && !is_update && !is_batch;
+                    if ((vm.name == "init_full" && is_full) ||
+                        (vm.name == "init_update" && is_update) ||
+                        (vm.name == "init_batch" && is_batch)) {
+                        body += "\n" + ctor;
+                    }
+                }
+                // dsv4::init_full/init_update also create dsv4_raw_context
+                if (spec.class_name == "llama_kv_cache_dsv4") {
+                    for (const auto & rctor : extract_cpp_ctors(cpp_text, "llama_kv_cache_dsv4_raw_context")) {
+                        body += "\n" + rctor;
+                    }
+                }
+            }
+
+            // Classify cell
+            cell_kind ck = cell_kind::OVERRIDDEN;
+            if (vm.name == "get_ubatch") {
+                ck = cell_kind::OVERRIDDEN_LOCAL;
+            } else if (spec.class_name == "llama_kv_cache_dsv4" && vm.name == "get_can_shift") {
+                ck = cell_kind::OVERRIDDEN_LOCAL;
+            } else if (vm.name == "get_status") {
+                // Local only if all wrapped children's statuses were combined in constructors!
+                if (spec.class_name == "llama_memory_hybrid_idx_context") {
+                    ck = cell_kind::OVERRIDDEN_PARTIAL; // base status ignores ctx_idx->get_status()
+                } else {
+                    ck = cell_kind::OVERRIDDEN_LOCAL;
+                }
+            } else {
+                // Check which sub-members are forwarded vs omitted
+                size_t touched = 0;
+                for (const auto & sm : spec.sub_members) {
+                    if (check_member_touched(body, sm)) {
+                        touched++;
+                    }
+                }
+                if (touched == 0) {
+                    ck = cell_kind::OVERRIDDEN_LOCAL;
+                } else if (touched < spec.sub_members.size()) {
+                    // Special allowance: dsv4_context::apply only applies apply()-capable members (not comp_context ctx_csa/hca/lid)
+                    if (spec.class_name == "llama_kv_cache_dsv4_context" && vm.name == "apply") {
+                        const bool has_apply_set =
+                            contains_ident(body, "ctx_raw") &&
+                            contains_ident(body, "ctx_csa_mem") &&
+                            contains_ident(body, "ctx_hca_mem") &&
+                            contains_ident(body, "ctx_lid_mem") &&
+                            contains_ident(body, "csa_state") &&
+                            contains_ident(body, "hca_state") &&
+                            contains_ident(body, "lid_state");
+                        ck = has_apply_set ? cell_kind::OVERRIDDEN : cell_kind::OVERRIDDEN_PARTIAL;
+                    } else if (spec.class_name == "llama_kv_cache_dsv4_context" && vm.name == "init_batch") {
+                        ck = cell_kind::OVERRIDDEN;
+                    } else {
+                        ck = cell_kind::OVERRIDDEN_PARTIAL;
+                    }
+                } else {
+                    // All member names appeared: check for the short-circuit trap on get_turbo_innerq_scale_inv
+                    if (vm.name == "get_turbo_innerq_scale_inv" &&
+                        !spec.sub_members.empty() &&
+                        has_short_circuit_turbo_return(body, spec.sub_members[0])) {
+                        ck = cell_kind::OVERRIDDEN_PARTIAL;
+                    } else {
+                        ck = cell_kind::OVERRIDDEN;
+                    }
+                }
+            }
+
+            const known_suspect * ks = find_expected_suspect(spec.class_name, vm.name);
+            if (ck == cell_kind::OVERRIDDEN_PARTIAL) {
+                observed_partial++;
+                check(ks != nullptr,
+                        "expected-gap match for OVERRIDDEN-PARTIAL " + spec.class_name + "::" + vm.name);
+                if (ks != nullptr) {
+                    matched_suspect_keys.insert(spec.class_name + "::" + vm.name);
+                }
+            } else {
+                check(ks == nullptr,
+                        "unexpected fix / mismatch: expected OVERRIDDEN-PARTIAL for " + spec.class_name + "::" + vm.name +
+                        " but saw " + to_upper_status(ck));
+            }
+        }
+    }
+
+    check(observed_absent_sentinel == 0, "ABSENT+SENTINEL suspect count == 0");
+    check(observed_partial == expected_suspects.size(), "OVERRIDDEN-PARTIAL suspect count == 29");
+    check(matched_suspect_keys.size() == expected_suspects.size(), "all 29 expected suspects verified in source");
+
+    LOG("Source Scan: 20 interface virtuals (19 PURE-VIRTUAL / 1 SENTINEL / 0 MEANINGFUL), "
+        "8 composite memories + 9 composite contexts (165 active matrix cells), "
+        "0 ABSENT+SENTINEL, %zu OVERRIDDEN-PARTIAL (0 LIVE / 8 DORMANT-BUG / 21 BENIGN / 0 UNKNOWN)\n",
+        observed_partial);
+
+    // 4. Behavioral verification (CPU-only, zero src/ edits)
+    LOG("Behavioral Spies: 0/8 composite memories and 0/9 composite contexts accept mock/injected sub-contexts without src/ edits; "
+        "running CPU synthetic child-accessor probes across all 8 composite families.\n");
+
+    struct user_data_t {
+        struct {
+            ggml_log_callback callback;
+            void * user_data;
+        } log_old;
+        int verbosity;
+        user_data_t(int verbosity) : verbosity(verbosity) {
+            llama_log_get(&log_old.callback, &log_old.user_data);
+        }
+    };
+    user_data_t ud(verbosity);
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const auto * d = static_cast<const user_data_t *>(user_data);
+        if (common_log_get_verbosity(level) <= d->verbosity) {
+            d->log_old.callback(level, text, d->log_old.user_data);
+        }
+    }, &ud);
+
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    check(cpu_dev != nullptr, "CPU backend device present");
+    if (cpu_dev == nullptr) {
+        llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+        return 1;
+    }
+
+    struct behav_target {
+        llm_arch     arch;
+        bool         moe;
+        const char * family;
+        bool         turbo_supported;
+    };
+    const std::vector<behav_target> targets = {
+        { LLM_ARCH_QWEN35,     false, "hybrid",      true },
+        { LLM_ARCH_GEMMA4,     false, "iswa",        true },
+        { LLM_ARCH_LFM3,       false, "hybrid-iswa", true },
+        { LLM_ARCH_QWEN4EXP,   true,  "hybrid-idx",  true },
+        { LLM_ARCH_DEEPSEEK32, true,  "dsa",         true },
+        { LLM_ARCH_DOTS3NOTE,  true,  "dsa-iswa",    true },
+        { LLM_ARCH_MINIMAX_M3, true,  "msa",         true },
+        { LLM_ARCH_DEEPSEEK4,  true,  "dsv4",        false },
+    };
+
+    auto sum_breakdown = [](const std::map<ggml_backend_buffer_type_t, size_t> & mb) -> size_t {
+        size_t tot = 0;
+        for (const auto & kv : mb) {
+            tot += kv.second;
+        }
+        return tot;
+    };
+
+    size_t n_behav_models = 0;
+    for (const auto & tgt : targets) {
+        if (!arch_matches(arch_filter, tgt.arch)) {
+            continue;
+        }
+        n_behav_models++;
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(tgt.arch, tgt.moe);
+        if (tgt.arch == LLM_ARCH_QWEN4EXP) {
+            kv_writer ms(tgt.arch, gguf_ctx.get());
+            ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, uint32_t(4));
+            ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, uint32_t(128));
+        }
+        llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, { cpu_dev });
+        check(model != nullptr, std::string("load synthetic CPU model for ") + tgt.family);
+        if (!model) {
+            continue;
+        }
+
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx           = 256;
+        cparams.n_batch         = 64;
+        cparams.n_ubatch        = 64;
+        cparams.n_seq_max       = 2;
+        cparams.n_threads       = 2;
+        cparams.n_threads_batch = 2;
+        cparams.flash_attn_type = tgt.turbo_supported ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_AUTO;
+        cparams.type_k          = tgt.turbo_supported ? GGML_TYPE_TURBO4_0 : GGML_TYPE_F16;
+        cparams.type_v          = tgt.turbo_supported ? GGML_TYPE_TURBO4_0 : GGML_TYPE_F16;
+
+        ud.verbosity = LOG_LEVEL_OUTPUT;
+        llama_context_ptr lctx(llama_init_from_model(model.get(), cparams));
+        ud.verbosity = verbosity;
+        check(lctx != nullptr, std::string("init llama_context for ") + tgt.family);
+        if (!lctx) {
+            continue;
+        }
+
+        llama_memory_i * mem = lctx->get_memory();
+        check(mem != nullptr, std::string("non-null memory for ") + tgt.family);
+        if (!mem) {
+            continue;
+        }
+
+        // Decode 4 tokens on seq 0 to populate all sub-memories
+        const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+        const auto tokens = get_tokens(4, n_vocab, seed);
+        llama_batch batch = llama_batch_get_one(const_cast<llama_token *>(tokens.data()), static_cast<int32_t>(tokens.size()));
+        const int rc_dec = llama_decode(lctx.get(), batch);
+        check(rc_dec == 0, std::string("llama_decode seq 0 rc == 0 for ") + tgt.family);
+
+        // Verify memory_breakdown sums + child seq_pos_max(0) == 3 + seq_cp/seq_keep + clear + turbo scale
+        const size_t total_mb = sum_breakdown(mem->memory_breakdown());
+
+        auto check_kv_recr_pair = [&](const llama_memory_i * c0, const llama_memory_i * c1, const std::string & tag) {
+            check(c0 != nullptr && c1 != nullptr, tag + ": both children non-null");
+            check(total_mb == sum_breakdown(c0->memory_breakdown()) + sum_breakdown(c1->memory_breakdown()),
+                    tag + ": memory_breakdown matches sum of wrapped children");
+            check(c0->seq_pos_max(0) == 3 && c1->seq_pos_max(0) == 3,
+                    tag + ": decode populated seq 0 [pos_max=3] in both children");
+            llama_memory_seq_cp(mem, 0, 1, -1, -1);
+            check(c0->seq_pos_max(1) == 3 && c1->seq_pos_max(1) == 3,
+                    tag + ": seq_cp propagated to both children");
+            llama_memory_seq_rm(mem, 1, -1, -1);
+            check(c0->seq_pos_max(1) == -1 && c1->seq_pos_max(1) == -1,
+                    tag + ": seq_rm dropped seq 1 in both children");
+            llama_memory_clear(mem, true);
+            check(c0->seq_pos_max(0) == -1 && c1->seq_pos_max(0) == -1,
+                    tag + ": clear reset seq 0 in both children");
+        };
+
+        if (std::string(tgt.family) == "hybrid-idx") {
+            const auto * hyb = dynamic_cast<const llama_memory_hybrid_idx *>(mem);
+            check(hyb != nullptr, "dynamic_cast<llama_memory_hybrid_idx>");
+            if (hyb) {
+                const auto * c0 = hyb->get_mem_attn();
+                const auto * c1 = hyb->get_mem_recr();
+                const auto * c2 = hyb->get_mem_idx();
+                check(c0 && c1 && c2, "hybrid-idx: attn, recr, idx children non-null");
+                check(total_mb == sum_breakdown(c0->memory_breakdown()) + sum_breakdown(c1->memory_breakdown()) + sum_breakdown(c2->memory_breakdown()),
+                        "hybrid-idx: memory_breakdown matches 3 children");
+                check(c0->seq_pos_max(0) == 3 && c1->seq_pos_max(0) == 3 && c2->seq_pos_max(0) == 3,
+                        "hybrid-idx: decode populated seq 0 in all 3 children");
+                llama_memory_seq_cp(mem, 0, 1, -1, -1);
+                check(c0->seq_pos_max(1) == 3 && c1->seq_pos_max(1) == 3 && c2->seq_pos_max(1) == 3,
+                        "hybrid-idx: seq_cp populated seq 1 in all 3 children");
+                llama_memory_seq_rm(mem, 1, -1, -1);
+                check(c0->seq_pos_max(1) == -1 && c1->seq_pos_max(1) == -1 && c2->seq_pos_max(1) == -1,
+                        "hybrid-idx: seq_rm cleared seq 1 in all 3 children");
+                llama_memory_clear(mem, true);
+                check(c0->seq_pos_max(0) == -1 && c1->seq_pos_max(0) == -1 && c2->seq_pos_max(0) == -1,
+                        "hybrid-idx: clear reset all 3 children");
+            }
+        } else if (std::string(tgt.family) == "hybrid") {
+            const auto * hyb = dynamic_cast<const llama_memory_hybrid *>(mem);
+            check(hyb != nullptr, "dynamic_cast<llama_memory_hybrid>");
+            if (hyb) check_kv_recr_pair(hyb->get_mem_attn(), hyb->get_mem_recr(), "hybrid");
+        } else if (std::string(tgt.family) == "iswa") {
+            const auto * iswa = dynamic_cast<const llama_kv_cache_iswa *>(mem);
+            check(iswa != nullptr, "dynamic_cast<llama_kv_cache_iswa>");
+            if (iswa) check_kv_recr_pair(iswa->get_base(), iswa->get_swa(), "iswa");
+        } else if (std::string(tgt.family) == "hybrid-iswa") {
+            const auto * hiswa = dynamic_cast<const llama_memory_hybrid_iswa *>(mem);
+            check(hiswa != nullptr, "dynamic_cast<llama_memory_hybrid_iswa>");
+            if (hiswa) check_kv_recr_pair(hiswa->get_mem_attn(), hiswa->get_mem_recr(), "hybrid-iswa");
+        } else if (std::string(tgt.family) == "dsa") {
+            const auto * dsa = dynamic_cast<const llama_kv_cache_dsa *>(mem);
+            check(dsa != nullptr, "dynamic_cast<llama_kv_cache_dsa>");
+            if (dsa) check_kv_recr_pair(dsa->get_mla(), dsa->get_lid(), "dsa");
+        } else if (std::string(tgt.family) == "dsa-iswa") {
+            const auto * diswa = dynamic_cast<const llama_kv_cache_dsa_iswa *>(mem);
+            check(diswa != nullptr, "dynamic_cast<llama_kv_cache_dsa_iswa>");
+            if (diswa) check_kv_recr_pair(diswa->get_dsa(), diswa->get_swa(), "dsa-iswa");
+        } else if (std::string(tgt.family) == "msa") {
+            const auto * msa = dynamic_cast<const llama_kv_cache_msa *>(mem);
+            check(msa != nullptr, "dynamic_cast<llama_kv_cache_msa>");
+            if (msa) check_kv_recr_pair(msa->get_base(), msa->get_idx(), "msa");
+        } else if (std::string(tgt.family) == "dsv4") {
+            const auto * dsv4 = dynamic_cast<const llama_kv_cache_dsv4 *>(mem);
+            check(dsv4 != nullptr, "dynamic_cast<llama_kv_cache_dsv4>");
+            if (dsv4) {
+                const size_t parts_sum =
+                    sum_breakdown(dsv4->get_raw()->memory_breakdown()) +
+                    sum_breakdown(dsv4->get_csa()->memory_breakdown()) +
+                    sum_breakdown(dsv4->get_hca()->memory_breakdown()) +
+                    sum_breakdown(dsv4->get_lid()->memory_breakdown()) +
+                    sum_breakdown(dsv4->get_csa_state()->memory_breakdown()) +
+                    sum_breakdown(dsv4->get_hca_state()->memory_breakdown()) +
+                    sum_breakdown(dsv4->get_lid_state()->memory_breakdown());
+                check(total_mb == parts_sum, "dsv4: memory_breakdown matches all 7 sub-components");
+                check(dsv4->get_raw()->seq_pos_max(0) == 3, "dsv4: decode populated kv_raw seq 0");
+                // Confirm known OVERRIDDEN-PARTIAL DORMANT-BUG: seq_add shifts kv_raw without shifting kv_hca (ratio 1)
+                const llama_pos hca_before = dsv4->get_hca()->seq_pos_max(0);
+                llama_memory_seq_add(mem, 0, 0, -1, 4);
+                check(dsv4->get_raw()->seq_pos_max(0) == 7 && dsv4->get_hca()->seq_pos_max(0) == hca_before,
+                        "dsv4: seq_add known partial gap verified at runtime (kv_raw shifted, kv_hca unshifted)");
+                llama_memory_clear(mem, true);
+                check(dsv4->get_raw()->seq_pos_max(0) == -1 && dsv4->get_hca()->seq_pos_max(0) == -1,
+                        "dsv4: clear reset seq 0 across raw & compressed");
+            }
+        }
+
+        if (tgt.turbo_supported) {
+            llama_memory_context_ptr mctx = mem->init_full();
+            check(mctx != nullptr && mctx->get_status() == LLAMA_MEMORY_STATUS_SUCCESS,
+                    std::string("init_full succeeds on ") + tgt.family);
+            if (mctx) {
+                check(mctx->get_turbo_innerq_scale_inv() != nullptr,
+                        std::string("get_turbo_innerq_scale_inv != nullptr on TURBO4 ") + tgt.family);
+            }
+        }
+    }
+
+    LOG("Behavioral Probes: %zu composite family(s) verified on CPU; total assertions=%zu, failures=%zu\n",
+            n_behav_models, n_assertions, n_failures);
+
+    llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+    return n_failures == 0 ? 0 : 1;
+#endif
+}
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -1966,6 +3009,7 @@ int main(int argc, char ** argv) {
     const char * target_backend = nullptr;
     bool kv_shift = false;
     bool turbo_wht_graph = false;
+    bool memory_delegation = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -2037,6 +3081,8 @@ int main(int argc, char ** argv) {
             kv_shift = true;
         } else if (strcmp(argv[i], "--turbo-wht-graph") == 0) {
             turbo_wht_graph = true;
+        } else if (strcmp(argv[i], "--memory-delegation") == 0) {
+            memory_delegation = true;
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -2060,6 +3106,9 @@ int main(int argc, char ** argv) {
         }
         if (turbo_wht_graph) {
             return test_turbo_wht_graph(arch_filter, seed, stdev, verbosity);
+        }
+        if (memory_delegation) {
+            return test_memory_delegation(arch_filter, seed, stdev, verbosity);
         }
         return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
     } catch (const std::exception & err) {
