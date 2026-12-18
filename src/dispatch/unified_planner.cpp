@@ -682,6 +682,8 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
     plan.drafter_path       = req.explicit_drafter_path;
     plan.drafter_gpu_layers = req.drafter_gpu_layers;
     plan.moe_3tier          = req.moe_3tier;
+    plan.moe_2q             = req.moe_2q;
+    plan.sched_async_cpu    = req.sched_async_cpu;
     plan.moe_cache_slots    = req.moe_cache_slots;
     plan.moe_cache_size     = req.moe_cache_size;
     plan.moe_warm_ram_mb    = req.moe_warm_ram_mb;
@@ -744,13 +746,13 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
             plan.gpu_layers           = 99;
             plan.moe_cpu_override     = false;
             plan.moe_3tier            = false;
-            plan.moe_2q               = false;
+            plan.moe_2q               = req.moe_2q_user_set ? req.moe_2q : false;
             plan.moe_cache_slots      = 0;
             plan.moe_cache_size       = 0;
             plan.moe_warm_ram_mb      = 0;
             plan.cache_ram_mib        = 0;
-            plan.sched_async_cpu      = false;
-            plan.asym_prefetch        = false;
+            plan.sched_async_cpu      = req.sched_async_cpu_user_set ? req.sched_async_cpu : false;
+            plan.asym_prefetch        = req.asym_prefetch_user_set ? req.asym_prefetch : false;
             plan.moe_prefetch_threads = 0;
             assign_projection(full_moe_proj);
         } else {
@@ -931,9 +933,9 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
             tier_proj.total_driver_mb    = tier_proj.weights_mb + tier_proj.device_kv_mb + selected_compute_mb + base_budget.driver_overhead_mb + base_budget.extra_reserved_mb;
             assign_projection(tier_proj);
 
-            plan.moe_2q          = true;
+            plan.moe_2q          = req.moe_2q_user_set ? req.moe_2q : true;
             plan.moe_3tier       = true;
-            plan.sched_async_cpu = true;
+            plan.sched_async_cpu = req.sched_async_cpu_user_set ? req.sched_async_cpu : true;
             if (plan.cache_ram_mib <= 0) {
                 plan.cache_ram_mib = 6144;
             }
@@ -1063,6 +1065,8 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
     if (!plan.flash_attn || (!is_turbo_kv_name(plan.kv_type_k) && !is_turbo_kv_name(plan.kv_type_v))) {
         plan.turboquant_varn = false;
         plan.turbo_mma       = false;
+    } else if (req.turboquant_varn_user_set) {
+        plan.turboquant_varn = req.turboquant_varn;
     } else if (gpu_free_vram_b > 0) {
         plan.turboquant_varn = true;
     }
@@ -1096,11 +1100,15 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
         plan.n_ubatch = 512;
     }
 
-    if (plan.kva_prefill || (plan.n_ctx_eval >= 32768 && (plan.is_moe || plan.is_mla))) {
+    if (req.kva_prefill_user_set) {
+        plan.kva_prefill = req.kva_prefill;
+    } else if (plan.kva_prefill || (plan.n_ctx_eval >= 32768 && (plan.is_moe || plan.is_mla))) {
         plan.kva_prefill = true;
     }
 
-    if (plan.asym_prefetch || (plan.is_moe && !moe_full_fit && plan.expert_count >= 256)) {
+    if (req.asym_prefetch_user_set) {
+        plan.asym_prefetch = req.asym_prefetch;
+    } else if (plan.asym_prefetch || (plan.is_moe && !moe_full_fit && plan.expert_count >= 256)) {
         plan.asym_prefetch = true;
     }
 

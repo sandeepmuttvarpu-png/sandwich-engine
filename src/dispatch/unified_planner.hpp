@@ -22,6 +22,8 @@ struct DispatchRequest {
     std::string explicit_drafter_path;
     int32_t     drafter_gpu_layers       = -1;
     bool        moe_3tier                = false;
+    bool        moe_2q                   = true;
+    bool        moe_2q_user_set          = false;
     int32_t     moe_cache_slots          = 0;
     size_t      moe_cache_size           = 0;
     int32_t     moe_warm_ram_mb          = 12288;
@@ -47,8 +49,13 @@ struct DispatchRequest {
     bool        kv_is_turbo2_v           = false;
     bool        turbo_mma                = false;
     bool        turboquant_varn          = false;
+    bool        turboquant_varn_user_set = false;
+    bool        sched_async_cpu          = true;
+    bool        sched_async_cpu_user_set = false;
     bool        asym_prefetch            = false;
+    bool        asym_prefetch_user_set   = false;
     bool        kva_prefill              = false;
+    bool        kva_prefill_user_set     = false;
     bool        native_mtp               = false;
     bool        load_mtp                 = false;
     bool        jit_down_quant           = false;
