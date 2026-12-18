@@ -1443,6 +1443,8 @@ void sandwich_auto_dispatch(common_params & params) {
     req.explicit_drafter_path   = params.speculative.draft.mparams.path;
     req.drafter_gpu_layers      = params.speculative.draft.n_gpu_layers;
     req.moe_3tier               = params.moe_3tier;
+    req.moe_2q                  = params.moe_2q;
+    req.moe_2q_user_set         = us.moe_2q;
     req.moe_cache_slots           = params.moe_cache_slots;
     req.moe_cache_size            = params.moe_cache_size;
     req.moe_warm_ram_mb           = params.moe_warm_ram_mb;
@@ -1468,8 +1470,13 @@ void sandwich_auto_dispatch(common_params & params) {
     req.kv_is_turbo2_v          = (params.cache_type_v == GGML_TYPE_TURBO2_0);
     req.turbo_mma               = params.turbo_mma;
     req.turboquant_varn         = params.turboquant_varn;
+    req.turboquant_varn_user_set = us.turboquant_varn;
+    req.sched_async_cpu         = params.sched_async_cpu;
+    req.sched_async_cpu_user_set = us.sched_async_cpu;
     req.asym_prefetch           = params.asym_prefetch;
+    req.asym_prefetch_user_set  = us.asym_prefetch;
     req.kva_prefill             = params.kva_prefill;
+    req.kva_prefill_user_set    = us.kva_prefill;
     req.native_mtp              = params.native_mtp || explicit_draft_mtp;
     req.load_mtp                = params.load_mtp || explicit_draft_mtp;
     req.jit_down_quant          = params.jit_down_quant;
@@ -1499,25 +1506,46 @@ void sandwich_auto_dispatch(common_params & params) {
         return;
     }
 
-    // Apply P-core thread affinity (respect explicit -t N; only pin to P-cores when N fits P-core count and user didn't pass a custom mask)
-    params.cpuparams.n_threads       = plan.threads;
-    params.cpuparams_batch.n_threads = plan.threads;
+    // Apply P-core thread affinity (respect explicit -t, -tb, -C/-Cr/--pin-cores, and --cpu-strict)
+    params.cpuparams.n_threads = plan.threads;
+    if (!pre_tb_uset) {
+        params.cpuparams_batch.n_threads = plan.threads;
+    }
+    const bool batch_fits_pcores = pre_tb_uset
+        ? (params.cpuparams_batch.n_threads > 0 && params.cpuparams_batch.n_threads <= (int) plan.p_core_ids.size())
+        : (!req.n_threads_user_set || plan.threads <= (int) plan.p_core_ids.size());
     if (!plan.p_core_ids.empty() && !pre_mask_valid) {
         if (!req.n_threads_user_set || plan.threads <= (int) plan.p_core_ids.size()) {
-            params.cpuparams.strict_cpu       = true;
-            params.cpuparams_batch.strict_cpu = true;
-            params.cpuparams.mask_valid       = true;
-            params.cpuparams_batch.mask_valid = true;
+            if (!pre_strict_cpu_uset) {
+                params.cpuparams.strict_cpu = true;
+            }
+            params.cpuparams.mask_valid = true;
             std::fill(std::begin(params.cpuparams.cpumask), std::end(params.cpuparams.cpumask), false);
-            std::fill(std::begin(params.cpuparams_batch.cpumask), std::end(params.cpuparams_batch.cpumask), false);
             const size_t pin_limit = (req.n_threads_user_set && plan.threads > 0)
                 ? std::min<size_t>((size_t) plan.threads, plan.p_core_ids.size())
                 : plan.p_core_ids.size();
             for (size_t i = 0; i < pin_limit; ++i) {
                 const int c = plan.p_core_ids[i];
                 if (c >= 0 && c < GGML_MAX_N_THREADS) {
-                    params.cpuparams.cpumask[c]       = true;
-                    params.cpuparams_batch.cpumask[c] = true;
+                    params.cpuparams.cpumask[c] = true;
+                }
+            }
+            if (!params.cpuparams_batch.mask_valid && batch_fits_pcores) {
+                if (!pre_strict_cpu_uset) {
+                    params.cpuparams_batch.strict_cpu = true;
+                } else {
+                    params.cpuparams_batch.strict_cpu = pre_strict_cpu;
+                }
+                params.cpuparams_batch.mask_valid = true;
+                std::fill(std::begin(params.cpuparams_batch.cpumask), std::end(params.cpuparams_batch.cpumask), false);
+                const size_t b_pin_limit = (pre_tb_uset && params.cpuparams_batch.n_threads > 0)
+                    ? std::min<size_t>((size_t) params.cpuparams_batch.n_threads, plan.p_core_ids.size())
+                    : pin_limit;
+                for (size_t i = 0; i < b_pin_limit; ++i) {
+                    const int c = plan.p_core_ids[i];
+                    if (c >= 0 && c < GGML_MAX_N_THREADS) {
+                        params.cpuparams_batch.cpumask[c] = true;
+                    }
                 }
             }
         }
@@ -1551,6 +1579,8 @@ void sandwich_auto_dispatch(common_params & params) {
     params.turboquant_varn         = plan.turboquant_varn;
     if (plan.turboquant_varn) {
         setenv("SANDWICH_TURBOQUANT_VARN", "1", 1);
+    } else if (us.turboquant_varn || !plan.flash_attn) {
+        setenv("SANDWICH_TURBOQUANT_VARN", "0", 1);
     }
     params.turbo_mma               = plan.turbo_mma;
     if (!plan.turbo_mma) {
@@ -1569,6 +1599,8 @@ void sandwich_auto_dispatch(common_params & params) {
     params.asym_prefetch           = plan.asym_prefetch;
     if (plan.asym_prefetch) {
         setenv("SANDWICH_ASYM_PREFETCH", "1", 1);
+    } else if (us.asym_prefetch) {
+        setenv("SANDWICH_ASYM_PREFETCH", "0", 1);
     }
     params.parallel_decoding       = plan.parallel_decoding;
     params.n_parallel              = plan.n_parallel;
