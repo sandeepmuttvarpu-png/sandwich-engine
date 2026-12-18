@@ -1,9 +1,13 @@
 #pragma once
 
+#include <charconv>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <optional>
 #include <string>
 #include <vector>
-#include <cstdint>
-#include <memory>
 
 namespace sandwich {
 namespace dispatch {
@@ -48,10 +52,25 @@ struct HostBudgetEvaluation {
     uint64_t page_cache_mb     = 0;
 };
 
+inline std::optional<uint64_t> parse_sandwich_lazy_reserve_mb() {
+    const char * s = std::getenv("SANDWICH_LAZY_RESERVE_MB");
+    if (s == nullptr || s[0] == '\0') {
+        return std::nullopt;
+    }
+    uint64_t val = 0;
+    const size_t len = std::strlen(s);
+    const auto res = std::from_chars(s, s + len, val);
+    if (res.ec != std::errc() || res.ptr != s + len) {
+        return std::nullopt;
+    }
+    return val;
+}
+
 // Mirror of runtime warm_pool_compute_budget(): scales reserve with sparse lazy lookup table size,
-// caps extra reserve at 8 GiB, floors viable pool at 2 GiB; NO-GO keys strictly on RESIDENT requirement
-// (OS reserve + viable pool + non-lazy/KV/recurrent host bytes vs MemAvailable), while a lazy table larger
-// than post-pool page cache emits a thrashing WARN (GO with reduced pool, never NO-GO).
+// caps extra reserve at 8 GiB (or SANDWICH_LAZY_RESERVE_MB override as a working-set target for
+// reclaimable clean page cache), keeps base 2 GiB OS reserve fixed, and floors viable pool at 2 GiB;
+// NO-GO keys strictly on RESIDENT requirement (OS reserve + viable pool + non-lazy/KV/recurrent host bytes
+// vs MemAvailable), while a lazy table larger than post-pool page cache emits a thrashing WARN.
 inline HostBudgetEvaluation evaluate_host_ram_budget(
         uint64_t configured_guard_mb,
         uint64_t mem_available_mb,
@@ -61,6 +80,11 @@ inline HostBudgetEvaluation evaluate_host_ram_budget(
     HostBudgetEvaluation out;
     const uint64_t floor_mb = std::min<uint64_t>(configured_guard_mb, min_viable_mb);
     out.extra_reserve_mb = std::min<uint64_t>(lazy_table_mb / 2ULL, HOST_RAM_MAX_LAZY_EXTRA_RESERVE_MB);
+    if (lazy_table_mb > 0) {
+        if (const auto ovr_mb = parse_sandwich_lazy_reserve_mb()) {
+            out.extra_reserve_mb = *ovr_mb;
+        }
+    }
     out.total_reserve_mb = HOST_RAM_RESERVE_MB + out.extra_reserve_mb;
 
     const uint64_t min_needed_mb = HOST_RAM_RESERVE_MB + floor_mb + resident_extra_mb;

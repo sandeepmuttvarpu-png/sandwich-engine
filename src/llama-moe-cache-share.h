@@ -7,9 +7,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <algorithm>
+#include <charconv>
 #include <climits>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
+#include <optional>
 #include <stdexcept>
 
 #ifndef GGML_ASSERT
@@ -609,10 +613,25 @@ inline uint64_t read_linux_mem_available_bytes() {
     return 0;
 }
 
+inline std::optional<uint64_t> parse_sandwich_lazy_reserve_mb() {
+    const char * s = std::getenv("SANDWICH_LAZY_RESERVE_MB");
+    if (s == nullptr || s[0] == '\0') {
+        return std::nullopt;
+    }
+    uint64_t val = 0;
+    const size_t len = std::strlen(s);
+    const auto res = std::from_chars(s, s + len, val);
+    if (res.ec != std::errc() || res.ptr != s + len) {
+        return std::nullopt;
+    }
+    return val;
+}
+
 // Compute effective Tier-2 warm-pool budget and host feasibility while scaling
 // OS page-cache headroom for demand-paged sparse lazy lookup tables (e.g. Engram/PLE):
 //   - extra reserve scales at 50% of lazy_table_bytes, capped at WARM_POOL_MAX_LAZY_EXTRA_RESERVE_BYTES (8 GiB)
-//     as a working-set proxy (never blocks feasibility)
+//     as a working-set target for reclaimable clean page cache (or overridden by SANDWICH_LAZY_RESERVE_MB);
+//     never blocks feasibility, and the 2 GiB base OS reserve stays fixed
 //   - NO-GO keys strictly on RESIDENT requirement (base OS reserve + viable pool floor + non-lazy/KV/recurrent state
 //     via resident_extra_bytes) vs MemAvailable
 //   - thrashing_warning = true (GO with WARN) when lazy_table_bytes exceeds remaining post-pool page cache headroom
@@ -628,6 +647,14 @@ inline warm_pool_budget warm_pool_compute_budget(
         ? SIZE_MAX
         : (size_t) (lazy_table_bytes / 2ULL);
     out.lazy_extra_reserve = std::min<size_t>(raw_extra, WARM_POOL_MAX_LAZY_EXTRA_RESERVE_BYTES);
+    if (lazy_table_bytes > 0) {
+        if (const auto ovr_mb = parse_sandwich_lazy_reserve_mb()) {
+            const uint64_t max_mib = (uint64_t) (SIZE_MAX / (1024ULL * 1024ULL));
+            out.lazy_extra_reserve = (*ovr_mb > max_mib)
+                ? SIZE_MAX
+                : (size_t) (*ovr_mb * 1024ULL * 1024ULL);
+        }
+    }
     out.total_reserve      = WARM_POOL_HOST_RESERVE_BYTES + out.lazy_extra_reserve;
 
     const uint64_t min_needed = (uint64_t) WARM_POOL_HOST_RESERVE_BYTES + (uint64_t) floor_pool + resident_extra_bytes;
