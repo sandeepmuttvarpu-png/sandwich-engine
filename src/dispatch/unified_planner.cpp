@@ -566,10 +566,11 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
 
     plan.n_ctx_eval = (req.n_ctx > 0) ? req.n_ctx : 4096;
 
+    const uint32_t plan_n_rs_seq = req.native_mtp ? 3u : 0u;
     const ResolvedKvPolicy kv_policy = resolve_auto_kv_policy(desc, req, plan.n_ctx_eval);
     const uint64_t kv_planned_bytes = desc.kv_budget_bytes(
         static_cast<uint32_t>(plan.n_ctx_eval), kv_policy.ggml_k, kv_policy.ggml_v,
-        512, 1, 0, false, true, false, true);
+        512, 1, plan_n_rs_seq, false, true, false, true);
     const int64_t kv_planned_mb = bytes_to_mib_ceil(kv_planned_bytes);
     plan.kv_guard_reason = kv_policy.guard_reason;
 
@@ -611,6 +612,9 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
     base_budget.driver_overhead_mb = (req.override_driver_overhead_mb >= 0)
         ? req.override_driver_overhead_mb
         : incremental_driver_overhead_mb(full_driver_overhead_mb, base_cuda_context_mb);
+    if (req.native_mtp) {
+        base_budget.extra_reserved_mb += NATIVE_MTP_RESERVED_VRAM_MB;
+    }
 
     auto assign_projection = [&](const DriverVramProjection & proj) {
         plan.projected_weights_vram_mb    = proj.weights_mb;
@@ -721,7 +725,8 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
             if (avail_ram_mb > 0 && plan.moe_warm_ram_mb > 0) {
                 const uint64_t host_kv_recr_mb = kv_policy.long_ctx_host_placement ? (uint64_t) kv_planned_mb : 0ULL;
                 const int64_t  non_expert_blk_mb = bytes_to_mib_ceil(desc.total_non_expert_layer_bytes(true));
-                const int64_t  avail_trunk_vram_mb = std::max<int64_t>(0, safe_vram_cap_mb - kv_planned_mb - compute_vmm_mb - base_budget.driver_overhead_mb);
+                const int64_t  avail_trunk_vram_mb = std::max<int64_t>(0,
+                    safe_vram_cap_mb - kv_planned_mb - compute_vmm_mb - base_budget.driver_overhead_mb - base_budget.extra_reserved_mb);
                 const uint64_t trunk_overflow_mb = (non_expert_blk_mb > avail_trunk_vram_mb)
                     ? (uint64_t) (non_expert_blk_mb - avail_trunk_vram_mb)
                     : 0ULL;
@@ -788,7 +793,7 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
                         selected_compute_mb = has_compute_override
                             ? compute_vmm_mb
                             : compute_model.compute_mb_ceil(selected_moe_ubatch);
-                        int64_t slab_mb = safe_vram_cap_mb - est_backbone_mb - kv_planned_mb - selected_compute_mb - base_budget.driver_overhead_mb;
+                        int64_t slab_mb = safe_vram_cap_mb - est_backbone_mb - kv_planned_mb - selected_compute_mb - base_budget.driver_overhead_mb - base_budget.extra_reserved_mb;
                         slab_mb = std::max<int64_t>(1024, std::min<int64_t>(slab_mb, 5600));
                         slab_mb = (slab_mb / 64) * 64;
                         plan.moe_cache_size = (size_t) slab_mb * 1024ULL * 1024ULL;
@@ -801,7 +806,7 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
                                 ? compute_vmm_mb
                                 : compute_model.compute_mb_ceil(cand_ub);
                             const int64_t raw_slab_mb =
-                                eff_ubatch_ceiling_mb - est_backbone_mb - kv_planned_mb - cand_compute_mb - base_budget.driver_overhead_mb;
+                                eff_ubatch_ceiling_mb - est_backbone_mb - kv_planned_mb - cand_compute_mb - base_budget.driver_overhead_mb - base_budget.extra_reserved_mb;
                             if (raw_slab_mb >= 1024) {
                                 const int64_t slab_mb = (std::min<int64_t>(raw_slab_mb, 5600) / 64) * 64;
                                 selected_moe_ubatch = cand_ub;
@@ -829,7 +834,7 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
                         const int64_t cand_compute_mb = has_compute_override
                             ? compute_vmm_mb
                             : compute_model.compute_mb_ceil(cand_ub);
-                        if (est_backbone_mb + fixed_slab_mb + kv_planned_mb + cand_compute_mb + base_budget.driver_overhead_mb <= eff_ubatch_ceiling_mb) {
+                        if (est_backbone_mb + fixed_slab_mb + kv_planned_mb + cand_compute_mb + base_budget.driver_overhead_mb + base_budget.extra_reserved_mb <= eff_ubatch_ceiling_mb) {
                             selected_moe_ubatch = cand_ub;
                             selected_compute_mb = cand_compute_mb;
                             break;
@@ -880,7 +885,7 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
             tier_proj.compute_load_mb    = base_budget.compute_load_mb;
             tier_proj.compute_vmm_mb     = selected_compute_mb;
             tier_proj.driver_overhead_mb = base_budget.driver_overhead_mb;
-            tier_proj.total_driver_mb    = tier_proj.weights_mb + tier_proj.device_kv_mb + selected_compute_mb + base_budget.driver_overhead_mb;
+            tier_proj.total_driver_mb    = tier_proj.weights_mb + tier_proj.device_kv_mb + selected_compute_mb + base_budget.driver_overhead_mb + base_budget.extra_reserved_mb;
             assign_projection(tier_proj);
 
             plan.moe_2q          = true;
@@ -1027,7 +1032,8 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
             for (const int32_t cand_ub : { 512, 256, 128, 64 }) {
                 const int64_t cand_proj =
                     plan.projected_weights_vram_mb + plan.projected_device_kv_vram_mb +
-                    dense_compute.compute_mb_ceil(cand_ub) + plan.projected_driver_overhead_mb;
+                    dense_compute.compute_mb_ceil(cand_ub) + plan.projected_driver_overhead_mb +
+                    base_budget.extra_reserved_mb;
                 if (safe_vram_cap_mb <= 0 || cand_proj <= eff_ceiling) {
                     chosen_ub = cand_ub;
                     break;

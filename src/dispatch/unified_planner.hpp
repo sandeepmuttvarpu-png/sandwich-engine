@@ -71,6 +71,12 @@ struct AnalyticComputeVramModel {
 // (e.g. flint) plus ~10-20 MiB CUDA VMM/driver alignment rounding under safe_vram_cap_mb.
 constexpr int64_t ANALYTIC_UBATCH_SAFETY_MARGIN_MB = 64;
 
+// Analytical GPU reserve for native built-in MTP (--native-mtp / --spec-type draft-mtp):
+// ctx_dft shares the target model (no duplicate llama_moe_cache), but still keeps
+// ~64 MiB h_nextn staging + ~229 MiB ctx_dft CUDA compute + ~10 MiB NextN KV/indexer +
+// NextN graph/alignment headroom resident alongside target buffers (5 x 64-MiB quanta).
+constexpr int64_t NATIVE_MTP_RESERVED_VRAM_MB = 320;
+
 // Derive linear CUDA compute buffer model compute_mb(ub) = base + slope * ub from descriptor
 // dimensions, calibrated on Flash Next (H=2560, active_ffn=6400 -> base=450.09, slope=0.2453125).
 AnalyticComputeVramModel estimate_analytic_compute_vram(const ModelCapabilityDescriptor & desc) noexcept;
