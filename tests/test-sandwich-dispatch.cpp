@@ -4481,18 +4481,25 @@ static void test_explicit_diagnostic_knobs_and_override_warnings() {
         std::string mpath = moe_path.string();
         char a0[] = "test", a1[] = "--sandwich-auto", a2[] = "-m",
              a3[] = "-ngl", a4[] = "12",
-             a5[] = "--no-moe-2q",
-             a6[] = "--draft-max", a7[] = "3";
-        char * argv_w[] = { a0, a1, a2, const_cast<char *>(mpath.c_str()), a3, a4, a5, a6, a7 };
-        SANDWICH_TEST_CHECK(common_params_parse(9, argv_w, params_warn, LLAMA_EXAMPLE_CLI));
+             a5[] = "--no-moe-3tier";
+        char * argv_w[] = { a0, a1, a2, const_cast<char *>(mpath.c_str()), a3, a4, a5 };
+        SANDWICH_TEST_CHECK(common_params_parse(7, argv_w, params_warn, LLAMA_EXAMPLE_CLI));
         sandwich_auto_dispatch(params_warn);
+
+        common_params params_slots;
+        char s0[] = "test", s1[] = "--sandwich-auto", s2[] = "-m",
+             s3[] = "--moe-cache-slots", s4[] = "4";
+        char * argv_s[] = { s0, s1, s2, const_cast<char *>(mpath.c_str()), s3, s4 };
+        SANDWICH_TEST_CHECK(common_params_parse(6, argv_s, params_slots, LLAMA_EXAMPLE_CLI));
+        sandwich_auto_dispatch(params_slots);
         common_log_flush(common_log_main());
         common_log_set_file(common_log_main(), nullptr);
 
         std::ifstream ifs(log_path);
         std::string log_text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
         SANDWICH_TEST_CHECK(log_text.find("auto overrode -ngl (user 12 -> auto 99)") != std::string::npos);
-        SANDWICH_TEST_CHECK(log_text.find("auto overrode --moe-2q (user disabled -> auto enabled)") != std::string::npos);
+        SANDWICH_TEST_CHECK(log_text.find("auto overrode --moe-3tier (user disabled -> auto enabled)") != std::string::npos);
+        SANDWICH_TEST_CHECK(log_text.find("auto overrode --moe-cache-slots (user 4 -> auto 0)") != std::string::npos);
 
         const fs::path clean_log_path = tmp_dir / "clean_auto.log";
         common_log_set_file(common_log_main(), clean_log_path.c_str());
@@ -4509,7 +4516,145 @@ static void test_explicit_diagnostic_knobs_and_override_warnings() {
         SANDWICH_TEST_CHECK(clean_text.find("auto overrode ") == std::string::npos);
     }
 
-    printf("  [PASS] explicit diagnostic knobs (-nofanq, -ctk/-ctv, -fa off, -t, -ot) + budget couplings + override warnings\n");
+    // 7. A/B diagnostic toggles & CPU controls are explicit-wins (one fixture each)
+    {
+        std::string mpath = moe_path.string();
+
+        // 7a. Baseline unset enables all 5 MoE/KV toggles automatically
+        sandwich::dispatch::DispatchRequest req_def;
+        req_def.model.path = mpath;
+        req_def.n_ctx = 32768;
+        req_def.moe_3tier = true;
+        req_def.explicit_non_model_spec = true;
+        req_def.override_total_vram_mb = 7767;
+        req_def.override_free_vram_mb  = 7674;
+        req_def.override_avail_ram_mb  = 18000;
+        const auto pl_def = sandwich::dispatch::plan_auto_dispatch(req_def);
+        SANDWICH_TEST_CHECK(pl_def.moe_2q);
+        SANDWICH_TEST_CHECK(pl_def.turboquant_varn);
+        SANDWICH_TEST_CHECK(pl_def.sched_async_cpu);
+        SANDWICH_TEST_CHECK(pl_def.asym_prefetch);
+        SANDWICH_TEST_CHECK(pl_def.kva_prefill);
+
+        // 7b. --no-moe-2q survives --sandwich-auto
+        {
+            auto r = req_def; r.moe_2q = false; r.moe_2q_user_set = true;
+            SANDWICH_TEST_CHECK(!sandwich::dispatch::plan_auto_dispatch(r).moe_2q);
+
+            common_params p;
+            char a0[] = "test", a1[] = "--sandwich-auto", a2[] = "-m", a3[] = "--no-moe-2q";
+            char * argv[] = { a0, a1, a2, const_cast<char *>(mpath.c_str()), a3 };
+            SANDWICH_TEST_CHECK(common_params_parse(5, argv, p, LLAMA_EXAMPLE_CLI));
+            sandwich_auto_dispatch(p);
+            SANDWICH_TEST_CHECK(!p.moe_2q);
+        }
+
+        // 7c. --no-turbo-varn survives --sandwich-auto
+        {
+            auto r = req_def; r.turboquant_varn = false; r.turboquant_varn_user_set = true;
+            SANDWICH_TEST_CHECK(!sandwich::dispatch::plan_auto_dispatch(r).turboquant_varn);
+
+            common_params p;
+            char a0[] = "test", a1[] = "--sandwich-auto", a2[] = "-m", a3[] = "--no-turbo-varn";
+            char * argv[] = { a0, a1, a2, const_cast<char *>(mpath.c_str()), a3 };
+            SANDWICH_TEST_CHECK(common_params_parse(5, argv, p, LLAMA_EXAMPLE_CLI));
+            sandwich_auto_dispatch(p);
+            SANDWICH_TEST_CHECK(!p.turboquant_varn);
+        }
+
+        // 7d. --no-sched-async-cpu survives --sandwich-auto
+        {
+            auto r = req_def; r.sched_async_cpu = false; r.sched_async_cpu_user_set = true;
+            SANDWICH_TEST_CHECK(!sandwich::dispatch::plan_auto_dispatch(r).sched_async_cpu);
+
+            common_params p;
+            char a0[] = "test", a1[] = "--sandwich-auto", a2[] = "-m", a3[] = "--no-sched-async-cpu";
+            char * argv[] = { a0, a1, a2, const_cast<char *>(mpath.c_str()), a3 };
+            SANDWICH_TEST_CHECK(common_params_parse(5, argv, p, LLAMA_EXAMPLE_CLI));
+            sandwich_auto_dispatch(p);
+            SANDWICH_TEST_CHECK(!p.sched_async_cpu);
+        }
+
+        // 7e. --no-asym-prefetch survives --sandwich-auto
+        {
+            auto r = req_def; r.asym_prefetch = false; r.asym_prefetch_user_set = true;
+            SANDWICH_TEST_CHECK(!sandwich::dispatch::plan_auto_dispatch(r).asym_prefetch);
+
+            common_params p;
+            char a0[] = "test", a1[] = "--sandwich-auto", a2[] = "-m", a3[] = "--no-asym-prefetch";
+            char * argv[] = { a0, a1, a2, const_cast<char *>(mpath.c_str()), a3 };
+            SANDWICH_TEST_CHECK(common_params_parse(5, argv, p, LLAMA_EXAMPLE_CLI));
+            sandwich_auto_dispatch(p);
+            SANDWICH_TEST_CHECK(!p.asym_prefetch);
+        }
+
+        // 7f. --no-kva-prefill survives --sandwich-auto (even at -c 32768)
+        {
+            auto r = req_def; r.kva_prefill = false; r.kva_prefill_user_set = true;
+            SANDWICH_TEST_CHECK(!sandwich::dispatch::plan_auto_dispatch(r).kva_prefill);
+
+            common_params p;
+            char a0[] = "test", a1[] = "--sandwich-auto", a2[] = "-m", a3[] = "-c", a4[] = "32768", a5[] = "--no-kva-prefill";
+            char * argv[] = { a0, a1, a2, const_cast<char *>(mpath.c_str()), a3, a4, a5 };
+            SANDWICH_TEST_CHECK(common_params_parse(7, argv, p, LLAMA_EXAMPLE_CLI));
+            sandwich_auto_dispatch(p);
+            SANDWICH_TEST_CHECK(!p.kva_prefill);
+        }
+
+        // 7g. -tb 4 and -tb 12 survive --sandwich-auto without overriding batch thread count
+        for (const int req_tb : { 4, 12 }) {
+            common_params p;
+            std::string dpath = dense_path.string();
+            std::string tbstr = std::to_string(req_tb);
+            char a0[] = "test", a1[] = "--sandwich-auto", a2[] = "-m", a3[] = "-tb";
+            char * argv[] = { a0, a1, a2, const_cast<char *>(dpath.c_str()), a3, const_cast<char *>(tbstr.c_str()) };
+            SANDWICH_TEST_CHECK(common_params_parse(6, argv, p, LLAMA_EXAMPLE_CLI));
+            sandwich_auto_dispatch(p);
+            SANDWICH_TEST_CHECK(p.cpuparams_batch.n_threads == req_tb);
+            if (req_tb == 12) {
+                std::vector<int> pcores;
+                sandwich::dispatch::detect_pcore_ids(pcores);
+                if (!pcores.empty() && pcores.size() < 12) {
+                    SANDWICH_TEST_CHECK(!p.cpuparams_batch.mask_valid);
+                }
+            }
+        }
+
+        // 7h. -C 0x5, -Cr 1-3, and --cpu-strict 0 survive --sandwich-auto
+        {
+            common_params p_mask;
+            std::string dpath = dense_path.string();
+            char a0[] = "test", a1[] = "--sandwich-auto", a2[] = "-m", a3[] = "-C", a4[] = "0x5";
+            char * argv[] = { a0, a1, a2, const_cast<char *>(dpath.c_str()), a3, a4 };
+            SANDWICH_TEST_CHECK(common_params_parse(6, argv, p_mask, LLAMA_EXAMPLE_CLI));
+            sandwich_auto_dispatch(p_mask);
+            SANDWICH_TEST_CHECK(p_mask.cpuparams.mask_valid);
+            SANDWICH_TEST_CHECK(p_mask.cpuparams.cpumask[0] && !p_mask.cpuparams.cpumask[1] && p_mask.cpuparams.cpumask[2] && !p_mask.cpuparams.cpumask[4]);
+            SANDWICH_TEST_CHECK(!p_mask.cpuparams.strict_cpu);
+        }
+        {
+            common_params p_range;
+            std::string dpath = dense_path.string();
+            char a0[] = "test", a1[] = "--sandwich-auto", a2[] = "-m", a3[] = "-Cr", a4[] = "1-3";
+            char * argv[] = { a0, a1, a2, const_cast<char *>(dpath.c_str()), a3, a4 };
+            SANDWICH_TEST_CHECK(common_params_parse(6, argv, p_range, LLAMA_EXAMPLE_CLI));
+            sandwich_auto_dispatch(p_range);
+            SANDWICH_TEST_CHECK(p_range.cpuparams.mask_valid);
+            SANDWICH_TEST_CHECK(!p_range.cpuparams.cpumask[0] && p_range.cpuparams.cpumask[1] && p_range.cpuparams.cpumask[2] && p_range.cpuparams.cpumask[3] && !p_range.cpuparams.cpumask[4]);
+        }
+        {
+            common_params p_strict;
+            std::string dpath = dense_path.string();
+            char a0[] = "test", a1[] = "--sandwich-auto", a2[] = "-m", a3[] = "--cpu-strict", a4[] = "0";
+            char * argv[] = { a0, a1, a2, const_cast<char *>(dpath.c_str()), a3, a4 };
+            SANDWICH_TEST_CHECK(common_params_parse(6, argv, p_strict, LLAMA_EXAMPLE_CLI));
+            sandwich_auto_dispatch(p_strict);
+            SANDWICH_TEST_CHECK(!p_strict.cpuparams.strict_cpu);
+            SANDWICH_TEST_CHECK(!p_strict.cpuparams_batch.strict_cpu);
+        }
+    }
+
+    printf("  [PASS] explicit diagnostic knobs (-nofanq, -ctk/-ctv, -fa off, -t/-tb, -C/-Cr/--cpu-strict, -ot, A/B --no-* toggles) + budget couplings + override warnings\n");
     fs::remove_all(tmp_dir, ec);
 }
 
