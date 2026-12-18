@@ -1527,6 +1527,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("number of CPU threads to use during generation (default: %d)", params.cpuparams.n_threads),
         [](common_params & params, int value) {
             params.cpuparams.n_threads = value;
+            params.cpuparams.n_threads_user_set = true;
             if (params.cpuparams.n_threads <= 0) {
                 params.cpuparams.n_threads = std::thread::hardware_concurrency();
             }
@@ -1537,6 +1538,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "number of threads to use during batch and prompt processing (default: same as --threads)",
         [](common_params & params, int value) {
             params.cpuparams_batch.n_threads = value;
+            params.cpuparams_batch.n_threads_user_set = true;
             if (params.cpuparams_batch.n_threads <= 0) {
                 params.cpuparams_batch.n_threads = std::thread::hardware_concurrency();
             }
@@ -1567,6 +1569,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("use strict CPU placement (default: %u)\n", (unsigned) params.cpuparams.strict_cpu),
         [](common_params & params, const std::string & value) {
             params.cpuparams.strict_cpu = std::stoul(value);
+            params.cpuparams.strict_cpu_user_set = true;
         }
     ));
     add_opt(common_arg(
@@ -1715,6 +1718,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("physical maximum batch size (default: %d)", params.n_ubatch),
         [](common_params & params, int value) {
             params.n_ubatch = value;
+            params.sandwich_user_set.n_ubatch = true;
         }
     ).set_env("LLAMA_ARG_UBATCH"));
     add_opt(common_arg(
@@ -1803,10 +1807,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                        [](common_params & params, const std::string & value) {
                            if (is_truthy(value)) {
                                params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+                               params.flash_attn_user_set = true;
                            } else if (is_falsey(value)) {
                                params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+                               params.flash_attn_user_set = true;
                            } else if (is_autoy(value)) {
                                params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+                               params.flash_attn_user_set = false;
                            } else {
                                throw std::runtime_error(
                                    string_format("error: unknown value for --flash-attn: '%s'\n", value.c_str()));
@@ -2462,6 +2469,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("whether to enable KV cache offloading (default: %s)", params.no_kv_offload ? "disabled" : "enabled"),
         [](common_params & params, bool value) {
             params.no_kv_offload = !value;
+            params.sandwich_user_set.no_kv_offload = true;
         }
     ).set_env("LLAMA_ARG_KV_OFFLOAD"));
     add_opt(common_arg(
@@ -2470,6 +2478,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("whether to enable weight repacking (default: %s). CAUTION: -rtr must NOT be used for k-quants in hybrid mode!", params.no_extra_bufts ? "disabled" : "enabled"),
         [](common_params & params, bool value) {
             params.no_extra_bufts = !value;
+            params.sandwich_user_set.no_extra_bufts = true;
         }
     ).set_env("LLAMA_ARG_REPACK"));
     add_opt(common_arg(
@@ -2490,6 +2499,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         ),
         [](common_params & params, const std::string & value) {
             params.cache_type_k = kv_cache_type_from_str(value);
+            params.cache_type_k_user_set = true;
         }
     ).set_env("LLAMA_ARG_CACHE_TYPE_K"));
     add_opt(common_arg(
@@ -2503,6 +2513,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         ),
         [](common_params & params, const std::string & value) {
             params.cache_type_v = kv_cache_type_from_str(value);
+            params.cache_type_v_user_set = true;
         }
     ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
     add_opt(common_arg(
@@ -2511,6 +2522,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, const std::string & value) {
             params.cache_type_k = kv_cache_type_from_str(value);
             params.cache_type_v = kv_cache_type_from_str(value);
+            params.cache_type_k_user_set = true;
+            params.cache_type_v_user_set = true;
         }
     ).set_env("LLAMA_ARG_KV_TYPE"));
     add_opt(common_arg(
@@ -2602,6 +2615,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                     throw std::invalid_argument("error: invalid value for n_parallel\n");
                 }
                 params.n_parallel = value;
+                params.sandwich_user_set.n_parallel = true;
             }
         ).set_env("LLAMA_ARG_N_PARALLEL").set_examples({LLAMA_EXAMPLE_SERVER}));
     } else {
@@ -2610,6 +2624,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             string_format("number of parallel sequences to decode (default: %d)", params.n_parallel),
             [](common_params & params, int value) {
                 params.n_parallel = value;
+                params.sandwich_user_set.n_parallel = true;
             }
         ).set_env("LLAMA_ARG_N_PARALLEL"));
     }
@@ -2626,6 +2641,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("whether to enable continuous batching (a.k.a dynamic batching) (default: %s)", params.cont_batching ? "enabled" : "disabled"),
         [](common_params & params, bool value) {
             params.cont_batching = value;
+            params.sandwich_user_set.cont_batching = true;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CONT_BATCHING"));
     add_opt(common_arg(
@@ -2808,6 +2824,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"-ot", "--override-tensor"}, "<tensor name pattern>=<buffer type>,...",
         "override tensor buffer type", [](common_params & params, const std::string & value) {
             parse_tensor_buffer_overrides(value, params.tensor_buft_overrides);
+            params.tensor_buft_overrides_user_set = true;
         }
     ).set_env("LLAMA_ARG_OVERRIDE_TENSOR"));
     add_opt(common_arg(
@@ -2815,6 +2832,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "keep all Mixture of Experts (MoE) weights in the CPU",
         [](common_params & params) {
             params.tensor_buft_overrides.push_back(llm_ffn_exps_cpu_override());
+            params.tensor_buft_overrides_user_set = true;
         }
     ).set_env("LLAMA_ARG_CPU_MOE"));
     add_opt(common_arg(
@@ -2825,6 +2843,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("invalid value");
             }
             llm_add_n_cpu_ffn_overrides(value, LLM_FFN_EXPS_REGEX, params.tensor_buft_overrides);
+            params.tensor_buft_overrides_user_set = true;
         }
     ).set_env("LLAMA_ARG_N_CPU_MOE"));
     add_opt(common_arg(
@@ -2835,6 +2854,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("invalid value");
             }
             params.moe_cache_size = (size_t) value*1024*1024;
+            params.sandwich_user_set.moe_cache_size = true;
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
     add_opt(common_arg(
@@ -2863,6 +2883,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("invalid value");
             }
             params.moe_cache_slots = value;
+            params.sandwich_user_set.moe_cache_slots = true;
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_SLOTS"));
     add_opt(common_arg(
@@ -2871,6 +2892,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, const std::string & value) {
             uint64_t bytes = parse_byte_size_string(value);
             params.moe_cache_size = (size_t)bytes;
+            params.sandwich_user_set.moe_cache_size = true;
         }
     ).set_env("LLAMA_ARG_VRAM_SLAB"));
     add_opt(common_arg(
@@ -2878,6 +2900,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "enable Phase 12 3-tier hierarchical MoE memory engine (HOT VRAM -> WARM DDR5 THP -> COLD NVMe io_uring DMA) (default: enabled)",
         [](common_params & params) {
             params.moe_3tier = true;
+            params.sandwich_user_set.moe_3tier = true;
         }
     ).set_env("LLAMA_ARG_MOE_3TIER"));
     add_opt(common_arg(
@@ -2885,6 +2908,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "disable Phase 12 3-tier hierarchical MoE memory engine",
         [](common_params & params) {
             params.moe_3tier = false;
+            params.sandwich_user_set.moe_3tier = true;
         }
     ));
     add_opt(common_arg(
@@ -2893,6 +2917,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, const std::string & value) {
             setenv("SANDWICH_MOE_TIERS", value.c_str(), 1);
             params.moe_3tier = true;
+            params.sandwich_user_set.moe_3tier = true;
         }
     ).set_env("LLAMA_ARG_MOE_TIERS"));
     add_opt(common_arg(
@@ -2915,6 +2940,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "enable Phase 12 2Q & Ghost-Cache replacement policy (A1in probation + Am frequent + A1out ghost) (default: enabled)",
         [](common_params & params) {
             params.moe_2q = true;
+            params.sandwich_user_set.moe_2q = true;
         }
     ).set_env("LLAMA_ARG_MOE_2Q"));
     add_opt(common_arg(
@@ -2922,6 +2948,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "disable Phase 12 2Q & Ghost-Cache replacement policy (revert to naive single-queue LRU)",
         [](common_params & params) {
             params.moe_2q = false;
+            params.sandwich_user_set.moe_2q = true;
         }
     ));
     add_opt(common_arg(
@@ -2960,6 +2987,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("invalid value");
             }
             llm_add_n_cpu_ffn_overrides(value, LLM_FFN_DENSE_REGEX, params.tensor_buft_overrides);
+            params.tensor_buft_overrides_user_set = true;
         }
     ).set_env("LLAMA_ARG_N_CPU_FFN"));
     add_opt(common_arg(
@@ -2989,6 +3017,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             } else {
                 params.n_gpu_layers = std::stoi(value);
             }
+            params.sandwich_user_set.n_gpu_layers = true;
             if (!llama_supports_gpu_offload()) {
                 fprintf(stderr, "warning: no usable GPU found, --gpu-layers option will be ignored\n");
                 fprintf(stderr, "warning: one possible reason is that llama.cpp was compiled without GPU support\n");
@@ -3150,6 +3179,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("whether to run CPU graph splits on a worker thread so independent GPU splits overlap them (default: %s)", params.sched_async_cpu ? "true" : "false"),
         [](common_params & params, bool value) {
             params.sched_async_cpu = value;
+            params.sandwich_user_set.sched_async_cpu = true;
         }
     ));
     add_opt(common_arg(
@@ -4349,6 +4379,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         ),
         [](common_params & params, const std::string & value) {
             params.speculative.draft.cache_type_k = kv_cache_type_from_str(value);
+            params.sandwich_user_set.drafter_cache_type_k = true;
         }
     ).set_env("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K"));
     add_opt(common_arg(
@@ -4362,6 +4393,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         ),
         [](common_params & params, const std::string & value) {
             params.speculative.draft.cache_type_v = kv_cache_type_from_str(value);
+            params.sandwich_user_set.drafter_cache_type_v = true;
         }
     ).set_env("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V"));
     add_opt(common_arg(
@@ -4396,6 +4428,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("invalid value");
             }
             params.speculative.draft.n_max = value;
+            params.sandwich_user_set.drafter_n_max = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
     add_opt(common_arg(
@@ -4412,6 +4445,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "enable EAGLE3 / P-EAGLE speculative tree decoding (amortizes target forward pass across candidate tree)",
         [](common_params & params) {
             params.spec_tree = true;
+            params.sandwich_user_set.spec_tree = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TREE"));
     add_opt(common_arg(
@@ -4419,6 +4453,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "disable speculative tree decoding (use linear drafting)",
         [](common_params & params) {
             params.spec_tree = false;
+            params.sandwich_user_set.spec_tree = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
@@ -4429,6 +4464,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("spec-tree-depth must be between 1 and 8 inclusive");
             }
             params.spec_tree_depth = value;
+            params.sandwich_user_set.spec_tree_depth = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TREE_DEPTH"));
     add_opt(common_arg(
@@ -4439,6 +4475,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("spec-tree-width must be between 1 and 8 inclusive");
             }
             params.spec_tree_width = value;
+            params.sandwich_user_set.spec_tree_width = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TREE_WIDTH"));
     add_opt(common_arg(
@@ -4453,6 +4490,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "align CPU tensor allocations to 2MB Transparent HugePages boundaries (default: true)",
         [](common_params & params) {
             params.thp_align = true;
+            params.sandwich_user_set.thp_align = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_THP_ALIGN"));
     add_opt(common_arg(
@@ -4460,6 +4498,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "disable 2MB THP alignment for CPU tensor allocations",
         [](common_params & params) {
             params.thp_align = false;
+            params.sandwich_user_set.thp_align = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
@@ -4474,6 +4513,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "enable pipelined double-buffered speculative execution (pre-drafts tree K+1 while verifying K)",
         [](common_params & params) {
             params.spec_pipe = true;
+            params.sandwich_user_set.spec_pipe = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_PIPE"));
     add_opt(common_arg(
@@ -4481,6 +4521,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "disable pipelined double-buffered speculative execution",
         [](common_params & params) {
             params.spec_pipe = false;
+            params.sandwich_user_set.spec_pipe = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
@@ -4496,6 +4537,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params) {
             params.split_kv = true;
             params.no_kv_offload = false;
+            params.sandwich_user_set.split_kv = true;
         }
     ).set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPLIT_KV"));
     add_opt(common_arg(
@@ -4503,6 +4545,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "disable pure VRAM KV cache on CPU target models",
         [](common_params & params) {
             params.split_kv = false;
+            params.sandwich_user_set.split_kv = true;
         }
     ).set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
@@ -4555,6 +4598,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "read quantized K/V cache directly in shared memory without intermediate F16 copy (zero workspace, saves 1.25GB VRAM)",
         [](common_params & params) {
             params.flash_attn_native_quants = true;
+            params.flash_attn_native_quants_user_set = true;
         }
     ).set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_FLASH_ATTN_NATIVE_QUANTS"));
     add_opt(common_arg(
@@ -4562,6 +4606,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "disable direct shared-memory quantized FlashAttention",
         [](common_params & params) {
             params.flash_attn_native_quants = false;
+            params.flash_attn_native_quants_user_set = true;
         }
     ).set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
@@ -4569,6 +4614,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "compute top-K logits on device to reduce PCIe transfer bandwidth (default: 0 = disabled)",
         [](common_params & params, int value) {
             params.logits_topk = value;
+            params.sandwich_user_set.logits_topk = true;
         }
     ).set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_LOGITS_TOPK"));
     add_opt(common_arg(
@@ -4576,6 +4622,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "enable fused TurboQuant MMA Tensor Core FlashAttention decode (turbo4/3/2, GQA-packed)",
         [](common_params & params) {
             params.turbo_mma = true;
+            params.sandwich_user_set.turbo_mma = true;
             setenv("GGML_TURBO_MMA_FUSED", "1", 1);
         }
     ).set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_TURBO_MMA"));
@@ -4584,6 +4631,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "disable fused TurboQuant MMA decode (falls back to vector kernel)",
         [](common_params & params) {
             params.turbo_mma = false;
+            params.sandwich_user_set.turbo_mma = true;
             setenv("GGML_TURBO_MMA_FUSED", "0", 1);
         }
     ).set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
@@ -4592,6 +4640,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "enable Turbo-KVarN Unified Hybrid (Closed-Form Dual-Axis Variance Normalization for TurboQuant KV cache)",
         [](common_params & params) {
             params.turboquant_varn = true;
+            params.sandwich_user_set.turboquant_varn = true;
             setenv("SANDWICH_TURBOQUANT_VARN", "1", 1);
         }
     ).set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_TURBOQUANT_VARN"));
@@ -4600,6 +4649,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "disable Turbo-KVarN dual-axis variance normalization",
         [](common_params & params) {
             params.turboquant_varn = false;
+            params.sandwich_user_set.turboquant_varn = true;
             setenv("SANDWICH_TURBOQUANT_VARN", "0", 1);
         }
     ).set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
@@ -4683,6 +4733,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params) {
             params.chunked_prefill = true;
             params.n_ubatch = 512;
+            params.sandwich_user_set.chunked_prefill = true;
+            params.sandwich_user_set.n_ubatch = true;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_CHUNKED_PREFILL"));
     add_opt(common_arg(
@@ -4690,6 +4742,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "disable chunked context prefill",
         [](common_params & params) {
             params.chunked_prefill = false;
+            params.sandwich_user_set.chunked_prefill = true;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
@@ -4697,6 +4750,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "enable Phase 14 Latent FlashMLA Direct Tensor Core MMA (fuses MLA uncompressed projection directly into MMA inner loop)",
         [](common_params & params) {
             params.latent_mla = true;
+            params.sandwich_user_set.latent_mla = true;
             setenv("GGML_CUDA_LATENT_MLA", "1", 1);
         }
     ).set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_LATENT_MLA"));
@@ -4705,6 +4759,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "disable direct Latent FlashMLA Tensor Core MMA",
         [](common_params & params) {
             params.latent_mla = false;
+            params.sandwich_user_set.latent_mla = true;
             setenv("GGML_CUDA_LATENT_MLA", "0", 1);
         }
     ).set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
@@ -4732,6 +4787,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "enable Technique #56 KVA Late-Layer Recurrence Prefill (skips late MoE compute on cold long prompts)",
         [](common_params & params) {
             params.kva_prefill = true;
+            params.sandwich_user_set.kva_prefill = true;
             setenv("SANDWICH_KVA_PREFILL", "1", 1);
         }
     ).set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_KVA_PREFILL"));
@@ -4740,6 +4796,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "disable KVA Late-Layer Recurrence Prefill",
         [](common_params & params) {
             params.kva_prefill = false;
+            params.sandwich_user_set.kva_prefill = true;
             setenv("SANDWICH_KVA_PREFILL", "0", 1);
         }
     ).set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
@@ -5035,6 +5092,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "enable Technique #74 Asymmetric Parallel Prefetch (pinned DMA for shared weights + async MoE lookahead)",
         [](common_params & params) {
             params.asym_prefetch = true;
+            params.sandwich_user_set.asym_prefetch = true;
             setenv("SANDWICH_ASYM_PREFETCH", "1", 1);
         }
     ).set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_ASYM_PREFETCH"));
@@ -5044,6 +5102,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "disable Asymmetric Parallel Prefetch",
         [](common_params & params) {
             params.asym_prefetch = false;
+            params.sandwich_user_set.asym_prefetch = true;
             setenv("SANDWICH_ASYM_PREFETCH", "0", 1);
         }
     ).set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
@@ -5063,6 +5122,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.prefill_chunk_size = value;
             params.chunked_prefill = true;
             params.n_ubatch = value;
+            params.sandwich_user_set.prefill_chunk_size = true;
+            params.sandwich_user_set.chunked_prefill = true;
+            params.sandwich_user_set.n_ubatch = true;
         }
     ).set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_PREFILL_CHUNK_SIZE"));
 
@@ -5244,6 +5306,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             } else {
                 params.speculative.draft.n_gpu_layers = std::stoi(value);
             }
+            params.sandwich_user_set.drafter_gpu_layers = true;
             if (!llama_supports_gpu_offload()) {
                 fprintf(stderr, "warning: no usable GPU found, --gpu-layers-draft option will be ignored\n");
                 fprintf(stderr, "warning: one possible reason is that llama.cpp was compiled without GPU support\n");
@@ -5267,6 +5330,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             const auto types_str = string_split<std::string>(value, ',');
             auto types = common_speculative_types_from_names(types_str);
             params.speculative.types.insert(params.speculative.types.end(), types.begin(), types.end());
+            params.sandwich_user_set.spec_types = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TYPE"));
     add_opt(common_arg(
@@ -5319,6 +5383,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("ngram size N must be between 1 and 1024 inclusive");
             }
             params.speculative.ngram_simple.size_n = value;
+            params.sandwich_user_set.ngram_simple = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
@@ -5329,6 +5394,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("ngram size M must be between 1 and 1024 inclusive");
             }
             params.speculative.ngram_simple.size_m = value;
+            params.sandwich_user_set.ngram_simple = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
@@ -5339,6 +5405,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("ngram min hits must be at least 1");
             }
             params.speculative.ngram_simple.min_hits = value;
+            params.sandwich_user_set.ngram_simple = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
 
@@ -5413,6 +5480,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "number of tokens to draft for speculative decoding (alias for --spec-draft-n-max)",
         [](common_params & params, int value) {
             params.speculative.draft.n_max = value;
+            params.sandwich_user_set.drafter_n_max = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_DRAFT_MAX"));
     add_opt(common_arg(

@@ -1379,10 +1379,57 @@ void sandwich_auto_dispatch(common_params & params) {
         return;
     }
 
+    const common_params::sandwich_user_flags us = params.sandwich_user_set;
+    const int      pre_threads         = params.cpuparams.n_threads;
+    const int      pre_threads_batch   = params.cpuparams_batch.n_threads;
+    const bool     pre_mask_valid      = params.cpuparams.mask_valid;
+    const bool     pre_strict_cpu      = params.cpuparams.strict_cpu;
+    const bool     pre_strict_cpu_uset = params.cpuparams.strict_cpu_user_set;
+    const bool     pre_n_threads_uset  = params.cpuparams.n_threads_user_set;
+    const bool     pre_tb_uset         = params.cpuparams_batch.n_threads_user_set;
+    const bool     pre_no_extra_bufts  = params.no_extra_bufts;
+    const int32_t  pre_ngl             = params.n_gpu_layers;
+    const bool     pre_split_kv        = params.split_kv;
+    const bool     pre_no_kv_offload   = params.no_kv_offload;
+    const ggml_type pre_ctk            = params.cache_type_k;
+    const ggml_type pre_ctv            = params.cache_type_v;
+    const auto     pre_fa              = params.flash_attn_type;
+    const bool     pre_fanq            = params.flash_attn_native_quants;
+    const bool     pre_varn            = params.turboquant_varn;
+    const bool     pre_turbo_mma       = params.turbo_mma;
+    const bool     pre_moe_3tier       = params.moe_3tier;
+    const bool     pre_moe_2q          = params.moe_2q;
+    const int32_t  pre_moe_slots       = params.moe_cache_slots;
+    const size_t   pre_moe_size        = params.moe_cache_size;
+    const int32_t  pre_warm_ram_mb     = params.moe_warm_ram_mb;
+    const int32_t  pre_cache_ram       = params.cache_ram_mib;
+    const bool     pre_chunked_prefill = params.chunked_prefill;
+    const int32_t  pre_n_ubatch        = params.n_ubatch;
+    const int32_t  pre_prefill_cs      = params.prefill_chunk_size;
+    const bool     pre_sched_async_cpu = params.sched_async_cpu;
+    const bool     pre_asym_prefetch   = params.asym_prefetch;
+    const int32_t  pre_n_parallel      = params.n_parallel;
+    const bool     pre_cont_batching   = params.cont_batching;
+    const bool     pre_thp_align       = params.thp_align;
+    const bool     pre_spec_pipe       = params.spec_pipe;
+    const int32_t  pre_logits_topk     = params.logits_topk;
+    const bool     pre_kva_prefill     = params.kva_prefill;
+    const bool     pre_latent_mla      = params.latent_mla;
+    const int32_t  pre_ngld            = params.speculative.draft.n_gpu_layers;
+    const int32_t  pre_d_nmax          = params.speculative.draft.n_max;
+    const ggml_type pre_ctkd           = params.speculative.draft.cache_type_k;
+    const ggml_type pre_ctvd           = params.speculative.draft.cache_type_v;
+    const bool     pre_spec_tree       = params.spec_tree;
+    const int32_t  pre_tree_depth      = params.spec_tree_depth;
+    const int32_t  pre_tree_width      = params.spec_tree_width;
+    const auto     pre_spec_types      = params.speculative.types;
+    const auto     pre_ngram_simple    = params.speculative.ngram_simple;
+
     sandwich::dispatch::DispatchRequest req;
     req.model                   = params.model;
     req.n_ctx                   = params.n_ctx;
     req.n_threads               = params.cpuparams.n_threads;
+    req.n_threads_user_set      = params.cpuparams.n_threads_user_set || (params.cpuparams.n_threads > 0);
     req.vram_guard              = params.vram_guard;
     req.sandwich_predict        = params.sandwich_predict;
     const bool explicit_draft_mtp = std::any_of(
@@ -1407,6 +1454,14 @@ void sandwich_auto_dispatch(common_params & params) {
     req.prefill_chunk_size      = params.prefill_chunk_size;
     req.n_parallel              = params.n_parallel;
     req.split_kv                = params.split_kv;
+    req.flash_attn_user_set     = params.flash_attn_user_set || (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_AUTO);
+    req.user_flash_attn         = (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED);
+    req.flash_attn_native_quants          = params.flash_attn_native_quants;
+    req.flash_attn_native_quants_user_set = params.flash_attn_native_quants_user_set;
+    req.kv_type_k_user_set      = params.cache_type_k_user_set || (params.cache_type_k != GGML_TYPE_F16);
+    req.kv_type_v_user_set      = params.cache_type_v_user_set || (params.cache_type_v != GGML_TYPE_F16);
+    req.user_kv_type_k          = ggml_type_name(params.cache_type_k);
+    req.user_kv_type_v          = ggml_type_name(params.cache_type_v);
     req.logits_topk             = params.logits_topk;
     req.asym_kv_squeeze         = params.asym_kv_squeeze;
     req.kv_is_turbo4_k          = (params.cache_type_k == GGML_TYPE_TURBO4_0);
@@ -1444,20 +1499,26 @@ void sandwich_auto_dispatch(common_params & params) {
         return;
     }
 
-    // Apply P-core thread affinity
-    if (!plan.p_core_ids.empty()) {
-        params.cpuparams.n_threads        = plan.threads;
-        params.cpuparams_batch.n_threads  = plan.threads;
-        params.cpuparams.strict_cpu       = true;
-        params.cpuparams_batch.strict_cpu = true;
-        params.cpuparams.mask_valid       = true;
-        params.cpuparams_batch.mask_valid = true;
-        std::fill(std::begin(params.cpuparams.cpumask), std::end(params.cpuparams.cpumask), false);
-        std::fill(std::begin(params.cpuparams_batch.cpumask), std::end(params.cpuparams_batch.cpumask), false);
-        for (int c : plan.p_core_ids) {
-            if (c >= 0 && c < GGML_MAX_N_THREADS) {
-                params.cpuparams.cpumask[c]       = true;
-                params.cpuparams_batch.cpumask[c] = true;
+    // Apply P-core thread affinity (respect explicit -t N; only pin to P-cores when N fits P-core count and user didn't pass a custom mask)
+    params.cpuparams.n_threads       = plan.threads;
+    params.cpuparams_batch.n_threads = plan.threads;
+    if (!plan.p_core_ids.empty() && !pre_mask_valid) {
+        if (!req.n_threads_user_set || plan.threads <= (int) plan.p_core_ids.size()) {
+            params.cpuparams.strict_cpu       = true;
+            params.cpuparams_batch.strict_cpu = true;
+            params.cpuparams.mask_valid       = true;
+            params.cpuparams_batch.mask_valid = true;
+            std::fill(std::begin(params.cpuparams.cpumask), std::end(params.cpuparams.cpumask), false);
+            std::fill(std::begin(params.cpuparams_batch.cpumask), std::end(params.cpuparams_batch.cpumask), false);
+            const size_t pin_limit = (req.n_threads_user_set && plan.threads > 0)
+                ? std::min<size_t>((size_t) plan.threads, plan.p_core_ids.size())
+                : plan.p_core_ids.size();
+            for (size_t i = 0; i < pin_limit; ++i) {
+                const int c = plan.p_core_ids[i];
+                if (c >= 0 && c < GGML_MAX_N_THREADS) {
+                    params.cpuparams.cpumask[c]       = true;
+                    params.cpuparams_batch.cpumask[c] = true;
+                }
             }
         }
     }
@@ -1533,10 +1594,39 @@ void sandwich_auto_dispatch(common_params & params) {
         }
     }
 
-    params.tensor_buft_overrides.clear();
-    if (plan.moe_cpu_override) {
-        params.tensor_buft_overrides.push_back({ LLM_FFN_EXPS_REGEX, ggml_backend_cpu_buffer_type() });
-        params.tensor_buft_overrides.push_back({ nullptr, nullptr });
+    // Preserve explicit --override-tensor / -cmoe / -ncmoe / -ncffn entries first (first match wins in loader)
+    {
+        std::vector<llama_model_tensor_buft_override> kept_overrides;
+        for (const auto & ov : params.tensor_buft_overrides) {
+            if (ov.pattern != nullptr && ov.buft != nullptr) {
+                kept_overrides.push_back(ov);
+            }
+        }
+        params.tensor_buft_overrides.clear();
+        if (!kept_overrides.empty()) {
+            params.tensor_buft_overrides = std::move(kept_overrides);
+        }
+        if (plan.moe_cpu_override) {
+            bool already_covers_all_exps = false;
+            for (const auto & ov : params.tensor_buft_overrides) {
+                if (ov.pattern != nullptr && std::strcmp(ov.pattern, LLM_FFN_EXPS_REGEX) == 0) {
+                    already_covers_all_exps = true;
+                    break;
+                }
+            }
+            if (!already_covers_all_exps) {
+                params.tensor_buft_overrides.push_back({ LLM_FFN_EXPS_REGEX, ggml_backend_cpu_buffer_type() });
+            }
+        }
+        if (!params.tensor_buft_overrides.empty()) {
+            const size_t ntbo = llama_max_tensor_buft_overrides();
+            while (params.tensor_buft_overrides.size() < ntbo) {
+                params.tensor_buft_overrides.push_back({ nullptr, nullptr });
+            }
+            if (params.tensor_buft_overrides.back().pattern != nullptr) {
+                params.tensor_buft_overrides.push_back({ nullptr, nullptr });
+            }
+        }
     }
     ggml_moe_prefetch_set_n_threads(plan.moe_prefetch_threads);
 
@@ -1569,6 +1659,138 @@ void sandwich_auto_dispatch(common_params & params) {
         params.speculative.ngram_simple.size_m   = 48;
         params.speculative.ngram_simple.min_hits = 1;
         params.speculative.draft.n_max           = plan.spec_n_max;
+    }
+
+    auto warn_override = [](const char * flag, const std::string & user_val, const std::string & auto_val) {
+        LOG_WRN("   [Sandwich Auto] auto overrode %s (user %s -> auto %s)\n",
+                flag, user_val.c_str(), auto_val.c_str());
+    };
+    auto bstr = [](bool b) -> const char * { return b ? "enabled" : "disabled"; };
+    if (pre_n_threads_uset && params.cpuparams.n_threads != pre_threads) {
+        warn_override("-t", std::to_string(pre_threads), std::to_string(params.cpuparams.n_threads));
+    }
+    if (pre_tb_uset && params.cpuparams_batch.n_threads != pre_threads_batch) {
+        warn_override("-tb", std::to_string(pre_threads_batch), std::to_string(params.cpuparams_batch.n_threads));
+    }
+    if (pre_strict_cpu_uset && params.cpuparams.strict_cpu != pre_strict_cpu) {
+        warn_override("--cpu-strict", bstr(pre_strict_cpu), bstr(params.cpuparams.strict_cpu));
+    }
+    if (us.no_extra_bufts && params.no_extra_bufts != pre_no_extra_bufts) {
+        warn_override("--repack", bstr(!pre_no_extra_bufts), bstr(!params.no_extra_bufts));
+    }
+    if ((us.n_gpu_layers || pre_ngl != -1) && params.n_gpu_layers != pre_ngl) {
+        warn_override("-ngl", std::to_string(pre_ngl), std::to_string(params.n_gpu_layers));
+    }
+    if (us.split_kv && params.split_kv != pre_split_kv) {
+        warn_override("--split-kv", bstr(pre_split_kv), bstr(params.split_kv));
+    }
+    if (us.no_kv_offload && params.no_kv_offload != pre_no_kv_offload) {
+        warn_override("-nkvo", bstr(pre_no_kv_offload), bstr(params.no_kv_offload));
+    }
+    if ((params.cache_type_k_user_set || pre_ctk != GGML_TYPE_F16) && params.cache_type_k != pre_ctk) {
+        warn_override("-ctk", ggml_type_name(pre_ctk), ggml_type_name(params.cache_type_k));
+    }
+    if ((params.cache_type_v_user_set || pre_ctv != GGML_TYPE_F16) && params.cache_type_v != pre_ctv) {
+        warn_override("-ctv", ggml_type_name(pre_ctv), ggml_type_name(params.cache_type_v));
+    }
+    if ((params.flash_attn_user_set || pre_fa != LLAMA_FLASH_ATTN_TYPE_AUTO) && params.flash_attn_type != pre_fa) {
+        warn_override("-fa", llama_flash_attn_type_name(pre_fa), llama_flash_attn_type_name(params.flash_attn_type));
+    }
+    if (params.flash_attn_native_quants_user_set && params.flash_attn_native_quants != pre_fanq) {
+        warn_override("-fanq", bstr(pre_fanq), bstr(params.flash_attn_native_quants));
+    }
+    if (us.turboquant_varn && params.turboquant_varn != pre_varn) {
+        warn_override("--turbo-varn", bstr(pre_varn), bstr(params.turboquant_varn));
+    }
+    if (us.turbo_mma && params.turbo_mma != pre_turbo_mma) {
+        warn_override("--turbo-mma", bstr(pre_turbo_mma), bstr(params.turbo_mma));
+    }
+    if (us.moe_3tier && params.moe_3tier != pre_moe_3tier) {
+        warn_override("--moe-3tier", bstr(pre_moe_3tier), bstr(params.moe_3tier));
+    }
+    if (us.moe_2q && params.moe_2q != pre_moe_2q) {
+        warn_override("--moe-2q", bstr(pre_moe_2q), bstr(params.moe_2q));
+    }
+    if ((us.moe_cache_slots || pre_moe_slots != 0) && params.moe_cache_slots != pre_moe_slots) {
+        warn_override("--moe-cache-slots", std::to_string(pre_moe_slots), std::to_string(params.moe_cache_slots));
+    }
+    if ((us.moe_cache_size || pre_moe_size != 0) && params.moe_cache_size != pre_moe_size) {
+        warn_override("--moe-cache-mib",
+                      std::to_string(pre_moe_size / (1024ULL * 1024ULL)),
+                      std::to_string(params.moe_cache_size / (1024ULL * 1024ULL)));
+    }
+    if (params.moe_warm_ram_mb_user_set && params.moe_warm_ram_mb != pre_warm_ram_mb) {
+        warn_override("--moe-warm-ram-mb", std::to_string(pre_warm_ram_mb), std::to_string(params.moe_warm_ram_mb));
+    }
+    if (params.cache_ram_explicit && params.cache_ram_mib != pre_cache_ram) {
+        warn_override("--cache-ram", std::to_string(pre_cache_ram), std::to_string(params.cache_ram_mib));
+    }
+    if (us.chunked_prefill && params.chunked_prefill != pre_chunked_prefill) {
+        warn_override("--chunked-prefill", bstr(pre_chunked_prefill), bstr(params.chunked_prefill));
+    }
+    if ((us.n_ubatch || pre_n_ubatch != 512) && params.n_ubatch != pre_n_ubatch) {
+        warn_override("-ub", std::to_string(pre_n_ubatch), std::to_string(params.n_ubatch));
+    }
+    if ((us.prefill_chunk_size || pre_prefill_cs != 0) && params.prefill_chunk_size != pre_prefill_cs) {
+        warn_override("--prefill-chunk-size", std::to_string(pre_prefill_cs), std::to_string(params.prefill_chunk_size));
+    }
+    if (us.sched_async_cpu && params.sched_async_cpu != pre_sched_async_cpu) {
+        warn_override("--sched-async-cpu", bstr(pre_sched_async_cpu), bstr(params.sched_async_cpu));
+    }
+    if (us.asym_prefetch && params.asym_prefetch != pre_asym_prefetch) {
+        warn_override("--asym-prefetch", bstr(pre_asym_prefetch), bstr(params.asym_prefetch));
+    }
+    if ((us.n_parallel || pre_n_parallel != 1) && params.n_parallel != pre_n_parallel) {
+        warn_override("-np", std::to_string(pre_n_parallel), std::to_string(params.n_parallel));
+    }
+    if (us.cont_batching && params.cont_batching != pre_cont_batching) {
+        warn_override("--cont-batching", bstr(pre_cont_batching), bstr(params.cont_batching));
+    }
+    if (us.thp_align && params.thp_align != pre_thp_align) {
+        warn_override("--thp-align", bstr(pre_thp_align), bstr(params.thp_align));
+    }
+    if (us.spec_pipe && params.spec_pipe != pre_spec_pipe) {
+        warn_override("--spec-pipe", bstr(pre_spec_pipe), bstr(params.spec_pipe));
+    }
+    if ((us.logits_topk || pre_logits_topk != 0) && params.logits_topk != pre_logits_topk) {
+        warn_override("--logits-topk", std::to_string(pre_logits_topk), std::to_string(params.logits_topk));
+    }
+    if (us.kva_prefill && params.kva_prefill != pre_kva_prefill) {
+        warn_override("--kva-prefill", bstr(pre_kva_prefill), bstr(params.kva_prefill));
+    }
+    if (us.latent_mla && params.latent_mla != pre_latent_mla) {
+        warn_override("--flash-mla", bstr(pre_latent_mla), bstr(params.latent_mla));
+    }
+    if ((us.drafter_gpu_layers || pre_ngld != -1) && params.speculative.draft.n_gpu_layers != pre_ngld) {
+        warn_override("-ngld", std::to_string(pre_ngld), std::to_string(params.speculative.draft.n_gpu_layers));
+    }
+    if (us.drafter_n_max && params.speculative.draft.n_max != pre_d_nmax) {
+        warn_override("--draft-max", std::to_string(pre_d_nmax), std::to_string(params.speculative.draft.n_max));
+    }
+    if ((us.drafter_cache_type_k || pre_ctkd != GGML_TYPE_F16) && params.speculative.draft.cache_type_k != pre_ctkd) {
+        warn_override("-ctkd", ggml_type_name(pre_ctkd), ggml_type_name(params.speculative.draft.cache_type_k));
+    }
+    if ((us.drafter_cache_type_v || pre_ctvd != GGML_TYPE_F16) && params.speculative.draft.cache_type_v != pre_ctvd) {
+        warn_override("-ctvd", ggml_type_name(pre_ctvd), ggml_type_name(params.speculative.draft.cache_type_v));
+    }
+    if (us.spec_tree && params.spec_tree != pre_spec_tree) {
+        warn_override("--spec-tree", bstr(pre_spec_tree), bstr(params.spec_tree));
+    }
+    if (us.spec_tree_depth && params.spec_tree_depth != pre_tree_depth) {
+        warn_override("--spec-tree-depth", std::to_string(pre_tree_depth), std::to_string(params.spec_tree_depth));
+    }
+    if (us.spec_tree_width && params.spec_tree_width != pre_tree_width) {
+        warn_override("--spec-tree-width", std::to_string(pre_tree_width), std::to_string(params.spec_tree_width));
+    }
+    if (us.spec_types && params.speculative.types != pre_spec_types) {
+        warn_override("--spec-type", common_speculative_type_name_str(pre_spec_types), common_speculative_type_name_str(params.speculative.types));
+    }
+    if (us.ngram_simple && (params.speculative.ngram_simple.size_n != pre_ngram_simple.size_n ||
+                            params.speculative.ngram_simple.size_m != pre_ngram_simple.size_m ||
+                            params.speculative.ngram_simple.min_hits != pre_ngram_simple.min_hits)) {
+        warn_override("--spec-ngram-simple",
+                      std::to_string(pre_ngram_simple.size_n) + "/" + std::to_string(pre_ngram_simple.size_m) + "/" + std::to_string(pre_ngram_simple.min_hits),
+                      std::to_string(params.speculative.ngram_simple.size_n) + "/" + std::to_string(params.speculative.ngram_simple.size_m) + "/" + std::to_string(params.speculative.ngram_simple.min_hits));
     }
 
     LOG_INF("\n=======================================================\n");
@@ -1627,12 +1849,14 @@ void sandwich_auto_dispatch(common_params & params) {
     if (params.moe_warm_ram_mb > 0) {
         _cmd << " --moe-warm-ram-mb " << params.moe_warm_ram_mb;
     }
-    if (params.cache_type_k != GGML_TYPE_F16 || !plan.kv_guard_reason.empty()) {
+    if (params.cache_type_k != GGML_TYPE_F16 || params.cache_type_v != GGML_TYPE_F16 || !plan.kv_guard_reason.empty()) {
         _cmd << " -ctk " << ggml_type_name(params.cache_type_k)
              << " -ctv " << ggml_type_name(params.cache_type_v);
     }
     if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED) {
         _cmd << " -fa";
+    } else {
+        _cmd << " -fa off";
     }
     if (params.flash_attn_native_quants) _cmd << " -fanq";
     else _cmd << " -nofanq";

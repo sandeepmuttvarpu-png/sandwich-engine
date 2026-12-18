@@ -72,10 +72,12 @@ struct common_control_vector_load_info;
 
 struct common_cpu_params {
     int      n_threads                   = -1;
+    bool     n_threads_user_set          = false;
     bool     cpumask[GGML_MAX_N_THREADS] = {false}; // CPU affinity mask.
     bool     mask_valid                  = false;   // Default: any CPU
     enum ggml_sched_priority  priority   = GGML_SCHED_PRIO_NORMAL;  // Scheduling prio : (0 - normal, 1 - medium, 2 - high, 3 - realtime)
     bool     strict_cpu                  = false;   // Use strict CPU placement
+    bool     strict_cpu_user_set         = false;
     uint32_t poll                        = 50;      // Polling (busywait) level (0 - no polling, 100 - mostly polling)
 };
 
@@ -655,15 +657,54 @@ struct common_params {
     bool        use_fp4                    = false; // [P6 / #35] Blackwell native FP4 / MXFP4 Tensor Core kernels
 
     // Phase 12 & External High-Impact Integrations (Techniques #36 - #39)
-    bool        flash_attn_native_quants   = false; // [Technique #36] Direct shared-memory quantized FlashAttention (zero F16 buffer)
-    int32_t     logits_topk                = 0;     // [Technique #37] GPU Top-K logits reduction over PCIe
-    bool        turbo_mma                  = false; // [Technique #38] Fused TurboQuant MMA Tensor Core FlashAttention
-    bool        turboquant_varn            = true;  // [Turbo-KVarN Hybrid] Closed-Form Dual-Axis Variance Normalization (Technique #48/#54)
-    bool        moe_3tier                  = true;  // Phase 12: 3-Tier Hierarchical MoE Memory System (HOT VRAM -> WARM DDR5 -> COLD NVMe)
-    int32_t     io_uring_qd                = 128;   // Phase 12: Dynamic Expert Shard Paging io_uring queue depth (default: 128)
-    bool        moe_2q                     = true;  // Phase 12: 2Q & Ghost-Cache Replacement Policy (default: true)
-    int32_t     moe_warm_ram_mb            = 12288; // Phase 12: Tier 2 WARM DDR5 RAM pool budget in MiB (default: 12288 = 12 GiB)
-    bool        moe_warm_ram_mb_user_set   = false;
+    bool        flash_attn_user_set             = false;
+    bool        flash_attn_native_quants        = false; // [Technique #36] Direct shared-memory quantized FlashAttention (zero F16 buffer)
+    bool        flash_attn_native_quants_user_set = false;
+    bool        cache_type_k_user_set           = false;
+    bool        cache_type_v_user_set           = false;
+    bool        tensor_buft_overrides_user_set  = false;
+    int32_t     logits_topk                     = 0;     // [Technique #37] GPU Top-K logits reduction over PCIe
+    bool        turbo_mma                       = false; // [Technique #38] Fused TurboQuant MMA Tensor Core FlashAttention
+    bool        turboquant_varn                 = true;  // [Turbo-KVarN Hybrid] Closed-Form Dual-Axis Variance Normalization (Technique #48/#54)
+    bool        moe_3tier                       = true;  // Phase 12: 3-Tier Hierarchical MoE Memory System (HOT VRAM -> WARM DDR5 -> COLD NVMe)
+    int32_t     io_uring_qd                     = 128;   // Phase 12: Dynamic Expert Shard Paging io_uring queue depth (default: 128)
+    bool        moe_2q                          = true;  // Phase 12: 2Q & Ghost-Cache Replacement Policy (default: true)
+    int32_t     moe_warm_ram_mb                 = 12288; // Phase 12: Tier 2 WARM DDR5 RAM pool budget in MiB (default: 12288 = 12 GiB)
+    bool        moe_warm_ram_mb_user_set        = false;
+
+    struct sandwich_user_flags {
+        bool n_gpu_layers         = false;
+        bool n_ubatch             = false;
+        bool prefill_chunk_size   = false;
+        bool chunked_prefill      = false;
+        bool no_kv_offload        = false;
+        bool split_kv             = false;
+        bool no_extra_bufts       = false;
+        bool turbo_mma            = false;
+        bool turboquant_varn      = false;
+        bool moe_3tier            = false;
+        bool moe_2q               = false;
+        bool moe_cache_slots      = false;
+        bool moe_cache_size       = false;
+        bool sched_async_cpu      = false;
+        bool asym_prefetch        = false;
+        bool kva_prefill          = false;
+        bool n_parallel           = false;
+        bool cont_batching        = false;
+        bool thp_align            = false;
+        bool spec_pipe            = false;
+        bool logits_topk          = false;
+        bool latent_mla           = false;
+        bool drafter_gpu_layers   = false;
+        bool drafter_n_max        = false;
+        bool drafter_cache_type_k = false;
+        bool drafter_cache_type_v = false;
+        bool spec_tree            = false;
+        bool spec_tree_depth      = false;
+        bool spec_tree_width      = false;
+        bool spec_types           = false;
+        bool ngram_simple         = false;
+    } sandwich_user_set;
 
     // Phase 13 & 14 Frontier Techniques (Techniques #43 - #52)
     bool        uvm_zero_copy              = true;  // [Technique #43] Unified Zero-Copy Memory & UVM Prefetching
