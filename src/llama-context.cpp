@@ -294,12 +294,15 @@ llama_context::llama_context(
         }
     }
 
+    const bool rope_scaling_explicit = (params.rope_scaling_type != LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED);
     if (cparams.rope_scaling_type == LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED) {
         cparams.rope_scaling_type = hparams.rope_scaling_type_train;
     }
 
     // Technique #64: Dynamic YaRN Auto-Frequency Scaling (Universal Zero-Tuning 128k Context)
-    if (cparams.dynamic_yarn && (cparams.rope_scaling_type == LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED || cparams.rope_scaling_type == LLAMA_ROPE_SCALING_TYPE_NONE)) {
+    // Only engage when the caller left rope_scaling_type UNSPECIFIED; never override an explicit NONE/LINEAR/YARN/LONGROPE.
+    if (cparams.dynamic_yarn && !rope_scaling_explicit &&
+        (cparams.rope_scaling_type == LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED || cparams.rope_scaling_type == LLAMA_ROPE_SCALING_TYPE_NONE)) {
         if (cparams.n_ctx > hparams.n_ctx_train && hparams.n_ctx_train > 0) {
             cparams.rope_scaling_type = LLAMA_ROPE_SCALING_TYPE_YARN;
             cparams.rope_freq_scale   = (float)hparams.n_ctx_train / (float)cparams.n_ctx;
