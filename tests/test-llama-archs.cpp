@@ -1,4 +1,5 @@
 #include "common.h"
+#include "chat.h"
 #include "log.h"
 #include "ggml-backend.h"
 #include "ggml.h"
@@ -6,6 +7,7 @@
 #include "ggml-cpp.h"
 #include "llama.h"
 #include "llama-cpp.h"
+#include "../src/llama-chat.h"
 #include "../src/llama-ext.h"
 #include "../src/llama-context.h"
 #include "../src/llama-model.h"
@@ -205,6 +207,7 @@ static void usage(char ** argv) {
     LOG("  --turbo-wht-graph        Verify every TURBO* FLASH_ATTN_EXT node has a forward TURBO_WHT Q ancestor\n");
     LOG("  --memory-delegation      Audit composite memory/context delegation matrix and run CPU behavioral checks\n");
     LOG("  --graph-invariants       Audit (arch x KV policy) x graph-construction invariants in fork-isolated CPU children\n");
+    LOG("  --template-surface       Audit Layer 1/2 chat templates and tokenizer pre-type tables (weight-free CPU)\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -4140,6 +4143,876 @@ static int test_graph_invariants(const std::string & arch_filter, const size_t s
     return n_unexpected_fails == 0 ? 0 : 1;
 }
 
+namespace template_surface_audit {
+
+static const char * TMPL_INV_NAMES[] = {
+    "SysUser",
+    "UserOnly",
+    "MultiTurn",
+    "ContinueFinal",
+    "BosEosDelim",
+    "Tools",
+    "GenPrompt",
+    "BalancedNoEmpty",
+    "VocabSpecial",
+    "TokenType",
+    "HfOracle",
+};
+static constexpr size_t NUM_TMPL_INVS = sizeof(TMPL_INV_NAMES) / sizeof(TMPL_INV_NAMES[0]);
+
+enum class ts_status : uint8_t {
+    PASS = 0,
+    FAIL = 1,
+    NA   = 2,
+    NC   = 3,
+};
+
+struct tmpl_row {
+    std::string layer; // "L1-builtin" or "L2-jinja"
+    std::string name;
+    ts_status   st[NUM_TMPL_INVS];
+    std::string msg[NUM_TMPL_INVS];
+};
+
+static size_t count_substr(const std::string & s, const std::string & needle) {
+    size_t cnt = 0;
+    size_t pos = 0;
+    while ((pos = s.find(needle, pos)) != std::string::npos) {
+        cnt++;
+        pos += needle.size();
+    }
+    return cnt;
+}
+
+static bool ends_with(const std::string & s, const std::string & suffix) {
+    return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+static std::string read_file_str(const std::filesystem::path & p) {
+    std::ifstream ifs(p, std::ios::binary);
+    if (!ifs) {
+        throw std::runtime_error("cannot open " + p.string());
+    }
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    return oss.str();
+}
+
+static bool check_balanced_delims(const std::string & s, bool add_gen, const std::string & name, std::string & err) {
+    if (s.empty()) {
+        err = "empty rendered output";
+        return false;
+    }
+    // Check paired structural delimiters (skip known asymmetric BOS usage like smolvlm <|im_start|>)
+    struct delim_pair { const char * open; const char * close; };
+    const delim_pair pairs[] = {
+        { "<|im_start|>",       "<|im_end|>" },
+        { "[INST]",             "[/INST]" },
+        { "<<SYS>>",            "<</SYS>>" },
+        { "[SYSTEM_PROMPT]",    "[/SYSTEM_PROMPT]" },
+        { "<start_of_turn>",    "<end_of_turn>" },
+        { "<role>",             "</role>" },
+        { "<|start_header_id|>", "<|end_header_id|>" },
+        { "<|role_start|>",     "<|role_end|>" },
+        { "<|header_start|>",   "<|header_end|>" },
+    };
+    for (const auto & p : pairs) {
+        if (name == "smolvlm" && strcmp(p.open, "<|im_start|>") == 0) {
+            continue;
+        }
+        const size_t no = count_substr(s, p.open);
+        const size_t nc = count_substr(s, p.close);
+        if (no == 0 && nc == 0) {
+            continue;
+        }
+        // Some families (Kimi-K2: <|im_system|>/<|im_user|>/<|im_assistant|>...<|im_end|>;
+        // Bailing2/Ling-3.0: <role>...</role>...<|role_end|>) reuse <|im_end|> or <|role_end|>
+        // as an unpaired turn terminator without <|im_start|> or <|role_start|>.
+        if (no == 0 && (strcmp(p.open, "<|im_start|>") == 0 || strcmp(p.open, "<|role_start|>") == 0)) {
+            continue;
+        }
+        // header_start/end & start/end_header_id close the role header itself, so always balanced
+        const bool always_balanced =
+            strcmp(p.open, "<|start_header_id|>") == 0 ||
+            strcmp(p.open, "<|role_start|>") == 0 ||
+            strcmp(p.open, "<|header_start|>") == 0 ||
+            strcmp(p.open, "<<SYS>>") == 0 ||
+            strcmp(p.open, "[SYSTEM_PROMPT]") == 0 ||
+            strcmp(p.open, "<role>") == 0;
+        if (always_balanced) {
+            if (no != nc) {
+                err = std::string("unbalanced ") + p.open + "(" + std::to_string(no) + ") vs " + p.close + "(" + std::to_string(nc) + ")";
+                return false;
+            }
+        } else {
+            if (nc > no || no > nc + (add_gen ? 1 : 0)) {
+                err = std::string("unbalanced ") + p.open + "(" + std::to_string(no) + ") vs " + p.close + "(" + std::to_string(nc) + ")";
+                return false;
+            }
+        }
+    }
+    const char * dup_tokens[] = {
+        "<|im_end|><|im_end|>",
+        "[INST][INST]",
+        "</s></s>",
+        "<|eot_id|><|eot_id|>",
+        "<end_of_turn><end_of_turn>",
+    };
+    for (const char * dt : dup_tokens) {
+        if (s.find(dt) != std::string::npos) {
+            err = std::string("duplicated delimiter: ") + dt;
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool has_closing_tail(const std::string & s) {
+    // trim trailing whitespace/newlines
+    size_t e = s.size();
+    while (e > 0 && isspace(static_cast<unsigned char>(s[e - 1]))) {
+        e--;
+    }
+    const std::string t = s.substr(0, e);
+    // Megrez uses "<|role_start|>assistant<|role_end|>" as its assistant header opener (turn closer is "<|turn_end|>").
+    if (ends_with(t, "<|role_start|>assistant<|role_end|>")) {
+        return false;
+    }
+    const char * closers[] = {
+        "</s>", "<|im_end|>", "<|eot_id|>", "<end_of_turn>", "<|end|>", "<|role_end|>", "<|return|>",
+        "<|endoftext|>", "<|EOT|>", "<|END_OF_TURN_TOKEN|>", "[|endofturn|]", "<|end_of_text|>",
+        "<|turn_end|>", "<|eot|>", "<end_of_utterance>", "<|endofresponse|>", "<|eos|>", "<seed:eos>",
+        "<|separator|>", "[unused10]",
+    };
+    for (const char * c : closers) {
+        if (ends_with(t, c)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static std::string l1_render(llm_chat_template tmpl, const std::vector<llama_chat_message> & msgs, bool add_ass, int32_t & out_rc) {
+    std::vector<const llama_chat_message *> ptrs;
+    ptrs.reserve(msgs.size());
+    for (const auto & m : msgs) {
+        ptrs.push_back(&m);
+    }
+    std::string dst;
+    out_rc = llm_chat_apply_template(tmpl, ptrs, dst, add_ass);
+    return dst;
+}
+
+static bool l1_has_delims(const std::string & out, const std::vector<llama_chat_message> & msgs) {
+    size_t content_len = 0;
+    for (const auto & m : msgs) {
+        content_len += strlen(m.content);
+    }
+    return out.size() > content_len;
+}
+
+struct pretype_enum_info {
+    std::string name;
+    int         val = -1;
+    bool        in_str_map = false;
+    bool        in_switch  = false;
+    std::vector<std::string> mapped_strings;
+};
+
+static std::vector<pretype_enum_info> audit_pre_types(const std::filesystem::path & src_dir) {
+    const std::string vh = read_file_str(src_dir / "llama-vocab.h");
+    const std::string vc = read_file_str(src_dir / "llama-vocab.cpp");
+
+    std::vector<std::string> vc_lines;
+    {
+        std::istringstream iss(vc);
+        std::string line;
+        while (std::getline(iss, line)) {
+            vc_lines.push_back(line);
+        }
+    }
+
+    // Parse enum llama_vocab_pre_type
+    std::vector<pretype_enum_info> infos;
+    const size_t e_start = vh.find("enum llama_vocab_pre_type");
+    const size_t e_brace = (e_start == std::string::npos) ? std::string::npos : vh.find('{', e_start);
+    const size_t e_end   = (e_brace == std::string::npos) ? std::string::npos : vh.find("};", e_brace);
+    if (e_brace != std::string::npos && e_end != std::string::npos) {
+        const std::string body = vh.substr(e_brace + 1, e_end - e_brace - 1);
+        std::regex re_enum(R"((LLAMA_VOCAB_PRE_TYPE_\w+)\s*=\s*(\d+))");
+        auto it = std::sregex_iterator(body.begin(), body.end(), re_enum);
+        auto end = std::sregex_iterator();
+        for (; it != end; ++it) {
+            pretype_enum_info info;
+            info.name = (*it)[1].str();
+            info.val  = std::stoi((*it)[2].str());
+            infos.push_back(std::move(info));
+        }
+    }
+
+    // Locate switch (vocab.get_pre_type())
+    size_t sw_lo = 0, sw_hi = vc_lines.size();
+    for (size_t i = 0; i < vc_lines.size(); ++i) {
+        if (vc_lines[i].find("switch (vocab.get_pre_type())") != std::string::npos) {
+            sw_lo = i;
+        } else if (sw_lo > 0 && vc_lines[i].find("std::vector<std::string> regex_exprs;") != std::string::npos) {
+            sw_hi = i;
+            break;
+        }
+    }
+    std::set<std::string> sw_cases;
+    std::regex re_case(R"(case\s+(LLAMA_VOCAB_PRE_TYPE_\w+)\s*:)");
+    for (size_t i = sw_lo; i < sw_hi; ++i) {
+        auto it = std::sregex_iterator(vc_lines[i].begin(), vc_lines[i].end(), re_case);
+        for (; it != std::sregex_iterator(); ++it) {
+            sw_cases.insert((*it)[1].str());
+        }
+    }
+
+    // Locate tokenizer_pre string map
+    size_t sm_lo = 0, sm_hi = vc_lines.size();
+    for (size_t i = 0; i < vc_lines.size(); ++i) {
+        if (vc_lines[i].find("if (tokenizer_pre.empty())") != std::string::npos) {
+            sm_lo = i;
+        } else if (sm_lo > 0 && vc_lines[i].find("unknown pre-tokenizer type:") != std::string::npos) {
+            sm_hi = i;
+            break;
+        }
+    }
+    std::map<std::string, std::vector<std::string>> sm_map;
+    std::vector<std::string> cur_strs;
+    std::regex re_str(R"(tokenizer_pre\s*==\s*\"([^\"]+)\")");
+    std::regex re_assign(R"(pre_type\s*=\s*(LLAMA_VOCAB_PRE_TYPE_\w+)\s*;)");
+    for (size_t i = sm_lo; i < sm_hi; ++i) {
+        if (vc_lines[i].find("tokenizer_pre.empty()") != std::string::npos) {
+            cur_strs.push_back("(empty)");
+        }
+        auto sit = std::sregex_iterator(vc_lines[i].begin(), vc_lines[i].end(), re_str);
+        for (; sit != std::sregex_iterator(); ++sit) {
+            cur_strs.push_back((*sit)[1].str());
+        }
+        std::smatch am;
+        if (std::regex_search(vc_lines[i], am, re_assign)) {
+            auto & vec = sm_map[am[1].str()];
+            vec.insert(vec.end(), cur_strs.begin(), cur_strs.end());
+            cur_strs.clear();
+        }
+    }
+
+    for (auto & info : infos) {
+        info.in_switch = sw_cases.count(info.name) > 0;
+        auto it = sm_map.find(info.name);
+        if (it != sm_map.end()) {
+            info.in_str_map = true;
+            info.mapped_strings = it->second;
+        }
+    }
+    return infos;
+}
+
+static void audit_l1_enum_sync(
+        const std::filesystem::path & src_dir,
+        std::vector<std::string> & enum_names,
+        std::map<std::string, std::string> & map_entries) {
+    const std::string ch = read_file_str(src_dir / "llama-chat.h");
+    const std::string cc = read_file_str(src_dir / "llama-chat.cpp");
+
+    const size_t e_start = ch.find("enum llm_chat_template");
+    const size_t e_end   = (e_start == std::string::npos) ? std::string::npos : ch.find("};", e_start);
+    if (e_start != std::string::npos && e_end != std::string::npos) {
+        const std::string body = ch.substr(e_start, e_end - e_start);
+        std::regex re(R"((LLM_CHAT_TEMPLATE_\w+)\s*,)");
+        for (auto it = std::sregex_iterator(body.begin(), body.end(), re); it != std::sregex_iterator(); ++it) {
+            const std::string n = (*it)[1].str();
+            if (n != "LLM_CHAT_TEMPLATE_UNKNOWN") {
+                enum_names.push_back(n);
+            }
+        }
+    }
+
+    const size_t m_start = cc.find("LLM_CHAT_TEMPLATES = {");
+    const size_t m_end   = (m_start == std::string::npos) ? std::string::npos : cc.find("};", m_start);
+    if (m_start != std::string::npos && m_end != std::string::npos) {
+        const std::string body = cc.substr(m_start, m_end - m_start);
+        std::regex re(R"(\{\s*\"([^\"]+)\"\s*,\s*(LLM_CHAT_TEMPLATE_\w+)\s*\})");
+        for (auto it = std::sregex_iterator(body.begin(), body.end(), re); it != std::sregex_iterator(); ++it) {
+            map_entries[(*it)[2].str()] = (*it)[1].str();
+        }
+    }
+}
+
+static bool template_references_caller_token(const std::string & src, const char * tok_var) {
+    // Skip templates that hardcode a non-empty literal override like:
+    //   {%- set bos_token = '<seed:bos>' -%}
+    const std::regex re_override(std::string(R"(set\s+)") + tok_var + R"(\s*=\s*['"][^'"]+['"])");
+    if (std::regex_search(src, re_override)) {
+        return false;
+    }
+    // Check lines excluding pure default-initialization boilerplate like:
+    //   {%- set eos_token = eos_token or '' -%}
+    const std::regex re_default(std::string(R"(set\s+)") + tok_var + R"(\s*=\s*)" + tok_var + R"(\s+or\s+['"]['"])");
+    const std::regex re_use(std::string(R"(\b)") + tok_var + R"(\b)");
+    std::istringstream iss(src);
+    std::string line;
+    while (std::getline(iss, line)) {
+        if (std::regex_search(line, re_default)) {
+            continue;
+        }
+        if (std::regex_search(line, re_use)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool l1_tmpl_has_tool_branch(const std::string & name) {
+    return name == "exaone4" || name == "exaone-moe" || name == "granite" ||
+           name == "granite-4.0" || name == "granite-4.1" || name == "kimi-k2" ||
+           name == "pangu-embedded";
+}
+
+} // namespace template_surface_audit
+
+static int test_template_surface(const std::string & /*arch_filter*/, const int verbosity) {
+#ifndef LLAMA_TEST_SRC_DIR
+    (void) verbosity;
+    LOG_ERR("%s: LLAMA_TEST_SRC_DIR not defined\n", __func__);
+    return 1;
+#else
+    struct user_data_t {
+        struct {
+            ggml_log_callback callback;
+            void * user_data;
+        } log_old;
+        int verbosity;
+        user_data_t(int v) : verbosity(v) {
+            llama_log_get(&log_old.callback, &log_old.user_data);
+        }
+    };
+    user_data_t ud(verbosity);
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const auto * u = static_cast<const user_data_t *>(user_data);
+        if (common_log_get_verbosity(level) <= u->verbosity) {
+            u->log_old.callback(level, text, u->log_old.user_data);
+        }
+    }, &ud);
+
+    const int old_log_thold = common_log_get_verbosity_thold();
+    common_log_set_verbosity_thold(verbosity);
+    struct log_thold_guard {
+        int old_thold;
+        ~log_thold_guard() { common_log_set_verbosity_thold(old_thold); }
+    } _thold_guard{old_log_thold};
+
+    using namespace template_surface_audit;
+    const std::filesystem::path src_dir(LLAMA_TEST_SRC_DIR);
+    const std::filesystem::path tmpl_dir = src_dir / "../models/templates";
+
+    std::vector<tmpl_row> rows;
+
+    // ------------------------------------------------------------------
+    // Layer 1: src/llama-chat.{h,cpp} built-in named templates
+    // ------------------------------------------------------------------
+    std::vector<std::string> l1_enum_names;
+    std::map<std::string, std::string> l1_enum_to_str;
+    audit_l1_enum_sync(src_dir, l1_enum_names, l1_enum_to_str);
+
+    const int32_t n_builtin = llama_chat_builtin_templates(nullptr, 0);
+    std::vector<const char *> builtin_names((size_t) std::max(0, n_builtin), nullptr);
+    llama_chat_builtin_templates(builtin_names.data(), builtin_names.size());
+
+    auto eval_l1 = [&](const std::string & name, llm_chat_template tid) {
+        tmpl_row row;
+        row.layer = "L1-builtin";
+        row.name  = name;
+        for (size_t i = 0; i < NUM_TMPL_INVS; ++i) row.st[i] = ts_status::PASS;
+        row.st[8]  = ts_status::NC; row.msg[8]  = "requires GGUF tokenizer.ggml.tokens";
+        row.st[9]  = ts_status::NC; row.msg[9]  = "requires GGUF tokenizer.ggml.token_type";
+        row.st[10] = ts_status::NC; row.msg[10] = "no HF reference oracle installed";
+        row.st[3]  = ts_status::NA; row.msg[3]  = "L1 API lacks continue_final_message";
+
+        int32_t rc = -1;
+        // 0: SysUser
+        const std::vector<llama_chat_message> m_su = {
+            { "system", "PROBE_SYS" },
+            { "user",   "PROBE_USR" },
+        };
+        const std::string out_su = l1_render(tid, m_su, true, rc);
+        if (rc < 0 || out_su.empty()) {
+            row.st[0] = ts_status::FAIL; row.msg[0] = "render failed or empty";
+        } else if (out_su.find("PROBE_USR") == std::string::npos) {
+            row.st[0] = ts_status::FAIL; row.msg[0] = "dropped user content";
+        } else if (out_su.find("PROBE_SYS") == std::string::npos) {
+            row.st[0] = ts_status::FAIL; row.msg[0] = "silently dropped system message";
+        }
+
+        // 1: UserOnly
+        const std::vector<llama_chat_message> m_u = { { "user", "PROBE_USR" } };
+        const std::string out_u_gen   = l1_render(tid, m_u, true,  rc);
+        const std::string out_u_nogen = l1_render(tid, m_u, false, rc);
+        if (rc < 0 || out_u_gen.empty() || out_u_gen.find("PROBE_USR") == std::string::npos) {
+            row.st[1] = ts_status::FAIL; row.msg[1] = "render failed, empty, or dropped user";
+        }
+
+        // 2: MultiTurn
+        const std::vector<llama_chat_message> m_mt = {
+            { "system",    "PROBE_SYS" },
+            { "user",      "PROBE_U1" },
+            { "assistant", "PROBE_A1" },
+            { "user",      "PROBE_U2" },
+        };
+        const std::string out_mt = l1_render(tid, m_mt, true, rc);
+        const std::string out_mt_closed = l1_render(tid, {
+            { "system", "PROBE_SYS" }, { "user", "PROBE_U1" }, { "assistant", "PROBE_A1" }
+        }, false, rc);
+        const size_t p1 = out_mt.find("PROBE_U1");
+        const size_t p2 = out_mt.find("PROBE_A1");
+        const size_t p3 = out_mt.find("PROBE_U2");
+        if (rc < 0 || p1 == std::string::npos || p2 == std::string::npos || p3 == std::string::npos || !(p1 < p2 && p2 < p3)) {
+            row.st[2] = ts_status::FAIL; row.msg[2] = "missing or out-of-order turn content";
+        }
+
+        // 4: BosEosDelim (L1 uses hardcoded delimiters, no bos/eos params)
+        if (!l1_has_delims(out_u_gen, m_u)) {
+            row.st[4] = ts_status::FAIL; row.msg[4] = "no role/turn delimiters emitted (raw pass-through)";
+        }
+
+        // 5: Tools
+        if (l1_tmpl_has_tool_branch(name)) {
+            const std::vector<llama_chat_message> m_tl = {
+                { "user", "PROBE_USR" },
+                { "assistant_tool_call", "PROBE_TC" },
+                { "tool", "PROBE_TOOL_RES" },
+            };
+            const std::string out_tl = l1_render(tid, m_tl, true, rc);
+            if (rc < 0 || out_tl.find("PROBE_TOOL_RES") == std::string::npos) {
+                row.st[5] = ts_status::FAIL; row.msg[5] = "declared tool branch dropped tool content";
+            }
+        } else {
+            row.st[5] = ts_status::NA;
+        }
+
+        // 6: GenPrompt
+        if (out_u_gen == out_u_nogen || out_u_gen.size() <= out_u_nogen.size()) {
+            row.st[6] = ts_status::FAIL; row.msg[6] = "add_ass=true identical to add_ass=false (no assistant opener)";
+        } else if (has_closing_tail(out_u_gen)) {
+            row.st[6] = ts_status::FAIL; row.msg[6] = "generation prompt ends in closing/EOS token";
+        }
+
+        // 7: BalancedNoEmpty
+        std::string berr;
+        if (!check_balanced_delims(out_mt_closed, false, name, berr)) {
+            row.st[7] = ts_status::FAIL; row.msg[7] = "closed: " + berr;
+        } else if (!check_balanced_delims(out_mt, true, name, berr)) {
+            row.st[7] = ts_status::FAIL; row.msg[7] = "open: " + berr;
+        }
+
+        rows.push_back(std::move(row));
+    };
+
+    for (const char * nm : builtin_names) {
+        if (!nm) continue;
+        eval_l1(nm, llm_chat_template_from_str(nm));
+    }
+    // Check for enum entries missing from LLM_CHAT_TEMPLATES map (e.g. DOTS1)
+    size_t l1_missing_from_map = 0;
+    for (const auto & en : l1_enum_names) {
+        if (!l1_enum_to_str.count(en)) {
+            l1_missing_from_map++;
+            LOG("L1-MAP-GAP: %s exists in src/llama-chat.h enum but is MISSING from LLM_CHAT_TEMPLATES map (src/llama-chat.cpp:28-83)\n", en.c_str());
+        }
+    }
+    // Also exercise DOTS1 directly via enum
+    eval_l1("dots1(enum-only)", LLM_CHAT_TEMPLATE_DOTS1);
+
+    // ------------------------------------------------------------------
+    // Layer 2: common/chat.cpp Jinja fallback + bundled models/templates/*.jinja
+    // ------------------------------------------------------------------
+    auto eval_l2 = [&](const std::string & name, const std::string & tmpl_src) {
+        tmpl_row row;
+        row.layer = "L2-jinja";
+        row.name  = name;
+        for (size_t i = 0; i < NUM_TMPL_INVS; ++i) row.st[i] = ts_status::PASS;
+        row.st[8]  = ts_status::NC; row.msg[8]  = "requires GGUF tokenizer.ggml.tokens";
+        row.st[9]  = ts_status::NC; row.msg[9]  = "requires GGUF tokenizer.ggml.token_type";
+        row.st[10] = ts_status::NC; row.msg[10] = "no HF reference oracle installed";
+
+        common_chat_templates_ptr tmpls;
+        try {
+            tmpls = common_chat_templates_init(nullptr, tmpl_src, "<BOS_SENTINEL>", "<EOS_SENTINEL>");
+        } catch (const std::exception & e) {
+            for (size_t i = 0; i < 8; ++i) {
+                row.st[i] = ts_status::FAIL;
+                row.msg[i] = std::string("init error: ") + e.what();
+            }
+            rows.push_back(std::move(row));
+            return;
+        }
+
+        const auto caps = common_chat_templates_get_caps(tmpls.get());
+        const bool sup_tools      = caps.value("supports_tools", false);
+        const bool sup_tool_calls = caps.value("supports_tool_calls", false);
+        const bool sup_sys        = caps.value("supports_system_role", true);
+        const bool uses_bos       = template_references_caller_token(tmpl_src, "bos_token");
+        const bool uses_eos       = template_references_caller_token(tmpl_src, "eos_token");
+
+        auto mk_msg = [](const char * role, const char * content) {
+            common_chat_msg m;
+            m.role = role;
+            m.content = content;
+            return m;
+        };
+
+        auto apply_try = [&](const common_chat_templates_inputs & inp, std::string & out, std::string & err) -> bool {
+            try {
+                out = common_chat_templates_apply(tmpls.get(), inp).prompt.str();
+                return true;
+            } catch (const std::exception & e) {
+                err = e.what();
+                return false;
+            }
+        };
+
+        std::string out, out2, err;
+        // 0: SysUser
+        {
+            common_chat_templates_inputs inp;
+            inp.use_jinja = true;
+            inp.add_generation_prompt = true;
+            inp.messages = { mk_msg("system", "PROBE_SYS"), mk_msg("user", "PROBE_USR") };
+            if (!apply_try(inp, out, err) || out.empty()) {
+                row.st[0] = ts_status::FAIL; row.msg[0] = err.empty() ? "empty" : err;
+            } else if (out.find("PROBE_USR") == std::string::npos) {
+                row.st[0] = ts_status::FAIL; row.msg[0] = "dropped user";
+            } else if (sup_sys && out.find("PROBE_SYS") == std::string::npos) {
+                row.st[0] = ts_status::FAIL; row.msg[0] = "declared system support but dropped system content";
+            }
+        }
+        // 1: UserOnly (gen vs no_gen)
+        {
+            common_chat_templates_inputs inp;
+            inp.use_jinja = true;
+            inp.add_generation_prompt = true;
+            inp.messages = { mk_msg("user", "PROBE_USR") };
+            const bool ok1 = apply_try(inp, out, err);
+            std::string err2;
+            inp.add_generation_prompt = false;
+            const bool ok2 = apply_try(inp, out2, err2);
+            if (!ok1 || out.empty() || out.find("PROBE_USR") == std::string::npos) {
+                row.st[1] = ts_status::FAIL; row.msg[1] = err.empty() ? "empty/dropped user" : err;
+            }
+            const bool gen_same = !ok1 || !ok2 || out == out2;
+            const bool gen_ends_eos = ok2 && ends_with(out2, "<EOS_SENTINEL>");
+            const bool gen_bad_len = !gen_ends_eos && out.size() <= out2.size();
+            if (gen_same || gen_bad_len || ends_with(out, "<EOS_SENTINEL>")) {
+                row.st[6] = ts_status::FAIL; row.msg[6] = "add_generation_prompt did not extend output";
+            } else if (has_closing_tail(out)) {
+                row.st[6] = ts_status::FAIL; row.msg[6] = "generation prompt ends in closing/EOS token";
+            }
+        }
+        // 2: MultiTurn (open + closed)
+        std::string mt_open, mt_closed;
+        {
+            common_chat_templates_inputs inp;
+            inp.use_jinja = true;
+            inp.add_generation_prompt = true;
+            inp.messages = { mk_msg("system", "PROBE_SYS"), mk_msg("user", "PROBE_U1"), mk_msg("assistant", "PROBE_A1"), mk_msg("user", "PROBE_U2") };
+            const bool ok1 = apply_try(inp, mt_open, err);
+            inp.add_generation_prompt = false;
+            inp.messages = { mk_msg("system", "PROBE_SYS"), mk_msg("user", "PROBE_U1"), mk_msg("assistant", "PROBE_A1") };
+            std::string err2;
+            const bool ok2 = apply_try(inp, mt_closed, err2);
+            if (!ok1 || mt_open.empty()) {
+                row.st[2] = ts_status::FAIL; row.msg[2] = err.empty() ? "empty" : err;
+            } else {
+                const size_t p1 = mt_open.find("PROBE_U1");
+                const size_t p2 = mt_open.find("PROBE_A1");
+                const size_t p3 = mt_open.find("PROBE_U2");
+                if (p1 == std::string::npos || p2 == std::string::npos || p3 == std::string::npos || !(p1 < p2 && p2 < p3)) {
+                    row.st[2] = ts_status::FAIL; row.msg[2] = "missing/out-of-order turn content";
+                }
+            }
+            // 4: BosEosDelim
+            if (ok2) {
+                if (uses_bos && mt_closed.find("<BOS_SENTINEL>") == std::string::npos && mt_open.find("<BOS_SENTINEL>") == std::string::npos) {
+                    row.st[4] = ts_status::FAIL; row.msg[4] = "references bos_token but omitted BOS sentinel";
+                } else if (uses_eos && mt_closed.find("<EOS_SENTINEL>") == std::string::npos) {
+                    row.st[4] = ts_status::FAIL; row.msg[4] = "references eos_token but omitted EOS sentinel on closed turn";
+                }
+            }
+            // 7: BalancedNoEmpty
+            std::string berr;
+            if (!ok2 || !check_balanced_delims(mt_closed, false, name, berr)) {
+                row.st[7] = ts_status::FAIL; row.msg[7] = ok2 ? ("closed: " + berr) : err2;
+            } else if (!ok1 || !check_balanced_delims(mt_open, true, name, berr)) {
+                row.st[7] = ts_status::FAIL; row.msg[7] = ok1 ? ("open: " + berr) : err;
+            }
+        }
+        // 3: ContinueFinal
+        {
+            common_chat_templates_inputs inp;
+            inp.use_jinja = true;
+            inp.add_generation_prompt = false;
+            inp.continue_final_message = COMMON_CHAT_CONTINUATION_CONTENT;
+            inp.messages = { mk_msg("user", "PROBE_USR"), mk_msg("assistant", "PROBE_PREFILL") };
+            if (!apply_try(inp, out, err) || out.empty()) {
+                row.st[3] = ts_status::FAIL; row.msg[3] = err.empty() ? "empty" : err;
+            } else {
+                const size_t pf = out.find("PROBE_PREFILL");
+                if (pf == std::string::npos) {
+                    row.st[3] = ts_status::FAIL; row.msg[3] = "prefill marker dropped";
+                } else if (has_closing_tail(out.substr(pf))) {
+                    row.st[3] = ts_status::FAIL; row.msg[3] = "appended closer after continue_final_message";
+                }
+            }
+        }
+        // 5: Tools
+        if (sup_tools || sup_tool_calls) {
+            common_chat_templates_inputs inp;
+            inp.use_jinja = true;
+            inp.add_generation_prompt = true;
+            common_chat_tool tl;
+            tl.name = "probe_fn";
+            tl.description = "probe_desc";
+            tl.parameters = R"({"type":"object","properties":{"arg":{"type":"string"}}})";
+            inp.tools = { tl };
+            common_chat_msg m_asst;
+            m_asst.role = "assistant";
+            m_asst.tool_calls.push_back({ "probe_fn", R"({"arg":"probe_arg"})", "call00001" });
+            common_chat_msg m_tool;
+            m_tool.role = "tool";
+            m_tool.tool_name = "probe_fn";
+            m_tool.tool_call_id = "call00001";
+            m_tool.content = "PROBE_TOOL_RES";
+            inp.messages = { mk_msg("user", "call"), m_asst, m_tool };
+            if (!apply_try(inp, out, err) || out.empty()) {
+                row.st[5] = ts_status::FAIL; row.msg[5] = err.empty() ? "empty" : err;
+            } else if (out.find("probe_fn") == std::string::npos) {
+                row.st[5] = ts_status::FAIL; row.msg[5] = "declared tools but dropped tool name";
+            } else if (out.find("PROBE_TOOL_RES") == std::string::npos) {
+                row.st[5] = ts_status::FAIL; row.msg[5] = "declared tools but dropped tool result";
+            }
+        } else {
+            row.st[5] = ts_status::NA;
+        }
+
+        rows.push_back(std::move(row));
+    };
+
+    // Built-in default Layer 2 fallback ("chatml")
+    eval_l2("chatml(L2-fallback)", "chatml");
+
+    // All bundled models/templates/*.jinja (sorted)
+    std::vector<std::filesystem::path> jinja_files;
+    for (const auto & entry : std::filesystem::directory_iterator(tmpl_dir)) {
+        if (entry.is_regular_file() && entry.path().extension() == ".jinja") {
+            jinja_files.push_back(entry.path());
+        }
+    }
+    std::sort(jinja_files.begin(), jinja_files.end());
+    for (const auto & p : jinja_files) {
+        eval_l2(p.filename().string(), read_file_str(p));
+    }
+
+    // ------------------------------------------------------------------
+    // Surface lock (fail loudly if new templates or pre-types appear without audit)
+    // ------------------------------------------------------------------
+    auto fnv1a_sorted = [](std::vector<std::string> items) -> uint64_t {
+        std::sort(items.begin(), items.end());
+        uint64_t h = 14695981039346656037ULL;
+        for (const auto & s : items) {
+            for (unsigned char c : s) {
+                h ^= c;
+                h *= 1099511628211ULL;
+            }
+            h ^= static_cast<unsigned char>('\n');
+            h *= 1099511628211ULL;
+        }
+        return h;
+    };
+
+    size_t n_assertions = 0;
+    size_t n_unexpected_fails = 0;
+    size_t n_stale_gaps = 0;
+
+    auto assert_cond = [&](bool ok, const std::string & msg) {
+        n_assertions++;
+        if (!ok) {
+            n_unexpected_fails++;
+            LOG_ERR("ASSERT FAIL: %s\n", msg.c_str());
+        }
+    };
+
+    // 1. Lock L1 enum surface (55 enums excl. UNKNOWN)
+    static constexpr size_t   EXPECTED_L1_COUNT = 55;
+    static constexpr uint64_t EXPECTED_L1_FNV   = 0xaf680d8935e972ffULL;
+    assert_cond(l1_enum_names.size() == EXPECTED_L1_COUNT && fnv1a_sorted(l1_enum_names) == EXPECTED_L1_FNV,
+            "L1 enum surface changed (expected 55 enums, hash 0xaf680d8935e972ff); re-audit --template-surface");
+
+    // 2. Lock L2 bundled jinja template surface (75 files)
+    std::vector<std::string> l2_names;
+    l2_names.reserve(jinja_files.size());
+    for (const auto & p : jinja_files) {
+        l2_names.push_back(p.filename().string());
+    }
+    static constexpr size_t   EXPECTED_L2_COUNT = 75;
+    static constexpr uint64_t EXPECTED_L2_FNV   = 0x25cae3cde3396727ULL;
+    assert_cond(l2_names.size() == EXPECTED_L2_COUNT && fnv1a_sorted(l2_names) == EXPECTED_L2_FNV,
+            "L2 bundled template surface changed (expected 75 .jinja files, hash 0x25cae3cde3396727); re-audit --template-surface");
+
+    // 3. Lock L1 enum->map gap set
+    const std::set<std::string> expected_l1_map_gaps = {
+        "LLM_CHAT_TEMPLATE_DOTS1", // DORMANT-BUG: src/llama-chat.h:53, detected :219, rendered :793, missing from LLM_CHAT_TEMPLATES map (:28-83)
+    };
+    std::set<std::string> actual_l1_map_gaps;
+    for (const auto & en : l1_enum_names) {
+        if (!l1_enum_to_str.count(en)) {
+            actual_l1_map_gaps.insert(en);
+        }
+    }
+    assert_cond(actual_l1_map_gaps == expected_l1_map_gaps,
+            "L1 enum->LLM_CHAT_TEMPLATES gap set changed (expected {LLM_CHAT_TEMPLATE_DOTS1})");
+
+    // ------------------------------------------------------------------
+    // Pre-type bidirectional audit (src/llama-vocab.{h,cpp})
+    // ------------------------------------------------------------------
+    const auto pre_infos = audit_pre_types(src_dir);
+    std::vector<std::string> pt_lock_items;
+    pt_lock_items.reserve(pre_infos.size());
+    size_t pre_in_map = 0, pre_in_sw = 0, pre_silent_reachable = 0;
+    std::map<std::string, std::pair<bool, bool>> actual_pt_gaps;
+    for (const auto & pi : pre_infos) {
+        pt_lock_items.push_back(pi.name + "=" + std::to_string(pi.val));
+        if (pi.in_str_map) pre_in_map++;
+        if (pi.in_switch)  pre_in_sw++;
+        if (!pi.in_str_map || !pi.in_switch) {
+            actual_pt_gaps[pi.name] = { pi.in_str_map, pi.in_switch };
+        }
+        if (pi.in_str_map && !pi.in_switch && pi.name != "LLAMA_VOCAB_PRE_TYPE_DEFAULT") {
+            pre_silent_reachable++;
+            LOG_ERR("LIVE-BUG PRETYPE-SILENT-DEFAULT: %s=%d is mapped from GGUF string but absent from switch(pre_type)\n",
+                    pi.name.c_str(), pi.val);
+        }
+    }
+    static constexpr size_t   EXPECTED_PT_COUNT = 67;
+    static constexpr uint64_t EXPECTED_PT_FNV   = 0x52402acb38c0a937ULL;
+    assert_cond(pre_infos.size() == EXPECTED_PT_COUNT && fnv1a_sorted(pt_lock_items) == EXPECTED_PT_FNV,
+            "Pre-type enum surface changed (expected 67 enums, hash 0x52402acb38c0a937); re-audit --template-surface");
+    assert_cond(pre_silent_reachable == 0,
+            "Found GGUF-reachable pre-type enum missing from switch(pre_type) (silent regex fallthrough)");
+
+    const std::map<std::string, std::pair<bool, bool>> expected_pt_gaps = {
+        { "LLAMA_VOCAB_PRE_TYPE_DEFAULT",  { true,  false } }, // intentional default fallthrough
+        { "LLAMA_VOCAB_PRE_TYPE_CHATGLM3", { false, false } }, // dead enum ("chatglm-bpe" -> CHATGLM4)
+        { "LLAMA_VOCAB_PRE_TYPE_LLAMA4",   { false, false } }, // dead enum ("llama4" -> GPT4O)
+        { "LLAMA_VOCAB_PRE_TYPE_PIXTRAL",  { false, false } }, // dead enum ("pixtral" -> TEKKEN)
+    };
+    assert_cond(actual_pt_gaps == expected_pt_gaps,
+            "Pre-type gap set changed (expected DEFAULT, CHATGLM3, LLAMA4, PIXTRAL)");
+
+    // ------------------------------------------------------------------
+    // Expected cell gaps (triaged Axis 6 findings; zero silent regressions)
+    // ------------------------------------------------------------------
+    struct gap_spec {
+        const char * layer;
+        const char * name;
+        size_t       inv;
+        const char * severity; // "DORMANT-BUG" or "BENIGN"
+        const char * reason;
+    };
+    const gap_spec expected_gaps[] = {
+        // L1 built-in gaps (18 cells)
+        { "L1-builtin", "deepseek-ocr",       4, "BENIGN",      "src/llama-chat.cpp:563-567 raw pass-through (no template)" },
+        { "L1-builtin", "deepseek-ocr",       6, "BENIGN",      "src/llama-chat.cpp:563-567 raw pass-through (ignores add_ass)" },
+        { "L1-builtin", "yandex",             0, "DORMANT-BUG", "src/llama-chat.cpp:708-718 silently drops system message" },
+        { "L1-builtin", "hunyuan-moe",        6, "DORMANT-BUG", "src/llama-chat.cpp:808-819 ignores add_ass; no assistant opener" },
+        { "L1-builtin", "hunyuan-vl",         6, "DORMANT-BUG", "src/llama-chat.cpp:846-861 ignores add_ass; emits user marker after user turn" },
+        { "L1-builtin", "orion",              6, "DORMANT-BUG", "src/llama-chat.cpp:401-420 ignores add_ass; always appends 'Assistant: </s>'" },
+        { "L1-builtin", "hunyuan-dense",      6, "BENIGN",      "src/llama-chat.cpp:830-845 ignores add_ass (always emits assistant opener on user turn)" },
+        { "L1-builtin", "llama2",             6, "BENIGN",      "src/llama-chat.cpp:300-335 ignores add_ass (always emits [/INST])" },
+        { "L1-builtin", "llama2-sys",         6, "BENIGN",      "src/llama-chat.cpp:300-335 ignores add_ass (always emits [/INST])" },
+        { "L1-builtin", "llama2-sys-bos",     6, "BENIGN",      "src/llama-chat.cpp:300-335 ignores add_ass (always emits [/INST])" },
+        { "L1-builtin", "llama2-sys-strip",   6, "BENIGN",      "src/llama-chat.cpp:300-335 ignores add_ass (always emits [/INST])" },
+        { "L1-builtin", "minicpm",            6, "BENIGN",      "src/llama-chat.cpp:521-532 ignores add_ass (always emits <AI>)" },
+        { "L1-builtin", "mistral-v1",         6, "BENIGN",      "src/llama-chat.cpp:274-298 ignores add_ass (always emits [/INST])" },
+        { "L1-builtin", "mistral-v3",         6, "BENIGN",      "src/llama-chat.cpp:274-298 ignores add_ass (always emits [/INST])" },
+        { "L1-builtin", "mistral-v3-tekken",  6, "BENIGN",      "src/llama-chat.cpp:274-298 ignores add_ass (always emits [/INST])" },
+        { "L1-builtin", "mistral-v7",         6, "BENIGN",      "src/llama-chat.cpp:258-273 ignores add_ass (always emits [/INST])" },
+        { "L1-builtin", "mistral-v7-tekken",  6, "BENIGN",      "src/llama-chat.cpp:258-273 ignores add_ass (always emits [/INST])" },
+        { "L1-builtin", "rwkv-world",         6, "BENIGN",      "src/llama-chat.cpp:616-630 ignores add_ass (always emits Assistant: on last user)" },
+        // L2 Jinja gaps (8 cells)
+        { "L2-jinja",   "CohereForAI-c4ai-command-r7b-12-2024-tool_use.jinja", 6, "DORMANT-BUG", "unconditionally appends chatbot turn opener regardless of add_generation_prompt (:156)" },
+        { "L2-jinja",   "fireworks-ai-llama-3-firefunction-v2.jinja",          6, "DORMANT-BUG", "unconditionally appends assistant header regardless of add_generation_prompt (:57)" },
+        { "L2-jinja",   "llama-cpp-rwkv-world.jinja",                          6, "DORMANT-BUG", "common/chat.cpp:1074-1076 omits add_generation_prompt=false; template defaults undefined->true (:1-2)" },
+        { "L2-jinja",   "upstage-Solar-Open-100B.jinja",                       6, "DORMANT-BUG", "common/chat.cpp:1074-1076 omits add_generation_prompt=false; template defaults undefined->true (:2)" },
+        { "L2-jinja",   "Mistral-Small-3.2-24B-Instruct-2506.jinja",           6, "BENIGN",      "classic [INST]...[/INST] format omits add_generation_prompt" },
+        { "L2-jinja",   "mistralai-Ministral-3-14B-Reasoning-2512.jinja",      6, "BENIGN",      "classic [INST]...[/INST] format omits add_generation_prompt" },
+        { "L2-jinja",   "mistralai-Mistral-Nemo-Instruct-2407.jinja",          6, "BENIGN",      "classic [INST]...[/INST] format omits add_generation_prompt" },
+        { "L2-jinja",   "unsloth-mistral-Devstral-Small-2507.jinja",           6, "BENIGN",      "classic [INST]...[/INST] format omits add_generation_prompt" },
+    };
+
+    using gap_key = std::tuple<std::string, std::string, size_t>;
+    std::map<gap_key, const gap_spec *> expected_map;
+    for (const auto & g : expected_gaps) {
+        expected_map[{ g.layer, g.name, g.inv }] = &g;
+    }
+
+    size_t c_pass = 0, c_fail = 0, c_na = 0, c_nc = 0;
+    size_t n_expected_hit = 0, n_dormant = 0, n_benign = 0;
+    std::set<gap_key> matched_keys;
+    for (const auto & r : rows) {
+        for (size_t i = 0; i < NUM_TMPL_INVS; ++i) {
+            if (r.st[i] == ts_status::NA) { c_na++; continue; }
+            if (r.st[i] == ts_status::NC) { c_nc++; continue; }
+            n_assertions++;
+            const gap_key k{ r.layer, r.name, i };
+            const auto git = expected_map.find(k);
+            if (r.st[i] == ts_status::PASS) {
+                c_pass++;
+                if (git != expected_map.end()) {
+                    n_stale_gaps++;
+                    LOG_ERR("STALE EXPECTED GAP (now PASS!): [%s | %s] %s — remove from expected_gaps\n",
+                            r.layer.c_str(), r.name.c_str(), TMPL_INV_NAMES[i]);
+                }
+            } else {
+                c_fail++;
+                if (git != expected_map.end()) {
+                    n_expected_hit++;
+                    matched_keys.insert(k);
+                    if (strcmp(git->second->severity, "DORMANT-BUG") == 0) n_dormant++;
+                    else n_benign++;
+                } else {
+                    n_unexpected_fails++;
+                    LOG_ERR("UNEXPECTED FAIL [%s | %s] %s: %s\n",
+                            r.layer.c_str(), r.name.c_str(), TMPL_INV_NAMES[i], r.msg[i].c_str());
+                }
+            }
+        }
+    }
+    for (const auto & kv : expected_map) {
+        if (!matched_keys.count(kv.first)) {
+            n_stale_gaps++;
+            LOG_ERR("STALE EXPECTED GAP (missing cell!): [%s | %s] %s\n",
+                    kv.second->layer, kv.second->name, TMPL_INV_NAMES[kv.second->inv]);
+        }
+    }
+
+    LOG("Template Surface Audit: L1=%zu (%zu map + %zu enum-only), L2=%zu (1 fallback + %zu bundled), Total=%zu x %zu invs = %zu cells\n",
+            builtin_names.size() + 1, builtin_names.size(), l1_missing_from_map,
+            1 + jinja_files.size(), jinja_files.size(),
+            rows.size(), NUM_TMPL_INVS, rows.size() * NUM_TMPL_INVS);
+    LOG("Cell Totals: PASS=%zu, FAIL=%zu (expected=%zu: %zu DORMANT-BUG + %zu BENIGN, unexpected=%zu), NA=%zu, NC=%zu, stale_gaps=%zu\n",
+            c_pass, c_fail, n_expected_hit, n_dormant, n_benign, n_unexpected_fails, c_na, c_nc, n_stale_gaps);
+    LOG("Pre-Types: total=%zu, in_str_map=%zu, in_switch=%zu, reachable_silent_default=%zu\n",
+            pre_infos.size(), pre_in_map, pre_in_sw, pre_silent_reachable);
+    LOG("Assertions=%zu, unexpected_fails=%zu, stale_gaps=%zu\n",
+            n_assertions, n_unexpected_fails, n_stale_gaps);
+
+    llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+    return (n_unexpected_fails == 0 && n_stale_gaps == 0) ? 0 : 1;
+#endif
+}
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -4176,6 +5049,7 @@ int main(int argc, char ** argv) {
     bool turbo_wht_graph = false;
     bool memory_delegation = false;
     bool graph_invariants = false;
+    bool template_surface = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -4251,6 +5125,8 @@ int main(int argc, char ** argv) {
             memory_delegation = true;
         } else if (strcmp(argv[i], "--graph-invariants") == 0) {
             graph_invariants = true;
+        } else if (strcmp(argv[i], "--template-surface") == 0) {
+            template_surface = true;
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -4280,6 +5156,9 @@ int main(int argc, char ** argv) {
         }
         if (graph_invariants) {
             return test_graph_invariants(arch_filter, seed, stdev, verbosity);
+        }
+        if (template_surface) {
+            return test_template_surface(arch_filter, verbosity);
         }
         return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
     } catch (const std::exception & err) {
