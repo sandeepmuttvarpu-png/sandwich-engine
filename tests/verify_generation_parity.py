@@ -30,8 +30,8 @@ import ctypes
 
 CANONICAL_PURE_SHA = "481b2a7aea43731e77979bca6631cfac9d32bd42d023d63c91552b245931a6aa"
 CANONICAL_FULL_SHA_BASELINE = "77e2b15be215db920cd2bb86ece4bea713f42954e302c2e396bb26239f12d74b"
-DEFAULT_PROMPT = "/home/sandeep/dev/the-mds/audit-20261112-131000/sandwich_bench_prompt.txt"
-DEFAULT_DRAFTER = "/home/sandeep/ai-models/drafters/Qwen3.6-35B-A3B-DFlash2-GGUF/Qwen3.6-35B-A3B-DFlash2-Q4_K_M.gguf"
+DEFAULT_PROMPT = os.environ.get("SANDWICH_PROMPT_FILE", os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")), "prompts", "sandwich_bench_prompt.txt"))
+DEFAULT_DRAFTER = os.path.join(os.environ.get("SANDWICH_MODEL_ROOT", ""), "drafters/Qwen3.6-35B-A3B-DFlash2-GGUF/Qwen3.6-35B-A3B-DFlash2-Q4_K_M.gguf")
 
 def get_cuda_vram_used_mib():
     try:
@@ -266,7 +266,7 @@ if __name__ == "__main__":
         if not ok:
             all_ok = False
 
-    out_file = "/home/sandeep/dev/sandwich/sandwich-engine/tests/diagnostics/generation_parity_report.json"
+    out_file = os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")), "tests/diagnostics/generation_parity_report.json")
     with open(out_file, "w") as f:
         json.dump(results, f, indent=2)
     print(f"\n[REPORT] Saved generation parity telemetry to: {out_file}")

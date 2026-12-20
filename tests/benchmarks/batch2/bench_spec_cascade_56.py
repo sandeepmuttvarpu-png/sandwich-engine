@@ -18,7 +18,7 @@ import sys
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ENGINE_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, "../../.."))
 LLAMA_CLI = os.path.join(ENGINE_ROOT, "build/bin/llama-cli")
-MODEL_PATH = "/home/sandeep/ai-models/dense/NVIDIA-Nemotron-3-Nano-4B-GGUF/NVIDIA-Nemotron-3-Nano-4B-Q6_K.gguf"
+MODEL_PATH = os.path.join(os.environ.get("SANDWICH_MODEL_ROOT", ""), "dense/NVIDIA-Nemotron-3-Nano-4B-GGUF/NVIDIA-Nemotron-3-Nano-4B-Q6_K.gguf")
 
 PROMPT = (
     "Repeat the lyrics: 1 little, 2 little, 3 little Indians. "

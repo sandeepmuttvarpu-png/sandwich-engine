@@ -15,8 +15,8 @@ import json
 import subprocess
 import numpy as np
 
-CLI_BIN = "/home/sandeep/dev/sandwich/sandwich-engine/build/bin/llama-cli"
-MODEL_PATH = "/home/sandeep/ai-models/dense/NVIDIA-Nemotron-3-Nano-4B-GGUF/NVIDIA-Nemotron-3-Nano-4B-Q6_K.gguf"
+CLI_BIN = os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "../../..")), "build/bin/llama-cli")
+MODEL_PATH = os.path.join(os.environ.get("SANDWICH_MODEL_ROOT", ""), "dense/NVIDIA-Nemotron-3-Nano-4B-GGUF/NVIDIA-Nemotron-3-Nano-4B-Q6_K.gguf")
 
 PROMPT = "In the deep void of interstellar space, ancient probes drift silently between galaxies."
 ANSI_RE = re.compile(r'\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])')
@@ -119,7 +119,7 @@ def main():
         "passed": passed,
         "verdict": verdict
     }
-    with open("/home/sandeep/dev/sandwich/sandwich-engine/tests/benchmarks/batch1/result_unrotated_kv_60.json", "w") as f:
+    with open(os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "../../..")), "tests/benchmarks/batch1/result_unrotated_kv_60.json"), "w") as f:
         json.dump(result_data, f, indent=2)
 
     return 0 if passed else 1

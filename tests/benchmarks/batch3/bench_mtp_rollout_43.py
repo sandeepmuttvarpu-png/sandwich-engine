@@ -18,7 +18,7 @@ import time
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ENGINE_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, "../../.."))
 LLAMA_CLI = os.path.join(ENGINE_ROOT, "build/bin/llama-cli")
-MODEL_PATH = "/home/sandeep/ai-models/moe/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf"
+MODEL_PATH = os.path.join(os.environ.get("SANDWICH_MODEL_ROOT", ""), "moe/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf")
 
 PROMPT = "Repeat the following sequence carefully: 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20"
 

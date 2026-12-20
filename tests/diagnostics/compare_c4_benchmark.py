@@ -9,11 +9,11 @@ import hashlib
 import ctypes
 import numpy as np
 
-BIN_ARM_A = "/home/sandeep/dev/sandwich/sandwich-engine-pre-regression/build/bin/llama-cli"
-BIN_ARM_B = "/home/sandeep/dev/sandwich/sandwich-engine/build/bin/llama-cli"
-MODEL_PATH = "/home/sandeep/ai-models/moe/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf"
-DRAFTER_PATH = "/home/sandeep/ai-models/drafters/Qwen3.6-35B-A3B-DFlash2-GGUF/Qwen3.6-35B-A3B-DFlash2-Q4_K_M.gguf"
-PROMPT_FILE = "/home/sandeep/dev/the-mds/audit-20261112-131000/sandwich_bench_prompt.txt"
+BIN_ARM_A = os.path.join(os.environ.get("SANDWICH_PRE_REPO", os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))), "build/bin/llama-cli")
+BIN_ARM_B = os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")), "build/bin/llama-cli")
+MODEL_PATH = os.path.join(os.environ.get("SANDWICH_MODEL_ROOT", ""), "moe/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf")
+DRAFTER_PATH = os.path.join(os.environ.get("SANDWICH_MODEL_ROOT", ""), "drafters/Qwen3.6-35B-A3B-DFlash2-GGUF/Qwen3.6-35B-A3B-DFlash2-Q4_K_M.gguf")
+PROMPT_FILE = os.environ.get("SANDWICH_PROMPT_FILE", os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")), "prompts", "sandwich_bench_prompt.txt"))
 CANONICAL_PURE_SHA = "481b2a7aea43731e77979bca6631cfac9d32bd42d023d63c91552b245931a6aa"
 
 def get_cuda_vram_bytes():

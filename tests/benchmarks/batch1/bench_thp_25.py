@@ -13,7 +13,7 @@ import time
 import subprocess
 import numpy as np
 
-BINARY = "/home/sandeep/dev/sandwich/sandwich-engine/tests/benchmarks/batch1/bench_thp_25_bin"
+BINARY = os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "../../..")), "tests/benchmarks/batch1/bench_thp_25_bin")
 
 def run_arm(arm_id, size_mb=512):
     res = subprocess.run([BINARY, str(arm_id), str(size_mb)], capture_output=True, text=True, check=True)
@@ -92,7 +92,7 @@ def main():
         "verdict": verdict
     }
     import json
-    with open("/home/sandeep/dev/sandwich/sandwich-engine/tests/benchmarks/batch1/result_thp_25.json", "w") as f:
+    with open(os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "../../..")), "tests/benchmarks/batch1/result_thp_25.json"), "w") as f:
         json.dump(result_data, f, indent=2)
 
     return 0 if passed else 1

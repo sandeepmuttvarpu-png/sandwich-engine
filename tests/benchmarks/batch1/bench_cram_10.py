@@ -16,8 +16,8 @@ import urllib.request
 import subprocess
 import numpy as np
 
-SERVER_BIN = "/home/sandeep/dev/sandwich/sandwich-engine/build/bin/llama-server"
-MODEL_PATH = "/home/sandeep/ai-models/dense/NVIDIA-Nemotron-3-Nano-4B-GGUF/NVIDIA-Nemotron-3-Nano-4B-Q6_K.gguf"
+SERVER_BIN = os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "../../..")), "build/bin/llama-server")
+MODEL_PATH = os.path.join(os.environ.get("SANDWICH_MODEL_ROOT", ""), "dense/NVIDIA-Nemotron-3-Nano-4B-GGUF/NVIDIA-Nemotron-3-Nano-4B-Q6_K.gguf")
 PORT = 8094
 URL = f"http://127.0.0.1:{PORT}"
 
@@ -156,7 +156,7 @@ def main():
         "passed": passed,
         "verdict": verdict
     }
-    with open("/home/sandeep/dev/sandwich/sandwich-engine/tests/benchmarks/batch1/result_cram_10.json", "w") as f:
+    with open(os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "../../..")), "tests/benchmarks/batch1/result_cram_10.json"), "w") as f:
         json.dump(result_data, f, indent=2)
 
     return 0 if passed else 1

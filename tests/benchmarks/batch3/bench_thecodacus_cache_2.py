@@ -18,7 +18,7 @@ import time
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ENGINE_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, "../../.."))
 LLAMA_CLI = os.path.join(ENGINE_ROOT, "build/bin/llama-cli")
-MODEL_PATH = "/home/sandeep/ai-models/moe/DeepSeek-Coder-V2-Lite-Instruct-GGUF/DeepSeek-Coder-V2-Lite-Instruct-IQ3_XXS.gguf"
+MODEL_PATH = os.path.join(os.environ.get("SANDWICH_MODEL_ROOT", ""), "moe/DeepSeek-Coder-V2-Lite-Instruct-GGUF/DeepSeek-Coder-V2-Lite-Instruct-IQ3_XXS.gguf")
 
 PROMPT = "Write a python function to compute fibonacci numbers"
 

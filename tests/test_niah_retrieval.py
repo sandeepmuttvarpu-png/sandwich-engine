@@ -14,9 +14,9 @@ import time
 import json
 import re
 
-BIN_DIR = "/home/sandeep/dev/sandwich/sandwich-cpp/build/bin"
+BIN_DIR = os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")), "build/bin")
 CLI_BIN = os.path.join(BIN_DIR, "llama-cli")
-OUTPUT_JSON = "/home/sandeep/dev/niah_retrieval_results.json"
+OUTPUT_JSON = os.path.join(os.environ.get("SANDWICH_OUTPUT_DIR", os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))), "niah_retrieval_results.json")
 
 SECRET_NEEDLE = "The secret verification passkey for Project Sandwich is: [SANDWICH-128K-RETRIEVAL-VERIFIED]."
 QUESTION = "What is the secret verification passkey for Project Sandwich? Reply only with the passkey enclosed in brackets."
