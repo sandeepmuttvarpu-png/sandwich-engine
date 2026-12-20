@@ -55,12 +55,12 @@ jobs:
 
       - name: Build scoped universality and dispatch targets
         run: |
-          # Note: test-sandwich-dispatch is excluded from the CPU-only job because
+          # Note: test-sandwich-dispatch and test-sandwich-dispatch-parity (which
+          # execs `sandwich`) are excluded from the CPU-only job because
           # src/dispatch/roofline_bench.cpp unconditionally includes <cuda_runtime.h>
-          # and ggml-cuda.h (it runs in the full local CUDA-enabled ctest gate).
+          # and ggml-cuda.h (both run in the full local CUDA-enabled ctest gate).
           cmake --build build --target \
             test-llama-archs \
-            test-sandwich-dispatch-parity \
             test-moe-cache-shares \
             test-arg-parser \
             -j$(nproc)
@@ -73,8 +73,7 @@ jobs:
           ./build/bin/test-llama-archs --quant-surface
           ./build/bin/test-llama-archs --rope-surface
 
-      - name: Run dispatch parity, cache, and arg-parser tests
+      - name: Run cache and arg-parser tests
         run: |
-          ./build/bin/test-sandwich-dispatch-parity
           ./build/bin/test-moe-cache-shares
           ./build/bin/test-arg-parser
