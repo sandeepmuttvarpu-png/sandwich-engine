@@ -13,9 +13,9 @@ import subprocess
 import re
 import json
 
-BIN_BENCH = "/home/sandeep/dev/sandwich/sandwich-cpp/build/bin/llama-bench"
-BIN_CLI = "/home/sandeep/dev/sandwich/sandwich-cpp/build/bin/llama-cli"
-MODEL_PATH = "/home/sandeep/ai-models/moe/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf"
+BIN_BENCH = os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")), "build/bin/llama-bench")
+BIN_CLI = os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")), "build/bin/llama-cli")
+MODEL_PATH = os.path.join(os.environ.get("SANDWICH_MODEL_ROOT", ""), "moe/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf")
 
 # Verified Baseline (Vanilla llama.cpp, FP16 KV, no async CPU overlap, fit target 6500)
 BASELINE_PP = 131.65
@@ -138,7 +138,7 @@ TECHNIQUES = [
         "id": 15,
         "name": "LFM2 Hybrid Recurrent State Rollback",
         "type": "test_binary",
-        "binary": "/home/sandeep/dev/sandwich/sandwich-cpp/build/bin/test-recurrent-state-rollback",
+        "binary": os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")), "build/bin/test-recurrent-state-rollback"),
         "category": "Speculative Decoding",
         "desc": "Bit-exact recurrent state checkpointing and speculative rollback"
     },
@@ -146,7 +146,7 @@ TECHNIQUES = [
         "id": 16,
         "name": "Offline Routing Trace Utility (llama-moe-trace)",
         "type": "test_binary",
-        "binary": "/home/sandeep/dev/sandwich/sandwich-cpp/build/bin/llama-moe-trace",
+        "binary": os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")), "build/bin/llama-moe-trace"),
         "args": ["--help"],
         "category": "Diagnostics & Tooling",
         "desc": "Generates activation frequency CSV profiles for MoE expert ranking"
@@ -155,7 +155,7 @@ TECHNIQUES = [
         "id": 17,
         "name": "Modern Web UI & Telemetry HUD",
         "type": "ui_verify",
-        "path": "/home/sandeep/dev/sandwich/sandwich-cpp/tools/server/public/index.html",
+        "path": os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")), "tools/server/public/index.html"),
         "category": "Server & UI",
         "desc": "Lightweight, 100% functional vanilla-style Web UI with Live Context & Slot Inspector"
     },
@@ -722,7 +722,7 @@ def main():
         "techniques": results
     }
 
-    out_json_path = "/home/sandeep/dev/sandwich/sandwich-cpp/docs/benchmarks/ablation_results.json"
+    out_json_path = os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")), "docs/benchmarks/ablation_results.json")
     os.makedirs(os.path.dirname(out_json_path), exist_ok=True)
     with open(out_json_path, "w") as f:
         json.dump(out_data, f, indent=2)

@@ -12,9 +12,9 @@ import subprocess
 import re
 import json
 
-BIN_BENCH = "/home/sandeep/dev/sandwich/sandwich-cpp/build/bin/llama-bench"
-BIN_CLI = "/home/sandeep/dev/sandwich/sandwich-cpp/build/bin/llama-cli"
-MODEL_PATH = "/home/sandeep/ai-models/moe/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf"
+BIN_BENCH = os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")), "build/bin/llama-bench")
+BIN_CLI = os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")), "build/bin/llama-cli")
+MODEL_PATH = os.path.join(os.environ.get("SANDWICH_MODEL_ROOT", ""), "moe/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf")
 
 # Maximum squeezed VRAM allocation: 7600 MiB (leaves ~199 MiB safety margin below 7799 MiB)
 SQUEEZED_FITT = "7600"
@@ -240,7 +240,7 @@ def main():
         "techniques": results
     }
 
-    out_file = "/home/sandeep/dev/sandwich/sandwich-cpp/docs/benchmarks/ablation_results_squeezed.json"
+    out_file = os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")), "docs/benchmarks/ablation_results_squeezed.json")
     with open(out_file, "w") as f:
         json.dump(out_data, f, indent=2)
 
