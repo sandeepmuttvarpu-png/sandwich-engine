@@ -34,7 +34,7 @@ State-of-the-art open-weights models increasingly adopt **Mixture-of-Experts (Mo
  │  • 2Q Active MoE Slab ($A_m$ Frequent 75% | $A_{1\text{in}}$ Probation 25%)   │
  │  • Fused TurboQuant MMA FlashAttention (turbo4 / turbo3 / turbo2)           │
  │  • VRAM-Pinned Speculative Drafter (e.g., DFlash2) drafting at 180+ tok/s    │
- │  • 7,100 MB Compositor Safety Guard (Prevents GUI desktop display crashes)   │
+ │  • 7,323 MiB Convention (b) VRAM Ceiling (Prevents desktop compositor OOM)   │
  └──────────────────────────────────────┬──────────────────────────────────────┘
                                         │ ▲ Pinned DMA Ring Buffer
                                         │ │ (`cudaHostRegister` Zero-Copy)
@@ -71,9 +71,8 @@ Speculative decoding typically bottlenecks over PCIe when both draft and target 
 * **Empirical Validation:** 
   * Host-Injected Drafter (`-ngld 0`): Primary basis (warm-4): **24.53 ± 0.19 tok/s** ($D = 2.57 \pm 0.02$ s; statistically indistinguishable from pre-regression baseline $24.35 \pm 0.17$ tok/s, $\Delta T = -20$ ms $< 2\sigma_{\text{comb}} = 55.9$ ms, $\Delta t = +0.18$ tok/s $< 2\sigma_{\text{comb}} = 0.51$ tok/s). Cold-start initial generation exhibits a 4.7% penalty before GPU kernel caching and weight pages stabilize (baseline run 1: 23.2 tok/s, $D = 2.72$ s vs 24.35 tok/s warm; all-5 means: current main $24.58 \pm 0.20$ tok/s vs baseline $24.12 \pm 0.54$ tok/s on Linux 7.3.5 / NVIDIA 620.73.04; historical $25.34 \pm 0.26$ tok/s tagged to original Linux 6.18-zen environment).
   * VRAM-Pinned Drafter (`-ngld 99`): **28.62 ± 0.45 tok/s** (+16.4% net speedup over host-injected drafter, verified under interleaved $n=5$ ablation).
-  * **Recommended default on 8 GB GPUs: `-ngld 99`** (VRAM-pinned drafter) — leaves 524 MiB headroom
-    below the 7,100 MiB compositor guard at 16 MoE cache slots (peak 6,576 MiB).
-  * **Issue #4 Disposition (Closed as Premise-Invalid):** Empirical cudaEvent crossover sweeps across all query batch sizes ($q_1 \in \{1, 4, 8\}$) disproved the premise that sparse FlashAttention was faster than dense MMA (dense wins by 13.5% at $q_1=1$, 36.7% at $q_1=4$, 8.3% at $q_1=8$). Commit `46c37169f` routed to the faster kernel. Explicit role assignment (`src5_role`) was added to `build_attn_mha` to eliminate shape-guessing heuristics, and indirect row gathering (`indices`) was corrected in `fattn-mma-f16.cuh`, passing all 76 CTests (100%) and resolving backend ops ([Issue #4 CLOSED](https://github.com/sandeepmuttvarpu-png/sandwich-engine/issues/4)).
+  * **Recommended default on 8 GB GPUs: `-ngld 99`** (VRAM-pinned drafter) — certified C4 peak VRAM **6,614 MiB** below the **7,323 MiB** Convention (b) ceiling (709 MiB headroom; Pure Token SHA256 `481b2a7aea43731e77979bca6631cfac9d32bd42d023d63c91552b245931a6aa`).
+  * **GitHub Issue Status:** Open issues `#2` (`plamo3-dense` NMSE), `#4` (CUDA `src[5]` vs `kv_rows` refactor), `#6` (minor MoE NMSE), and `#7` (`state_load` NMSE) remain tracked as deferred GPU work; issues `#1`, `#3`, and `#5` are closed.
 
 ### 4. TurboQuant Polar Lloyd-Max KV Cache Compression
 At extended context lengths (32k–128k), standard FP16 or quantized KV caches consume excessive memory and suffer from attention-sink degradation. Sandwich Engine incorporates **TurboQuant** (`turbo4`, `turbo3`, `turbo2`) utilizing:
@@ -127,11 +126,16 @@ Sandwich Engine enforces a rigorous 4-tier truth scoring methodology across its 
 * **Authoritative Close-Out Score:** **53.00 / 74 (0.716)** (Phase 2 Batch 4 Promotion)
 * **Structural Single-Node Physical Ceiling:** **0.915** (67.70 / 74)
 * **Current Model Family Ceiling:** **0.866** (64.05 / 74)
-* **CTest Verification Suite:** **80 passing out of 80 (100% pass rate, 0 exclusions, 0 compiler warnings)**
-  * *Test #16 (`test-tokenizers-ggml-vocabs`):* PASS (Verified passing across all 11 binary GGUF vocabulary models).
-  * *Test #37 (`test-conversion-fp8`):* PASS (Verified passing across all 15 FP8 conversion and quantization tests).
-  * *Test #33 (`test-llama-context`):* PASS (Issues #2–#7 closed).
-  * *Model Coverage Note (`Qwen3.8-Flash-Next` / `qwen4exp`):* Explicit configuration generates coherent text cleanly after the `ggml_gallocr` `size_max` aliasing fix (`560f20137`); auto-dispatch (`--sandwich-auto`) VRAM exhaustion on 8 GB GPUs remains tracked as an open planner issue.
+* **CTest Verification Suite:** **87 total** (`77` CPU subset + `10` GPU tests), including **5 CPU-only surface suites** (`~6,480+` assertions: `test-memory-delegation`, `test-graph-invariants`, `test-template-surface`, `test-quant-surface`, `test-rope-surface`).
+* **Universality Instrumentation Status:** **`5.5 of 10` CPU-instrumented** (Axes 1, 2, 4, 6, 7 instrumented; Axis 3 `PARTIAL` descriptor half only). Remaining `4.5 / 10` requires GPU/weights/upstream oracle (Axis 3 GPU op half via `test-backend-ops`, Axis 5 upstream oracle, Axes 8–10 multimodal/speculation/numerical).
+* **Current Measured Profiles (8 GB RTX 5050 Laptop GPU, 24 GB DDR5, NVMe):**
+  * *Certified C4 (`Qwen3.6-35B-A3B` + `DFlash2 -ngld 99`, `GGML_CUDA_PDL=0`):* peak VRAM **`6,614 MiB`** (`<= 7,323 MiB` Conv(b)), Pure Token SHA256 **`481b2a7aea43731e77979bca6631cfac9d32bd42d023d63c91552b245931a6aa`** (`~426–455 t/s` prefill / `~30.0–31.3 t/s` decode).
+  * *`Qwen3.8-Flash-Next` (`qwen4exp`, analytic `ub 512`):* **`13.8 t/s` prefill / `2.8 t/s` decode** (`Conv(b) = 7,267.13 MiB <= 7,323 MiB`; CPU-compute-bound on host `IQ3_XXS` expert matmul).
+  * *`Qwen4-35B-A3B` (`qwen4exp` + Q8_0 Engram):* **`123.2 t/s` prefill / `44.20 t/s` decode** `(96.4% expert coverage, T3=0, SANDWICH_LAZY_RESERVE_MB=4096)` — note **`4096` is NOT the default**; default reserve is `min(lazy/2, 8 GiB) = 8 GiB` (~`60%` coverage), which yields **`~25 t/s`** decode.
+* **Known Gaps & Open Findings (Tracked, Not Overclaimed):**
+  * *Fixed:* `dynamic_yarn` no longer overrides an explicit `--rope-scaling none` (9 Tier-B `--rope-surface` cells promoted to strict `PASS`; `UNSPECIFIED` retains dynamic scaling).
+  * *Open GitHub Issues:* `#2`, `#4`, `#6`, `#7` (NMSE divergences & CUDA `src[5]` refactor).
+  * *Open `DORMANT-BUG` Clusters:* Axis 4 (`8` composite-memory partial delegations), Axis 2 (`deepseek4`/`deepseek41` padded `TURBO4` reshape `GGML_ASSERT`s, `minimax-m3.cpp:197-207` direct `ggml_flash_attn_ext` bypassing `build_attn_mha`, `t5 x TURBO4` `SIGSEGV`), Axis 6 (`LLM_CHAT_TEMPLATE_DOTS1` missing map, silent arch-to-ChatML fallback, `common/chat.cpp:1074-1076` omitting `add_generation_prompt=false`, `4` L1 + `2` L2 `GenPrompt`/`SysUser` gaps), Axis 3 CPU slice (`26` unclassified `blk.*` configs folded into `attn_weight_bytes`), Axis 7 (`5` representative archs missing `rope_long`/`rope_short` tensors under `longrope`, `baichuan` ALiBi declared `NORM`).
 
 For complete audit ledgers, reproduction scripts, and tier breakdowns, refer to [docs/techniques.md](docs/techniques.md) and [docs/audit/](docs/audit/).
 
@@ -205,8 +209,8 @@ sandwich run -m /path/to/target-model.gguf \
 
 ### Empirical Performance & Headroom Verification
 * **VRAM-Pinned Speculative Drafter (`-ngld 99`):** Fully offloads the speculative draft model into GPU VRAM while the host manages target MoE layers.
-* **Measured Throughput:** **32.18 ± 0.26 tok/s** decode (warm-4 unpolled $n=5$; single runs up to **33.0 tok/s**, prompt prefill **468.50 ± 4.09 tok/s**, `5/5` certified SHA matches), preserving a clear speedup over host-injected drafting (`-ngld 0` at 24.53 ± 0.19 tok/s).
-* **Guaranteed Headroom:** Peak physical VRAM is strictly **6,576 MiB** (at 16 MoE cache slots), preserving **524 MiB safety headroom** below the 7,100 MiB OS compositor guard ceiling. Peak VmHWM remains bounded at 13,936 MiB.
+* **Measured Throughput:** Certified C4 profile runs **~426–455 tok/s** prefill and **~30.0–31.3 tok/s** decode on Qwen3.6-35B-A3B + DFlash2 (`-ngld 99`, `GGML_CUDA_PDL=0`).
+* **Guaranteed Headroom:** Peak physical VRAM is **6,614 MiB** below the **7,323 MiB** Convention (b) ceiling (`709 MiB` headroom).
 * **Token Parity:** 100% bit-identical token stream verified (SHA256: `481b2a7aea43731e77979bca6631cfac9d32bd42d023d63c91552b245931a6aa`).
 
 ---
