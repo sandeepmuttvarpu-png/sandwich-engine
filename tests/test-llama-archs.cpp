@@ -210,6 +210,7 @@ static void usage(char ** argv) {
     LOG("  --graph-invariants       Audit (arch x KV policy) x graph-construction invariants in fork-isolated CPU children\n");
     LOG("  --template-surface       Audit Layer 1/2 chat templates and tokenizer pre-type tables (weight-free CPU)\n");
     LOG("  --quant-surface          Audit Axis 3 CPU slice: descriptor quant classification vs synthetic graph\n");
+    LOG("  --rope-surface           Audit Axis 7: RoPE type x scaling surface & op_params decoding (two-tier CPU)\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -5854,6 +5855,707 @@ static int test_quant_surface(const std::string & arch_filter, const size_t seed
     return (n_unexpected_fails == 0 && n_stale_gaps == 0) ? 0 : 1;
 }
 
+namespace rope_surface_audit {
+
+// Decoded from ggml/src/ggml.c:4405-4416 (ggml_rope_impl)
+struct rope_op_params {
+    int32_t n_past      = 0;  // params[0]
+    int32_t n_dims      = 0;  // params[1]
+    int32_t mode        = 0;  // params[2]
+    int32_t no_trunc    = 0;  // params[3]
+    int32_t n_ctx_orig  = 0;  // params[4]
+    float   freq_base   = 0;  // params[5]
+    float   freq_scale  = 0;  // params[6]
+    float   ext_factor  = 0;  // params[7]
+    float   attn_factor = 0;  // params[8]
+    float   beta_fast   = 0;  // params[9]
+    float   beta_slow   = 0;  // params[10]
+    int32_t sections[4] = {}; // params[11..14]
+};
+
+static rope_op_params decode_rope_op_params(const struct ggml_tensor * node) {
+    rope_op_params r;
+    int32_t p[16] = {};
+    std::memcpy(p, node->op_params, sizeof(p));
+    r.n_past     = p[0];
+    r.n_dims     = p[1];
+    r.mode       = p[2];
+    r.no_trunc   = p[3];
+    r.n_ctx_orig = p[4];
+    std::memcpy(&r.freq_base,   p +  5, sizeof(float));
+    std::memcpy(&r.freq_scale,  p +  6, sizeof(float));
+    std::memcpy(&r.ext_factor,  p +  7, sizeof(float));
+    std::memcpy(&r.attn_factor, p +  8, sizeof(float));
+    std::memcpy(&r.beta_fast,   p +  9, sizeof(float));
+    std::memcpy(&r.beta_slow,   p + 10, sizeof(float));
+    std::memcpy(r.sections,     p + 11, sizeof(int32_t) * 4);
+    return r;
+}
+
+static const char * rope_type_name(int t) {
+    switch (t) {
+        case LLAMA_ROPE_TYPE_NONE:   return "NONE";
+        case LLAMA_ROPE_TYPE_NORM:   return "NORM";
+        case LLAMA_ROPE_TYPE_NEOX:   return "NEOX";
+        case LLAMA_ROPE_TYPE_MROPE:  return "MROPE";
+        case LLAMA_ROPE_TYPE_VISION: return "VISION";
+        case LLAMA_ROPE_TYPE_IMROPE: return "IMROPE";
+        default:                     return "UNKNOWN";
+    }
+}
+
+static const char * scaling_type_name(llama_rope_scaling_type t) {
+    switch (t) {
+        case LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED: return "UNSPECIFIED";
+        case LLAMA_ROPE_SCALING_TYPE_NONE:        return "NONE";
+        case LLAMA_ROPE_SCALING_TYPE_LINEAR:      return "LINEAR";
+        case LLAMA_ROPE_SCALING_TYPE_YARN:        return "YARN";
+        case LLAMA_ROPE_SCALING_TYPE_LONGROPE:    return "LONGROPE";
+        default:                                  return "UNKNOWN";
+    }
+}
+
+static const char * RINV_NAMES[] = {
+    "Type_Match",
+    "Dims_Sections",
+    "Pos_Tensor",
+    "Scaling_Params",
+    "Partial_Rope",
+    "LongCtx_Graph",
+    "LongCtx_Num",
+};
+static constexpr size_t NUM_RINVS = sizeof(RINV_NAMES) / sizeof(RINV_NAMES[0]);
+
+enum class r_status : uint8_t {
+    PASS = 0,
+    FAIL = 1,
+    NA   = 2,
+    NC   = 3,
+};
+
+struct rope_child_pkt {
+    int32_t  rc = 0; // 0=ok, 1=no_ctx, 2=err, 3=signal
+    int32_t  decl_rope_type = -99;
+    int32_t  decl_scaling_type = -99;
+    int32_t  obs_rope_mode = -99;
+    uint32_t n_rope = 0;
+    uint32_t n_ctx_train = 0;
+    uint32_t n_ctx_used  = 0;
+    int32_t  obs_n_dims = 0;
+    int32_t  obs_head_dim = 0;
+    int32_t  obs_n_ctx_orig = 0;
+    float    obs_freq_scale = 0.0f;
+    float    obs_ext_factor = 0.0f;
+    float    obs_attn_factor = 0.0f;
+    float    obs_beta_fast = 0.0f;
+    float    obs_beta_slow = 0.0f;
+    int32_t  obs_sections[4] = {};
+    int32_t  obs_src2_kind = 0; // 0=none, 1=rope_short, 2=rope_long, 3=rope_freqs, 4=other
+    uint8_t  has_rope_short_t = 0;
+    uint8_t  has_rope_long_t  = 0;
+    uint8_t  has_rope_freqs_t = 0;
+    uint8_t  status[NUM_RINVS] = {};
+    char     detail[NUM_RINVS][220] = {};
+    char     ctx_err[220] = {};
+};
+
+static void rset(rope_child_pkt & p, size_t i, r_status st, const std::string & msg = "") {
+    p.status[i] = static_cast<uint8_t>(st);
+    snprintf(p.detail[i], sizeof(p.detail[i]), "%s", msg.c_str());
+}
+
+static void rfail(rope_child_pkt & p, size_t i, const std::string & msg) {
+    if (p.status[i] != static_cast<uint8_t>(r_status::FAIL)) {
+        rset(p, i, r_status::FAIL, msg);
+    }
+}
+
+struct tier_b_opts {
+    bool                    active = false;
+    llama_rope_scaling_type scaling = LLAMA_ROPE_SCALING_TYPE_NONE;
+    bool                    long_ctx = false;       // false: n_ctx=64, pos={0,16,32,48}; true: n_ctx=256, pos={0,64,128,200}
+    bool                    force_partial = false;  // set n_rot = head_dim / 2 (even)
+};
+
+static rope_child_pkt run_rope_child(
+        const graph_inv_audit::target_cfg & tgt,
+        const tier_b_opts & opts,
+        ggml_backend_dev_t cpu_dev,
+        size_t seed,
+        float stdev) {
+    rope_child_pkt pkt;
+#if defined(__unix__) || defined(__APPLE__)
+    int pipefd[2] = {-1, -1};
+    if (pipe(pipefd) != 0) {
+        pkt.rc = 2; snprintf(pkt.ctx_err, sizeof(pkt.ctx_err), "pipe() failed"); return pkt;
+    }
+    fflush(nullptr);
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]); close(pipefd[1]);
+        pkt.rc = 2; snprintf(pkt.ctx_err, sizeof(pkt.ctx_err), "fork() failed"); return pkt;
+    }
+    if (pid == 0) {
+        close(pipefd[0]);
+        rope_child_pkt cp;
+        for (size_t i = 0; i < NUM_RINVS; ++i) rset(cp, i, r_status::PASS);
+        rset(cp, 6, r_status::NC, "numerical long-context position accuracy requires real model weights");
+
+        struct log_cap_t { char last_err[220] = {}; } lcap;
+        llama_log_set([](ggml_log_level level, const char * text, void * ud) {
+            if (level == GGML_LOG_LEVEL_ERROR && text && *text) {
+                auto * lc = static_cast<log_cap_t *>(ud);
+                std::string s(text);
+                while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+                snprintf(lc->last_err, sizeof(lc->last_err), "%s", s.c_str());
+            }
+        }, &lcap);
+
+        try {
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(tgt.arch, tgt.moe);
+            if (tgt.arch == LLM_ARCH_BAILINGMOE3) {
+                GGML_ASSERT(gguf_remove_key(gguf_ctx.get(), "bailingmoe3.kda.safe_gate") >= 0);
+            }
+            const bool is_long_positions = !opts.active || opts.long_ctx;
+            // Respect GGML_PAD(cparams.n_ctx, 256) at src/llama-context.cpp:496 so LONGROPE actually
+            // exercises short (n_ctx_seq=256 <= 256) vs long (n_ctx_seq=512 > 256) in Tier B!
+            const uint32_t target_ctx = opts.active ? (opts.long_ctx ? 512u : 256u) : 256u;
+            std::vector<llama_pos> positions = opts.active
+                ? (opts.long_ctx ? std::vector<llama_pos>{ 0, 128, 256, 400 }
+                                 : std::vector<llama_pos>{ 0,  64, 128, 200 })
+                : std::vector<llama_pos>{ 0, 64, 128, 200 };
+            (void) is_long_positions;
+
+            if (opts.active) {
+                kv_writer ms(tgt.arch, gguf_ctx.get());
+                ms.add_kv(LLM_KV_CONTEXT_LENGTH, uint32_t(256));
+                ms.add_kv(LLM_KV_ROPE_SCALING_TYPE,
+                    opts.scaling == LLAMA_ROPE_SCALING_TYPE_NONE ? "none" :
+                    opts.scaling == LLAMA_ROPE_SCALING_TYPE_LINEAR ? "linear" :
+                    opts.scaling == LLAMA_ROPE_SCALING_TYPE_YARN ? "yarn" : "longrope");
+                ms.add_kv(LLM_KV_ROPE_SCALING_ORIG_CTX_LEN, uint32_t(256));
+                if (opts.scaling != LLAMA_ROPE_SCALING_TYPE_NONE) {
+                    ms.add_kv(LLM_KV_ROPE_SCALING_FACTOR, 2.0f);
+                }
+                if (opts.scaling == LLAMA_ROPE_SCALING_TYPE_YARN) {
+                    ms.add_kv(LLM_KV_ROPE_SCALING_YARN_EXT_FACTOR, 1.0f);
+                    ms.add_kv(LLM_KV_ROPE_SCALING_YARN_BETA_FAST, 32.0f);
+                    ms.add_kv(LLM_KV_ROPE_SCALING_YARN_BETA_SLOW,  1.0f);
+                }
+                if (opts.force_partial && tgt.arch != LLM_ARCH_DEEPSEEK2) {
+                    // deepseek2 MLA is already natively partial (n_embd_head_qk_nope >= 1).
+                    // For qwen2vl / qwen35 / glm4, set n_rot = head_dim / 2 and clamp M-RoPE sections.
+                    const std::string pfx = std::string(llama_arch_name(tgt.arch)) + ".";
+                    const int64_t kl_id = gguf_find_key(gguf_ctx.get(), (pfx + "attention.key_length").c_str());
+                    uint32_t hd = 0;
+                    if (kl_id >= 0) {
+                        hd = gguf_get_val_u32(gguf_ctx.get(), kl_id);
+                    } else {
+                        const int64_t em_id = gguf_find_key(gguf_ctx.get(), (pfx + "embedding_length").c_str());
+                        const int64_t hc_id = gguf_find_key(gguf_ctx.get(), (pfx + "attention.head_count").c_str());
+                        if (em_id >= 0 && hc_id >= 0 && gguf_get_val_u32(gguf_ctx.get(), hc_id) > 0) {
+                            hd = gguf_get_val_u32(gguf_ctx.get(), em_id) / gguf_get_val_u32(gguf_ctx.get(), hc_id);
+                        }
+                    }
+                    if (hd >= 8) {
+                        uint32_t partial = (hd / 2) & ~1u;
+                        if (tgt.arch == LLM_ARCH_QWEN2VL || tgt.arch == LLM_ARCH_QWEN35 || tgt.arch == LLM_ARCH_GLM4) {
+                            const uint32_t s0 = (partial / 4) & ~1u;
+                            const uint32_t s1 = s0;
+                            const uint32_t s2 = partial - s0 - s1;
+                            ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS, std::vector<uint32_t>{ s0, s1, s2, 0 });
+                        }
+                        ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT, partial);
+                    }
+                }
+            }
+
+            llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, { cpu_dev });
+            const llama_rope_type rtype = llama_model_rope_type(model.get());
+            cp.decl_rope_type    = static_cast<int32_t>(rtype);
+            cp.decl_scaling_type = static_cast<int32_t>(model->hparams.rope_scaling_type_train);
+            cp.n_ctx_train       = model->hparams.n_ctx_train;
+            cp.n_ctx_used        = target_ctx;
+
+            if (!model->layers.empty()) {
+                cp.has_rope_short_t = (model->layers[0].rope_short != nullptr) ? 1 : 0;
+                cp.has_rope_long_t  = (model->layers[0].rope_long  != nullptr) ? 1 : 0;
+                cp.has_rope_freqs_t = (model->layers[0].rope_freqs != nullptr) ? 1 : 0;
+            }
+
+            llama_context_params ctx_params = llama_context_default_params();
+            ctx_params.n_ctx           = target_ctx;
+            ctx_params.n_batch         = 64;
+            ctx_params.n_ubatch        = 64;
+            ctx_params.n_seq_max       = (tgt.arch == LLM_ARCH_T5) ? 1 : 4;
+            ctx_params.kv_unified      = (tgt.arch != LLM_ARCH_T5);
+            ctx_params.n_threads       = 2;
+            ctx_params.n_threads_batch = 2;
+            ctx_params.type_k          = GGML_TYPE_F16;
+            ctx_params.type_v          = GGML_TYPE_F16;
+            ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            if (opts.active) {
+                ctx_params.rope_scaling_type = opts.scaling;
+                if (opts.scaling == LLAMA_ROPE_SCALING_TYPE_LINEAR || opts.scaling == LLAMA_ROPE_SCALING_TYPE_YARN) {
+                    // Explicit ratio n_ctx_train/n_ctx = 256/512 = 0.5 when long_ctx, else 1.0f
+                    ctx_params.rope_freq_scale = opts.long_ctx ? 0.5f : 1.0f;
+                } else {
+                    ctx_params.rope_freq_scale = 0.0f;
+                }
+                if (opts.scaling == LLAMA_ROPE_SCALING_TYPE_YARN) {
+                    ctx_params.yarn_orig_ctx   = 256;
+                    ctx_params.yarn_ext_factor = 1.0f;
+                    ctx_params.yarn_beta_fast  = 32.0f;
+                    ctx_params.yarn_beta_slow  = 1.0f;
+                }
+            }
+
+            graph_inv_audit::node_capture_t cap;
+            ctx_params.cb_eval           = graph_inv_audit::graph_node_capture_cb;
+            ctx_params.cb_eval_user_data = &cap;
+
+            llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+            if (!lctx) {
+                cp.rc = 1;
+                snprintf(cp.ctx_err, sizeof(cp.ctx_err), "%s",
+                        lcap.last_err[0] ? lcap.last_err : "llama_init_from_model returned nullptr");
+            } else {
+                const bool encode_model =
+                    tgt.arch == LLM_ARCH_T5 || tgt.arch == LLM_ARCH_DREAM ||
+                    tgt.arch == LLM_ARCH_LLADA || tgt.arch == LLM_ARCH_LLADA_MOE ||
+                    tgt.arch == LLM_ARCH_RND1;
+                const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+                const auto tokens = get_tokens(4, n_vocab, seed);
+                common_batch batch(lctx.get());
+                for (size_t i = 0; i < tokens.size(); ++i) {
+                    // Distinct seq_id per token lets non-M-RoPE archs evaluate non-contiguous positions
+                    // {0, 64, 128, 200} / {0, 128, 256, 400} in a single batch (llama-batch.cpp:439-463).
+                    // Non-RoPE encoder t5 uses seq_id=0 with contiguous positions to avoid kv_unified assert.
+                    const llama_pos p = (tgt.arch == LLM_ARCH_T5) ? static_cast<llama_pos>(i) : positions[i];
+                    const llama_seq_id sid = (tgt.arch == LLM_ARCH_T5) ? 0 : static_cast<llama_seq_id>(i);
+                    batch.add(tokens[i], p, sid, true);
+                }
+
+                // Track known rope factor tensor pointers across layers for LONGROPE switch check
+                std::set<const void *> short_ptrs, long_ptrs, freq_ptrs;
+                for (const auto & L : model->layers) {
+                    if (L.rope_short && L.rope_short->data) short_ptrs.insert(L.rope_short->data);
+                    if (L.rope_long  && L.rope_long->data)  long_ptrs.insert(L.rope_long->data);
+                    if (L.rope_freqs && L.rope_freqs->data) freq_ptrs.insert(L.rope_freqs->data);
+                }
+
+                auto inspect = [&](const std::vector<const struct ggml_tensor *> & nodes) {
+                    for (const struct ggml_tensor * node : nodes) {
+                        if (!node || node->op != GGML_OP_ROPE) continue;
+                        cp.n_rope++;
+                        const rope_op_params rp = decode_rope_op_params(node);
+                        const ggml_tensor * x = node->src[0];
+                        const ggml_tensor * pos = node->src[1];
+                        const ggml_tensor * freq = node->src[2];
+                        if (cp.n_rope == 1) {
+                            cp.obs_rope_mode   = rp.mode;
+                            cp.obs_n_dims      = rp.n_dims;
+                            cp.obs_head_dim    = x ? static_cast<int32_t>(x->ne[0]) : 0;
+                            cp.obs_n_ctx_orig  = rp.n_ctx_orig;
+                            cp.obs_freq_scale  = rp.freq_scale;
+                            cp.obs_ext_factor  = rp.ext_factor;
+                            cp.obs_attn_factor = rp.attn_factor;
+                            cp.obs_beta_fast   = rp.beta_fast;
+                            cp.obs_beta_slow   = rp.beta_slow;
+                            std::memcpy(cp.obs_sections, rp.sections, sizeof(rp.sections));
+                            if (freq && freq->data) {
+                                if (short_ptrs.count(freq->data))      cp.obs_src2_kind = 1;
+                                else if (long_ptrs.count(freq->data))  cp.obs_src2_kind = 2;
+                                else if (freq_ptrs.count(freq->data))  cp.obs_src2_kind = 3;
+                                else                                   cp.obs_src2_kind = 4;
+                            }
+                        }
+                        // Inv 0: Type_Match (allow indexer NEOX=2 on NORM archs per llama-model.cpp:3132-3142)
+                        const bool is_indexer_neox = (rtype == LLAMA_ROPE_TYPE_NORM && rp.mode == GGML_ROPE_TYPE_NEOX &&
+                                                      (tgt.arch == LLM_ARCH_DEEPSEEK32 || tgt.arch == LLM_ARCH_DOTS3NOTE));
+                        if (rtype == LLAMA_ROPE_TYPE_NONE) {
+                            rfail(cp, 0, "ROPE_TYPE_NONE arch emitted GGML_OP_ROPE mode=" + std::to_string(rp.mode));
+                        } else if (rp.mode != static_cast<int32_t>(rtype) && !is_indexer_neox) {
+                            rfail(cp, 0, "mode=" + std::to_string(rp.mode) + " != decl " + std::to_string(static_cast<int32_t>(rtype)));
+                        }
+                        // Inv 1: Dims_Sections (Axis 2 #5 + type consistency)
+                        const bool mrope_used = (rp.mode & GGML_ROPE_TYPE_MROPE) != 0;
+                        if (!x || rp.n_dims <= 0 || rp.n_dims > x->ne[0] || (rp.n_dims % 2) != 0) {
+                            rfail(cp, 1, "bad n_dims=" + std::to_string(rp.n_dims) + " vs x->ne[0]=" + std::to_string(x ? x->ne[0] : -1));
+                        }
+                        if (freq && (freq->type != GGML_TYPE_F32 || freq->ne[0] < rp.n_dims / 2)) {
+                            rfail(cp, 1, "bad freq tensor type/ne0=" + std::to_string(freq->ne[0]) + " vs n_dims/2=" + std::to_string(rp.n_dims / 2));
+                        }
+                        const int32_t ssum = rp.sections[0] + rp.sections[1] + rp.sections[2] + rp.sections[3];
+                        if (mrope_used) {
+                            if (rp.sections[0] < 0 || rp.sections[1] < 0 || rp.sections[2] < 0 || rp.sections[3] < 0 ||
+                                ssum <= 0 || ssum > rp.n_dims) {
+                                rfail(cp, 1, "mrope sections sum=" + std::to_string(ssum) + " out of (0," + std::to_string(rp.n_dims) + "]");
+                            }
+                        } else if (ssum != 0) {
+                            rfail(cp, 1, "non-mrope mode=" + std::to_string(rp.mode) + " has non-zero sections sum=" + std::to_string(ssum));
+                        }
+                        // Inv 2: Pos_Tensor
+                        const int64_t exp_pos_ne0 = x ? x->ne[2] * (mrope_used ? 4 : 1) : -1;
+                        if (!pos || pos->type != GGML_TYPE_I32 || pos->ne[0] != exp_pos_ne0) {
+                            rfail(cp, 2, "bad pos tensor ne0=" + std::to_string(pos ? pos->ne[0] : -1) + " expected=" + std::to_string(exp_pos_ne0));
+                        }
+                        // Inv 4: Partial_Rope check (when requested or naturally partial; skip deepseek2 where n_dims is already qk_rope < k_mla)
+                        if (opts.force_partial && tgt.arch != LLM_ARCH_DEEPSEEK2 && x && rp.n_dims >= x->ne[0]) {
+                            rfail(cp, 4, "force_partial requested but n_dims=" + std::to_string(rp.n_dims) + " == head_dim=" + std::to_string(x->ne[0]));
+                        }
+                    }
+                };
+
+                if (encode_model) {
+                    cap.nodes.clear();
+                    if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_ENCODE, batch.get()) != 0) {
+                        cp.rc = 2; snprintf(cp.ctx_err, sizeof(cp.ctx_err), "ENCODE failed: %s", lcap.last_err);
+                    } else {
+                        inspect(cap.nodes);
+                    }
+                }
+                if (cp.rc == 0) {
+                    cap.nodes.clear();
+                    if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                        cp.rc = 2; snprintf(cp.ctx_err, sizeof(cp.ctx_err), "DECODE failed: %s", lcap.last_err);
+                    } else {
+                        inspect(cap.nodes);
+                    }
+                }
+                if (cp.rc == 0) {
+                    if (rtype == LLAMA_ROPE_TYPE_NONE && cp.n_rope == 0) {
+                        for (size_t i = 0; i < NUM_RINVS; ++i) rset(cp, i, r_status::NA);
+                    } else if (cp.n_rope == 0) {
+                        rfail(cp, 5, "RoPE arch emitted 0 GGML_OP_ROPE nodes");
+                    } else {
+                        // Inv 3: Scaling_Params verification (Tier B only — Tier A uses arch default NONE)
+                        if (!opts.active) {
+                            rset(cp, 3, r_status::NA);
+                        } else if (opts.scaling == LLAMA_ROPE_SCALING_TYPE_NONE) {
+                            if (fabsf(cp.obs_freq_scale - 1.0f) > 1e-5f || fabsf(cp.obs_ext_factor) > 1e-5f) {
+                                rfail(cp, 3, "NONE scaling leaked freq_scale=" + std::to_string(cp.obs_freq_scale) + " ext=" + std::to_string(cp.obs_ext_factor));
+                            }
+                        } else if (opts.scaling == LLAMA_ROPE_SCALING_TYPE_LINEAR) {
+                            const float exp_fs = opts.long_ctx ? 0.5f : 1.0f;
+                            if (fabsf(cp.obs_freq_scale - exp_fs) > 1e-4f) {
+                                rfail(cp, 3, "LINEAR freq_scale=" + std::to_string(cp.obs_freq_scale) + " != expected " + std::to_string(exp_fs));
+                            }
+                        } else if (opts.scaling == LLAMA_ROPE_SCALING_TYPE_YARN) {
+                            const float exp_fs = opts.long_ctx ? 0.5f : 1.0f;
+                            if (fabsf(cp.obs_freq_scale - exp_fs) > 1e-4f || fabsf(cp.obs_ext_factor - 1.0f) > 1e-4f ||
+                                fabsf(cp.obs_beta_fast - 32.0f) > 1e-4f || fabsf(cp.obs_beta_slow - 1.0f) > 1e-4f ||
+                                cp.obs_n_ctx_orig != 256) {
+                                rfail(cp, 3, "YARN params mismatch: fs=" + std::to_string(cp.obs_freq_scale) +
+                                             " ext=" + std::to_string(cp.obs_ext_factor) +
+                                             " bf=" + std::to_string(cp.obs_beta_fast) +
+                                             " bs=" + std::to_string(cp.obs_beta_slow) +
+                                             " n_orig=" + std::to_string(cp.obs_n_ctx_orig));
+                            }
+                        } else if (opts.scaling == LLAMA_ROPE_SCALING_TYPE_LONGROPE) {
+                            if (!cp.has_rope_long_t || !cp.has_rope_short_t) {
+                                rfail(cp, 3, "LONGROPE arch missing rope_long/rope_short tensors (short=" +
+                                             std::to_string(cp.has_rope_short_t) + " long=" + std::to_string(cp.has_rope_long_t) + ")");
+                            } else {
+                                const int32_t exp_kind = opts.long_ctx ? 2 : 1;
+                                if (cp.obs_src2_kind != exp_kind) {
+                                    rfail(cp, 3, "LONGROPE src[2] kind=" + std::to_string(cp.obs_src2_kind) + " != expected " + std::to_string(exp_kind));
+                                }
+                            }
+                        }
+                        // Inv 4: NA when not force_partial and model uses full head dim
+                        if (!opts.force_partial && cp.obs_n_dims == cp.obs_head_dim) {
+                            rset(cp, 4, r_status::NA);
+                        }
+                    }
+                }
+            }
+        } catch (const std::exception & err) {
+            cp.rc = 2; snprintf(cp.ctx_err, sizeof(cp.ctx_err), "exception: %s", err.what());
+        }
+
+        const uint8_t * ptr = reinterpret_cast<const uint8_t *>(&cp);
+        size_t rem = sizeof(cp);
+        while (rem > 0) {
+            const ssize_t n = write(pipefd[1], ptr, rem);
+            if (n <= 0) break;
+            ptr += n; rem -= static_cast<size_t>(n);
+        }
+        close(pipefd[1]);
+        _exit(0);
+    }
+
+    close(pipefd[1]);
+    std::vector<uint8_t> buf;
+    buf.reserve(sizeof(rope_child_pkt));
+    uint8_t tmp[512];
+    for (;;) {
+        const ssize_t n = read(pipefd[0], tmp, sizeof(tmp));
+        if (n > 0) buf.insert(buf.end(), tmp, tmp + n);
+        else if (n == 0) break;
+        else if (errno != EINTR) break;
+    }
+    close(pipefd[0]);
+    int wstatus = 0;
+    while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {}
+    if (WIFSIGNALED(wstatus)) {
+        pkt.rc = 3; snprintf(pkt.ctx_err, sizeof(pkt.ctx_err), "CHILD_SIGNALED(sig=%d)", WTERMSIG(wstatus)); return pkt;
+    }
+    if (!WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0 || buf.size() != sizeof(rope_child_pkt)) {
+        pkt.rc = 2; snprintf(pkt.ctx_err, sizeof(pkt.ctx_err), "abnormal exit (status=%d, bytes=%zu)", wstatus, buf.size()); return pkt;
+    }
+    std::memcpy(&pkt, buf.data(), sizeof(pkt));
+#else
+    (void) tgt; (void) opts; (void) cpu_dev; (void) seed; (void) stdev;
+    pkt.rc = 2; snprintf(pkt.ctx_err, sizeof(pkt.ctx_err), "fork isolation requires POSIX");
+#endif
+    return pkt;
+}
+
+static bool verify_vision_rope_op() {
+    struct ggml_init_params gp = { 4 * 1024 * 1024, nullptr, true };
+    ggml_context_ptr ctx(ggml_init(gp));
+    ggml_tensor * x   = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, 16, 2, 4);
+    ggml_tensor * pos = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 16); // 4 * ne[2]
+    int sections[4] = { 4, 4, 0, 0 };
+    ggml_tensor * r = ggml_rope_multi(ctx.get(), x, pos, nullptr, 16, sections, GGML_ROPE_TYPE_VISION, 64, 10000.0f, 0.25f, 1.0f, 1.0f, 32.0f, 1.0f);
+    const rope_op_params rp = decode_rope_op_params(r);
+    return rp.mode == GGML_ROPE_TYPE_VISION && rp.n_dims == 16 && rp.n_ctx_orig == 64 &&
+           fabsf(rp.freq_scale - 0.25f) < 1e-5f && fabsf(rp.ext_factor - 1.0f) < 1e-5f &&
+           rp.sections[0] == 4 && rp.sections[1] == 4 && rp.sections[2] == 0 && rp.sections[3] == 0 &&
+           pos->type == GGML_TYPE_I32 && pos->ne[0] == 16;
+}
+
+} // namespace rope_surface_audit
+
+static int test_rope_surface(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity) {
+    const int old_log_thold = common_log_get_verbosity_thold();
+    common_log_set_verbosity_thold(verbosity);
+    struct log_thold_guard {
+        int old_thold;
+        ~log_thold_guard() { common_log_set_verbosity_thold(old_thold); }
+    } _thold_guard{old_log_thold};
+
+    struct user_data_t {
+        struct { ggml_log_callback callback; void * user_data; } log_old;
+        int verbosity;
+        user_data_t(int v) : verbosity(v) { llama_log_get(&log_old.callback, &log_old.user_data); }
+    };
+    user_data_t ud(verbosity);
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const auto * u = static_cast<const user_data_t *>(user_data);
+        if (common_log_get_verbosity(level) <= u->verbosity) {
+            u->log_old.callback(level, text, u->log_old.user_data);
+        }
+    }, &ud);
+
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (!cpu_dev) {
+        LOG_ERR("%s: CPU backend device not found\n", __func__);
+        llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+        return 1;
+    }
+
+    using namespace rope_surface_audit;
+    std::vector<graph_inv_audit::target_cfg> targets;
+    for (const llm_arch & arch : llama_arch_all()) {
+        if (arch == LLM_ARCH_UNKNOWN || !arch_matches(arch_filter, arch) || !arch_supported(arch)) continue;
+        if (arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT) continue;
+        for (bool moe : {false, true}) {
+            if (moe && !moe_implemented(arch)) continue;
+            if (!moe && moe_mandatory(arch)) continue;
+            targets.push_back({ arch, moe, moe ? "MoE" : "Dense", 0, 0 });
+        }
+    }
+    if (arch_matches(arch_filter, LLM_ARCH_QWEN4EXP)) {
+        targets.push_back({ LLM_ARCH_QWEN4EXP, true, "MoE_idx64_64", 64, 64 });
+        targets.push_back({ LLM_ARCH_QWEN4EXP, true, "MoE_idx4_128", 4, 128 });
+    }
+
+    std::map<std::string, size_t> type_combo_counts;
+    std::array<size_t, NUM_RINVS> ip={}, ifa={}, ina={}, inc={};
+    size_t tier_a_children = 0, tier_b_children = 0;
+    size_t n_pass = 0, n_fail_exp = 0, n_fail_unexp = 0, n_na = 0, n_nc = 0;
+    size_t n_assertions = 0, n_stale_gaps = 0;
+
+    // Expected gaps (logged, NOT fixed — ZERO src/ edits)
+    // Keys: "<tier>:<arch>:<label>[:<scaling>:<ctx>]:<inv>"
+    const std::set<std::string> expected_gaps = {
+        // Tier A findings
+        "A:baichuan:Dense:LongCtx_Graph",             // DORMANT-BUG: baichuan.cpp:13 uses ALiBi (0 ROPE nodes); llama-model.cpp:3951 declares NORM
+        "A:sensenova_u1:Dense:Type_Match",            // BENIGN: sensenova-u1.cpp:116-118 split-axis NEOX+offset; llama-model.cpp:4096 declares MROPE
+        // Tier B: LIVE-BUG — dynamic_yarn (default true at llama-context.cpp:4971, common/common.h:732)
+        // silently overrides EXPLICIT LLAMA_ROPE_SCALING_TYPE_NONE -> YARN at llama-context.cpp:302 when n_ctx > n_ctx_train
+        "B:llama:Dense:NONE:long:Scaling_Params",
+        "B:qwen3:Dense:NONE:long:Scaling_Params",
+        "B:qwen2vl:Dense:NONE:long:Scaling_Params",
+        "B:qwen35:Dense:NONE:long:Scaling_Params",
+        "B:glm4:Dense:NONE:long:Scaling_Params",
+        "B:deepseek2:MoE:NONE:long:Scaling_Params",
+        // Tier B: DORMANT-BUG — 5 of 6 rep archs omit layer.rope_long/rope_short tensor creation when GGUF sets longrope
+        "B:qwen3:Dense:LONGROPE:short:Scaling_Params",
+        "B:qwen3:Dense:LONGROPE:long:Scaling_Params",
+        "B:qwen2vl:Dense:LONGROPE:short:Scaling_Params",
+        "B:qwen2vl:Dense:LONGROPE:long:Scaling_Params",
+        "B:qwen35:Dense:LONGROPE:short:Scaling_Params",
+        "B:qwen35:Dense:LONGROPE:long:Scaling_Params",
+        "B:glm4:Dense:LONGROPE:short:Scaling_Params",
+        "B:glm4:Dense:LONGROPE:long:Scaling_Params",
+        "B:deepseek2:MoE:LONGROPE:short:Scaling_Params",
+        "B:deepseek2:MoE:LONGROPE:long:Scaling_Params",
+        // Tier B partial-rope: same dynamic_yarn override on NONE x long
+        "B:qwen35:Dense:PARTIAL:Scaling_Params",
+        "B:glm4:Dense:PARTIAL:Scaling_Params",
+        "B:deepseek2:MoE:PARTIAL:Scaling_Params",
+    };
+    std::set<std::string> seen_targets, seen_gaps;
+    int llama_longrope_short_kind = -1, llama_longrope_long_kind = -1;
+
+    auto record_pkt = [&](const std::string & prefix, const rope_child_pkt & p, bool is_proc_fail, size_t proc_inv) {
+        if (is_proc_fail) {
+            n_assertions++; n_fail_unexp++; ifa[proc_inv]++;
+            LOG_ERR("UNEXPECTED PROC/SIG FAIL [%s]: rc=%d %s\n", prefix.c_str(), p.rc, p.ctx_err);
+            return;
+        }
+        for (size_t i = 0; i < NUM_RINVS; ++i) {
+            const auto st = static_cast<r_status>(p.status[i]);
+            if (st == r_status::NA) { n_na++; ina[i]++; continue; }
+            if (st == r_status::NC) { n_nc++; inc[i]++; continue; }
+            n_assertions++;
+            if (st == r_status::PASS) {
+                n_pass++; ip[i]++;
+            } else {
+                const std::string gkey = prefix + ":" + RINV_NAMES[i];
+                if (expected_gaps.count(gkey)) {
+                    seen_gaps.insert(gkey);
+                    n_fail_exp++; ifa[i]++;
+                } else {
+                    n_fail_unexp++; ifa[i]++;
+                    LOG_ERR("UNEXPECTED FAIL [%s]: %s\n", gkey.c_str(), p.detail[i]);
+                }
+            }
+        }
+    };
+
+    // TIER A: all 153 targets at F16, native (rope_type, scaling), positions={0,64,128,200}
+    for (const auto & tgt : targets) {
+        tier_a_children++;
+        const char * aname = llama_arch_name(tgt.arch);
+        const std::string tkey = std::string(aname) + ":" + tgt.label;
+        seen_targets.insert(tkey);
+        tier_b_opts opts; opts.active = false;
+        const rope_child_pkt p = run_rope_child(tgt, opts, cpu_dev, seed, stdev);
+        if (p.rc != 0) {
+            record_pkt("A:" + tkey, p, true, 5);
+            continue;
+        }
+        const std::string combo = std::string(rope_type_name(p.decl_rope_type)) + "/" +
+                                  scaling_type_name(static_cast<llama_rope_scaling_type>(p.decl_scaling_type)) +
+                                  (p.obs_n_dims > 0 && p.obs_n_dims < p.obs_head_dim ? "/partial" : "");
+        type_combo_counts[combo]++;
+        record_pkt("A:" + tkey, p, false, 5);
+    }
+
+    // TIER B: 6 representative archs x 4 scaling types x {short(256), long(512)} + 4 partial-rope checks = 52 children
+    // Note: llama (llama.cpp:103) and qwen3 (qwen3.cpp:71) hard-assert n_embd_head == n_rot, so partial-rope
+    // runs on the 4 partial-capable reps (qwen2vl, qwen35, glm4, deepseek2).
+    const std::vector<graph_inv_audit::target_cfg> reps = {
+        { LLM_ARCH_LLAMA,     false, "Dense", 0, 0 }, // NORM (+ rope_short/rope_long tensors)
+        { LLM_ARCH_QWEN3,     false, "Dense", 0, 0 }, // NEOX
+        { LLM_ARCH_QWEN2VL,   false, "Dense", 0, 0 }, // MROPE
+        { LLM_ARCH_QWEN35,    false, "Dense", 0, 0 }, // IMROPE
+        { LLM_ARCH_GLM4,      false, "Dense", 0, 0 }, // partial-RoPE / GLM
+        { LLM_ARCH_DEEPSEEK2, true,  "MoE",   0, 0 }, // MLA + YaRN log_mul
+    };
+    const llama_rope_scaling_type scalings[4] = {
+        LLAMA_ROPE_SCALING_TYPE_NONE,
+        LLAMA_ROPE_SCALING_TYPE_LINEAR,
+        LLAMA_ROPE_SCALING_TYPE_YARN,
+        LLAMA_ROPE_SCALING_TYPE_LONGROPE,
+    };
+    if (arch_filter.empty()) {
+        for (const auto & rep : reps) {
+            const char * aname = llama_arch_name(rep.arch);
+            const std::string tkey = std::string(aname) + ":" + rep.label;
+            for (auto sc : scalings) {
+                for (bool lc : {false, true}) {
+                    tier_b_children++;
+                    tier_b_opts opts; opts.active = true; opts.scaling = sc; opts.long_ctx = lc;
+                    const rope_child_pkt p = run_rope_child(rep, opts, cpu_dev, seed, stdev);
+                    if (rep.arch == LLM_ARCH_LLAMA && sc == LLAMA_ROPE_SCALING_TYPE_LONGROPE && p.rc == 0) {
+                        if (lc) llama_longrope_long_kind = p.obs_src2_kind;
+                        else    llama_longrope_short_kind = p.obs_src2_kind;
+                    }
+                    const std::string pfx = "B:" + tkey + ":" + scaling_type_name(sc) + ":" + (lc ? "long" : "short");
+                    record_pkt(pfx, p, p.rc != 0, 3);
+                }
+            }
+            // llama.cpp:103, qwen3.cpp:71, qwen2vl.cpp:46 all hard-assert n_embd_head == n_rot.
+            if (rep.arch != LLM_ARCH_LLAMA && rep.arch != LLM_ARCH_QWEN3 && rep.arch != LLM_ARCH_QWEN2VL) {
+                tier_b_children++;
+                tier_b_opts popts; popts.active = true; popts.scaling = LLAMA_ROPE_SCALING_TYPE_NONE;
+                popts.long_ctx = true; popts.force_partial = true;
+                const rope_child_pkt pp = run_rope_child(rep, popts, cpu_dev, seed, stdev);
+                record_pkt("B:" + tkey + ":PARTIAL", pp, pp.rc != 0, 4);
+            }
+        }
+        const bool vis_ok = verify_vision_rope_op();
+        n_assertions++;
+        if (!vis_ok) { n_fail_unexp++; LOG_ERR("VISION_ROPE_DIRECT_OP FAIL\n"); }
+        LOG("VISION_ROPE_DIRECT_OP: %s (GGML_ROPE_TYPE_VISION=24, mtmd-only, 0 LLM archs reach it)\n", vis_ok ? "PASS" : "FAIL");
+        LOG("LONGROPE_SWITCH (llama n_ctx_train=256): short_src2_kind=%d (exp 1=rope_short), long_src2_kind=%d (exp 2=rope_long)\n",
+                llama_longrope_short_kind, llama_longrope_long_kind);
+
+        // Surface locks
+        auto fnv1a_sorted = [](std::set<std::string> items) -> uint64_t {
+            uint64_t h = 14695981039346656037ULL;
+            for (const auto & s : items) {
+                for (unsigned char c : s) { h ^= c; h *= 1099511628211ULL; }
+                h ^= static_cast<unsigned char>('\n'); h *= 1099511628211ULL;
+            }
+            return h;
+        };
+        auto chk_lock = [&](bool ok, const std::string & msg) {
+            n_assertions++;
+            if (!ok) { n_fail_unexp++; LOG_ERR("LOCK FAIL: %s\n", msg.c_str()); }
+        };
+        static constexpr size_t   EXPECTED_TARGET_COUNT = 153;
+        static constexpr uint64_t EXPECTED_TARGET_FNV   = 0xb0b3ace6f5993ad2ULL;
+        chk_lock(seen_targets.size() == EXPECTED_TARGET_COUNT && fnv1a_sorted(seen_targets) == EXPECTED_TARGET_FNV,
+                "target surface changed (expected 153 configs, hash 0xb0b3ace6f5993ad2)");
+        chk_lock(LLAMA_ROPE_TYPE_NONE == -1 && LLAMA_ROPE_TYPE_NORM == 0 && LLAMA_ROPE_TYPE_NEOX == 2 &&
+                 LLAMA_ROPE_TYPE_MROPE == 8 && LLAMA_ROPE_TYPE_VISION == 24 && LLAMA_ROPE_TYPE_IMROPE == 40,
+                "llama_rope_type enum values drifted");
+        chk_lock(LLAMA_ROPE_SCALING_TYPE_NONE == 0 && LLAMA_ROPE_SCALING_TYPE_LINEAR == 1 &&
+                 LLAMA_ROPE_SCALING_TYPE_YARN == 2 && LLAMA_ROPE_SCALING_TYPE_LONGROPE == 3 &&
+                 LLAMA_ROPE_SCALING_TYPE_MAX_VALUE == LLAMA_ROPE_SCALING_TYPE_LONGROPE,
+                "llama_rope_scaling_type enum values drifted");
+        chk_lock(llama_longrope_short_kind == 1 && llama_longrope_long_kind == 2,
+                "LONGROPE short->long factor switch did not occur on llama (256->512)");
+        n_assertions++;
+        if (seen_gaps != expected_gaps) {
+            n_stale_gaps++;
+            LOG_ERR("GAP DRIFT: seen=%zu vs expected=%zu\n", seen_gaps.size(), expected_gaps.size());
+        }
+    }
+
+    LOG("Rope Surface Audit (Axis 7): TierA=%zu children, TierB=%zu children, Total=%zu children\n",
+            tier_a_children, tier_b_children, tier_a_children + tier_b_children);
+    LOG("Totals: PASS=%zu, FAIL(expected)=%zu, FAIL(unexpected)=%zu, NA=%zu, NC=%zu, stale_gaps=%zu\n",
+            n_pass, n_fail_exp, n_fail_unexp, n_na, n_nc, n_stale_gaps);
+    for (size_t i = 0; i < NUM_RINVS; ++i) {
+        LOG("  %-15s: PASS=%3zu  FAIL=%3zu  NA=%3zu  NC=%3zu\n", RINV_NAMES[i], ip[i], ifa[i], ina[i], inc[i]);
+    }
+    LOG("Tier A native (rope_type/scaling) combos:\n");
+    for (const auto & kv : type_combo_counts) {
+        LOG("  %s: %zu\n", kv.first.c_str(), kv.second);
+    }
+    LOG("Assertions=%zu, unexpected_fails=%zu, stale_gaps=%zu\n", n_assertions, n_fail_unexp, n_stale_gaps);
+
+    llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+    return (n_fail_unexp == 0 && n_stale_gaps == 0) ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -5861,7 +6563,7 @@ int main(int argc, char ** argv) {
 
     bool req_graph_invariants = false;
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--graph-invariants") == 0 || strcmp(argv[i], "--quant-surface") == 0) {
+        if (strcmp(argv[i], "--graph-invariants") == 0 || strcmp(argv[i], "--quant-surface") == 0 || strcmp(argv[i], "--rope-surface") == 0) {
             req_graph_invariants = true;
             break;
         }
@@ -5892,6 +6594,7 @@ int main(int argc, char ** argv) {
     bool graph_invariants = false;
     bool template_surface = false;
     bool quant_surface = false;
+    bool rope_surface = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -5971,6 +6674,8 @@ int main(int argc, char ** argv) {
             template_surface = true;
         } else if (strcmp(argv[i], "--quant-surface") == 0) {
             quant_surface = true;
+        } else if (strcmp(argv[i], "--rope-surface") == 0) {
+            rope_surface = true;
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -6006,6 +6711,9 @@ int main(int argc, char ** argv) {
         }
         if (quant_surface) {
             return test_quant_surface(arch_filter, seed, stdev, verbosity);
+        }
+        if (rope_surface) {
+            return test_rope_surface(arch_filter, seed, stdev, verbosity);
         }
         return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
     } catch (const std::exception & err) {
