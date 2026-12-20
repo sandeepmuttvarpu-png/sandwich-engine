@@ -50,7 +50,7 @@ jobs:
             -DGGML_CUDA=OFF \
             -DLLAMA_BUILD_EXAMPLES=OFF \
             -DLLAMA_BUILD_SERVER=OFF \
-            -DLLAMA_BUILD_TOOLS=OFF \
+            -DLLAMA_BUILD_TOOLS=ON \
             -DLLAMA_BUILD_TESTS=ON
 
       - name: Build scoped universality and dispatch targets
