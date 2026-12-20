@@ -1073,6 +1073,8 @@ common_chat_prompt common_chat_template_direct_apply_impl(
     }
     if (inputs.add_generation_prompt) {
         inp["add_generation_prompt"] = true;
+    } else if (!inp.contains("add_generation_prompt")) {
+        inp["add_generation_prompt"] = false;
     }
     if (inp.contains("preserve_reasoning") && inp["preserve_reasoning"].is_boolean()) {
         bool enabled = inp["preserve_reasoning"].get<bool>();

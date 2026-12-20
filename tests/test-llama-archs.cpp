@@ -4943,11 +4943,9 @@ static int test_template_surface(const std::string & /*arch_filter*/, const int 
         { "L1-builtin", "mistral-v7",         6, "BENIGN",      "src/llama-chat.cpp:258-273 ignores add_ass (always emits [/INST])" },
         { "L1-builtin", "mistral-v7-tekken",  6, "BENIGN",      "src/llama-chat.cpp:258-273 ignores add_ass (always emits [/INST])" },
         { "L1-builtin", "rwkv-world",         6, "BENIGN",      "src/llama-chat.cpp:616-630 ignores add_ass (always emits Assistant: on last user)" },
-        // L2 Jinja gaps (8 cells)
+        // L2 Jinja gaps (6 cells; rwkv-world & Solar-Open promoted after add_generation_prompt=false fix)
         { "L2-jinja",   "CohereForAI-c4ai-command-r7b-12-2024-tool_use.jinja", 6, "DORMANT-BUG", "unconditionally appends chatbot turn opener regardless of add_generation_prompt (:156)" },
         { "L2-jinja",   "fireworks-ai-llama-3-firefunction-v2.jinja",          6, "DORMANT-BUG", "unconditionally appends assistant header regardless of add_generation_prompt (:57)" },
-        { "L2-jinja",   "llama-cpp-rwkv-world.jinja",                          6, "DORMANT-BUG", "common/chat.cpp:1074-1076 omits add_generation_prompt=false; template defaults undefined->true (:1-2)" },
-        { "L2-jinja",   "upstage-Solar-Open-100B.jinja",                       6, "DORMANT-BUG", "common/chat.cpp:1074-1076 omits add_generation_prompt=false; template defaults undefined->true (:2)" },
         { "L2-jinja",   "Mistral-Small-3.2-24B-Instruct-2506.jinja",           6, "BENIGN",      "classic [INST]...[/INST] format omits add_generation_prompt" },
         { "L2-jinja",   "mistralai-Ministral-3-14B-Reasoning-2512.jinja",      6, "BENIGN",      "classic [INST]...[/INST] format omits add_generation_prompt" },
         { "L2-jinja",   "mistralai-Mistral-Nemo-Instruct-2407.jinja",          6, "BENIGN",      "classic [INST]...[/INST] format omits add_generation_prompt" },
