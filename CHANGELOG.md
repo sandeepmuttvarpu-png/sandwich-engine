@@ -5,7 +5,23 @@ All notable changes to Sandwich Engine will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] - UI Overhaul & Architecture Tooling
+## [Unreleased] - Universality Surface Suites, `dynamic_yarn` Fix & CI Restoration
+
+### Fixed
+- **Explicit `--rope-scaling` Honored (`src/llama-context.cpp:297-305`):** Gated `dynamic_yarn` (`Technique #64`) on `!rope_scaling_explicit` so an explicit `--rope-scaling none` (or `linear`/`yarn`/`longrope`) is never silently overridden to `YARN` when `n_ctx > n_ctx_train`; `UNSPECIFIED` retains dynamic YaRN behavior. Promoted all 9 affected Tier-B `--rope-surface` cells from `expected_gaps` to strict `PASS` (`stale_gaps = 0`).
+- **Portable Tests & Scripts:** Replaced hardcoded `/home/sandeep` and stale `sandwich-cpp/` paths across `tests/test-sandwich-dispatch.cpp`, 13 Python test/diagnostic/benchmark scripts, and 4 `scripts/*.py` files with `SANDWICH_MODEL_ROOT` / `SANDWICH_PROMPT_FILE` / repo-relative resolution and clear `SKIP` paths when absent.
+- **GitHub Actions CI (`.github/workflows/sandwich-quality.yml`):** Fixed `validate_ledger.py v4.9` positional invocation (previously broken with `--ledger`), added a scoped CPU-only build/test job for all 5 universality surface suites + `test-sandwich-dispatch` / `test-sandwich-dispatch-parity` / `test-moe-cache-shares` / `test-arg-parser`, and removed the broken inherited `.github/workflows/build-cann.yml` (`cache-mode: none`).
+
+### Added
+- **5 CPU-Only Universality Surface Suites (`5.5 of 10` instrumented, `87` CTest total / `77` CPU subset):**
+  - `#29 test-memory-delegation` (Axis 4: composite memory/context delegation matrix, `311` assertions)
+  - `#30 test-graph-invariants` (Axis 2: fork-isolated graph construction invariants across `306` columns, `3,027` assertions)
+  - `#31 test-template-surface` (Axis 6: L1/L2 chat templates + 67-enum pre-type audit, `944` assertions)
+  - `#32 test-quant-surface` (Axis 3 CPU slice `PARTIAL`: descriptor quant classification vs synthetic graph, `1,382` assertions)
+  - `#33 test-rope-surface` (Axis 7: two-tier RoPE type × scaling audit + `op_params` decoder + `dynamic_yarn` fixture, `818` assertions)
+- **Measured Profiles:** Certified C4 peak VRAM **`6,614 MiB`** (`<= 7,323 MiB` Conv(b), SHA `481b2a7aea43731e77979bca6631cfac9d32bd42d023d63c91552b245931a6aa`); `Qwen3.8-Flash-Next` **`13.8 t/s` prefill / `2.8 t/s` decode** (`ub 512`); `Qwen4-35B-A3B` **`123.2 t/s` prefill / `44.20 t/s` decode** `(96.4% expert coverage, T3=0, SANDWICH_LAZY_RESERVE_MB=4096)` (default `8 GiB` reserve yields `~25 t/s`).
+
+## [Previous Unreleased] - UI Overhaul & Architecture Tooling
 
 ### Added
 - **Sequential Batching via $nrc > 1$ (IQ3_S / IQ2_S Grid-Unpack Amortization):**
@@ -21,7 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     * Peak VRAM ($7,056$ MiB) and peak VmHWM ($13,936$ MiB) strictly preserved within platform limits.
 - **Recommended Default Configuration (`-ngld 99`):**
   - Documented `-ngld 99` (VRAM-pinned speculative drafter) as the recommended default production configuration for 8 GB consumer GPUs.
-  - Formally certified empirical headroom and decode throughput in `README.md` and `docs/audit/CONFIDENCE.md`: 30.73 ± 0.21 tok/s decode (+6.23 tok/s over host-injected drafter `-ngld 0`, $\Delta > 2\sigma$), peak VRAM 6,576 MiB, and 524 MiB safety headroom below the 7,100 MiB OS compositor safety ceiling.
+  - Formally certified empirical headroom and parity in `README.md`: peak VRAM `6,614 MiB` below the `7,323 MiB` Convention (b) ceiling (Pure Token SHA256 `481b2a7aea43731e77979bca6631cfac9d32bd42d023d63c91552b245931a6aa`).
 - **VNNI IQ3_S Plugin Kernel Consumer:**
   - Implemented hardware VNNI `__dp4a` (`IDP.4A.S8.S8`) accelerated dot-product kernel in `plugins/iq3_s_vnni.cu`.
   - Compiled multi-architecture fatbin artifact `plugins/iq3_s_vnni.cubin` supporting Turing (`sm_75`) through Blackwell (`sm_120`).
