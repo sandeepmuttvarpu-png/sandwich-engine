@@ -272,9 +272,9 @@ case "${1:-}" in
         ;;
     bench)
         shift
-        SCRIPT_LOC="/home/sandeep/dev/sandwich/sandwich-engine/sustained_stress_test_of_sandwich_cpp.py"
+        SCRIPT_LOC="${SCRIPT_DIR}/scripts/benchmarks/sustained_stress_test_of_sandwich_cpp.py"
         if [ ! -f "${SCRIPT_LOC}" ]; then
-            SCRIPT_LOC="${SCRIPT_DIR}/sustained_stress_test_of_sandwich_cpp.py"
+            SCRIPT_LOC="$(pwd)/scripts/benchmarks/sustained_stress_test_of_sandwich_cpp.py"
         fi
         if [ -f "${SCRIPT_LOC}" ]; then
             exec python3 "${SCRIPT_LOC}" "$@"

@@ -313,7 +313,8 @@ def main():
             time.sleep(2)
 
     # Save JSON summary
-    with open("benchmark_results_all.json", "w") as f:
+    out_json = os.path.join(os.path.dirname(__file__), "..", "..", "docs", "benchmarks", "benchmark_results_all.json")
+    with open(out_json, "w") as f:
         json.dump(results, f, indent=2)
 
     # Format Markdown Report Section

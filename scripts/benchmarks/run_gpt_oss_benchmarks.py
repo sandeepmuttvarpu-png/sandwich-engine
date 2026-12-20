@@ -191,7 +191,7 @@ def main():
         time.sleep(2)
 
     # Save results json
-    json_path = "/home/sandeep/dev/sandwich/sandwich-cpp/gpt_oss_120b_results.json"
+    json_path = os.path.join(os.path.dirname(__file__), "..", "..", "docs", "benchmarks", "gpt_oss_120b_results.json")
     with open(json_path, "w") as f:
         json.dump(results, f, indent=2)
     print(f"\nSaved raw results to {json_path}", flush=True)
