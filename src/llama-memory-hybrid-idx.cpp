@@ -560,6 +560,14 @@ bool llama_memory_hybrid_idx_context::apply() {
     return res;
 }
 
+llama_memory_status llama_memory_hybrid_idx_context::get_status() const {
+    const llama_memory_status base_status = llama_memory_hybrid_context::get_status();
+    if (!ctx_idx) {
+        return base_status;
+    }
+    return llama_memory_status_combine(base_status, ctx_idx->get_status());
+}
+
 bool llama_memory_hybrid_idx_context::kpool_track() const {
     // Derived from mem instead of being cached.
     return mem != nullptr && mem->get_mem_idx() != nullptr && mem->get_kpool() > 0 && !ns_ubatch.empty();

@@ -2592,7 +2592,6 @@ static int test_memory_delegation(const std::string & arch_filter, const size_t 
         { "llama_memory_hybrid_idx",         "get_can_shift",              "OVERRIDDEN-PARTIAL", "mem_attn",               "mem_recr, mem_idx",      "BENIGN",      "inherits hybrid::get_can_shift; mem_idx shares kv_size & n_pos_per_embd" },
         { "llama_memory_hybrid_idx",         "seq_pos_min",                "OVERRIDDEN-PARTIAL", "mem_attn, mem_recr",     "mem_idx",                "BENIGN",      "inherits hybrid::seq_pos_min; mem_idx slots mirror heads_attn in init_batch" },
         { "llama_memory_hybrid_idx",         "seq_pos_max",                "OVERRIDDEN-PARTIAL", "mem_attn, mem_recr",     "mem_idx",                "BENIGN",      "inherits hybrid::seq_pos_max; mem_idx slots mirror heads_attn in init_batch" },
-        { "llama_memory_hybrid_idx_context", "get_status",                 "OVERRIDDEN-PARTIAL", "ctx_attn, ctx_recr",     "ctx_idx",                "DORMANT-BUG", "no get_status override: status never combines ctx_idx->get_status() on init_full/init_update" },
         { "llama_memory_hybrid_idx_context", "get_turbo_innerq_scale_inv", "OVERRIDDEN-PARTIAL", "ctx_attn",               "ctx_recr, ctx_idx",      "BENIGN",      "mem_idx forces GGML_TYPE_F16 under TURBO* and reads via get_rows" },
         { "llama_kv_cache_iswa",             "seq_pos_min",                "OVERRIDDEN-PARTIAL", "kv_swa",                 "kv_base",                "BENIGN",      "by design checks kv_swa (tighter/equal boundary when base is superset)" },
         { "llama_kv_cache_iswa",             "seq_pos_max",                "OVERRIDDEN-PARTIAL", "kv_swa",                 "kv_base",                "BENIGN",      "paired init_batch advances kv_base and kv_swa identically" },
@@ -2722,9 +2721,12 @@ static int test_memory_delegation(const std::string & arch_filter, const size_t 
             } else if (spec.class_name == "llama_kv_cache_dsv4" && vm.name == "get_can_shift") {
                 ck = cell_kind::OVERRIDDEN_LOCAL;
             } else if (vm.name == "get_status") {
-                // Local only if all wrapped children's statuses were combined in constructors!
+                // Local only if all wrapped children's statuses are combined (either in ctors or override)
                 if (spec.class_name == "llama_memory_hybrid_idx_context") {
-                    ck = cell_kind::OVERRIDDEN_PARTIAL; // base status ignores ctx_idx->get_status()
+                    const bool combines_idx =
+                        contains_ident(body, "ctx_idx") &&
+                        contains_ident(body, "llama_memory_status_combine");
+                    ck = combines_idx ? cell_kind::OVERRIDDEN : cell_kind::OVERRIDDEN_PARTIAL;
                 } else {
                     ck = cell_kind::OVERRIDDEN_LOCAL;
                 }
@@ -2784,12 +2786,12 @@ static int test_memory_delegation(const std::string & arch_filter, const size_t 
     }
 
     check(observed_absent_sentinel == 0, "ABSENT+SENTINEL suspect count == 0");
-    check(observed_partial == expected_suspects.size(), "OVERRIDDEN-PARTIAL suspect count == 26");
-    check(matched_suspect_keys.size() == expected_suspects.size(), "all 26 expected suspects verified in source");
+    check(observed_partial == expected_suspects.size(), "OVERRIDDEN-PARTIAL suspect count == 25");
+    check(matched_suspect_keys.size() == expected_suspects.size(), "all 25 expected suspects verified in source");
 
     LOG("Source Scan: 20 interface virtuals (19 PURE-VIRTUAL / 1 SENTINEL / 0 MEANINGFUL), "
         "8 composite memories + 9 composite contexts (165 active matrix cells), "
-        "0 ABSENT+SENTINEL, %zu OVERRIDDEN-PARTIAL (0 LIVE / 5 DORMANT-BUG / 21 BENIGN / 0 UNKNOWN)\n",
+        "0 ABSENT+SENTINEL, %zu OVERRIDDEN-PARTIAL (0 LIVE / 4 DORMANT-BUG / 21 BENIGN / 0 UNKNOWN)\n",
         observed_partial);
 
     // 4. Behavioral verification (CPU-only, zero src/ edits)
