@@ -5973,7 +5973,9 @@ static void rfail(rope_child_pkt & p, size_t i, const std::string & msg) {
 struct tier_b_opts {
     bool                    active = false;
     llama_rope_scaling_type scaling = LLAMA_ROPE_SCALING_TYPE_NONE;
-    bool                    long_ctx = false;       // false: n_ctx=64, pos={0,16,32,48}; true: n_ctx=256, pos={0,64,128,200}
+    llama_rope_scaling_type ctx_scaling_override = LLAMA_ROPE_SCALING_TYPE_NONE; // allows UNSPECIFIED dynamic_yarn fixture
+    bool                    use_ctx_scaling_override = false;
+    bool                    long_ctx = false;       // false: n_ctx=256, pos={0,64,128,200}; true: n_ctx=512, pos={0,128,256,400}
     bool                    force_partial = false;  // set n_rot = head_dim / 2 (even)
 };
 
@@ -6095,7 +6097,7 @@ static rope_child_pkt run_rope_child(
             ctx_params.type_v          = GGML_TYPE_F16;
             ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
             if (opts.active) {
-                ctx_params.rope_scaling_type = opts.scaling;
+                ctx_params.rope_scaling_type = opts.use_ctx_scaling_override ? opts.ctx_scaling_override : opts.scaling;
                 if (opts.scaling == LLAMA_ROPE_SCALING_TYPE_LINEAR || opts.scaling == LLAMA_ROPE_SCALING_TYPE_YARN) {
                     // Explicit ratio n_ctx_train/n_ctx = 256/512 = 0.5 when long_ctx, else 1.0f
                     ctx_params.rope_freq_scale = opts.long_ctx ? 0.5f : 1.0f;
@@ -6378,20 +6380,12 @@ static int test_rope_surface(const std::string & arch_filter, const size_t seed,
     size_t n_pass = 0, n_fail_exp = 0, n_fail_unexp = 0, n_na = 0, n_nc = 0;
     size_t n_assertions = 0, n_stale_gaps = 0;
 
-    // Expected gaps (logged, NOT fixed — ZERO src/ edits)
+    // Expected gaps (logged, NOT fixed — dynamic_yarn 9 cells promoted to strict PASS!)
     // Keys: "<tier>:<arch>:<label>[:<scaling>:<ctx>]:<inv>"
     const std::set<std::string> expected_gaps = {
         // Tier A findings
         "A:baichuan:Dense:LongCtx_Graph",             // DORMANT-BUG: baichuan.cpp:13 uses ALiBi (0 ROPE nodes); llama-model.cpp:3951 declares NORM
         "A:sensenova_u1:Dense:Type_Match",            // BENIGN: sensenova-u1.cpp:116-118 split-axis NEOX+offset; llama-model.cpp:4096 declares MROPE
-        // Tier B: LIVE-BUG — dynamic_yarn (default true at llama-context.cpp:4971, common/common.h:732)
-        // silently overrides EXPLICIT LLAMA_ROPE_SCALING_TYPE_NONE -> YARN at llama-context.cpp:302 when n_ctx > n_ctx_train
-        "B:llama:Dense:NONE:long:Scaling_Params",
-        "B:qwen3:Dense:NONE:long:Scaling_Params",
-        "B:qwen2vl:Dense:NONE:long:Scaling_Params",
-        "B:qwen35:Dense:NONE:long:Scaling_Params",
-        "B:glm4:Dense:NONE:long:Scaling_Params",
-        "B:deepseek2:MoE:NONE:long:Scaling_Params",
         // Tier B: DORMANT-BUG — 5 of 6 rep archs omit layer.rope_long/rope_short tensor creation when GGUF sets longrope
         "B:qwen3:Dense:LONGROPE:short:Scaling_Params",
         "B:qwen3:Dense:LONGROPE:long:Scaling_Params",
@@ -6403,10 +6397,6 @@ static int test_rope_surface(const std::string & arch_filter, const size_t seed,
         "B:glm4:Dense:LONGROPE:long:Scaling_Params",
         "B:deepseek2:MoE:LONGROPE:short:Scaling_Params",
         "B:deepseek2:MoE:LONGROPE:long:Scaling_Params",
-        // Tier B partial-rope: same dynamic_yarn override on NONE x long
-        "B:qwen35:Dense:PARTIAL:Scaling_Params",
-        "B:glm4:Dense:PARTIAL:Scaling_Params",
-        "B:deepseek2:MoE:PARTIAL:Scaling_Params",
     };
     std::set<std::string> seen_targets, seen_gaps;
     int llama_longrope_short_kind = -1, llama_longrope_long_kind = -1;
@@ -6505,6 +6495,37 @@ static int test_rope_surface(const std::string & arch_filter, const size_t seed,
         LOG("VISION_ROPE_DIRECT_OP: %s (GGML_ROPE_TYPE_VISION=24, mtmd-only, 0 LLM archs reach it)\n", vis_ok ? "PASS" : "FAIL");
         LOG("LONGROPE_SWITCH (llama n_ctx_train=256): short_src2_kind=%d (exp 1=rope_short), long_src2_kind=%d (exp 2=rope_long)\n",
                 llama_longrope_short_kind, llama_longrope_long_kind);
+
+        // dynamic_yarn fixture: explicit NONE stays NONE (1.0/0.0); UNSPECIFIED still engages YaRN (0.5/1.0)
+        {
+            const graph_inv_audit::target_cfg llama_tgt = { LLM_ARCH_LLAMA, false, "Dense", 0, 0 };
+            tier_b_opts exp_none;
+            exp_none.active = true; exp_none.scaling = LLAMA_ROPE_SCALING_TYPE_NONE; exp_none.long_ctx = true;
+            const rope_child_pkt pn = run_rope_child(llama_tgt, exp_none, cpu_dev, seed, stdev);
+
+            tier_b_opts unspec;
+            unspec.active = true; unspec.scaling = LLAMA_ROPE_SCALING_TYPE_NONE;
+            unspec.use_ctx_scaling_override = true;
+            unspec.ctx_scaling_override = LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED;
+            unspec.long_ctx = true;
+            const rope_child_pkt pu = run_rope_child(llama_tgt, unspec, cpu_dev, seed, stdev);
+
+            const bool none_ok = (pn.rc == 0 && fabsf(pn.obs_freq_scale - 1.0f) < 1e-5f && fabsf(pn.obs_ext_factor) < 1e-5f);
+            const bool unspec_ok = (pu.rc == 0 && fabsf(pu.obs_freq_scale - 0.5f) < 1e-4f && fabsf(pu.obs_ext_factor - 1.0f) < 1e-4f);
+            n_assertions++;
+            if (!none_ok) {
+                n_fail_unexp++;
+                LOG_ERR("DYNAMIC_YARN_FIXTURE FAIL (explicit NONE): fs=%f ext=%f\n", pn.obs_freq_scale, pn.obs_ext_factor);
+            }
+            n_assertions++;
+            if (!unspec_ok) {
+                n_fail_unexp++;
+                LOG_ERR("DYNAMIC_YARN_FIXTURE FAIL (UNSPECIFIED): fs=%f ext=%f\n", pu.obs_freq_scale, pu.obs_ext_factor);
+            }
+            LOG("DYNAMIC_YARN_FIXTURE: explicit_NONE(fs=%.2f,ext=%.2f)=%s UNSPECIFIED(fs=%.2f,ext=%.2f)=%s\n",
+                    pn.obs_freq_scale, pn.obs_ext_factor, none_ok ? "PASS" : "FAIL",
+                    pu.obs_freq_scale, pu.obs_ext_factor, unspec_ok ? "PASS" : "FAIL");
+        }
 
         // Surface locks
         auto fnv1a_sorted = [](std::set<std::string> items) -> uint64_t {
