@@ -21,7 +21,7 @@ jobs:
       - name: Validate audit ledgers
         run: |
           if [ -f "docs/audit/validate_ledger.py" ]; then
-            python docs/audit/validate_ledger.py --ledger docs/audit/technique_ledger.json
+            python docs/audit/validate_ledger.py v4.9
           fi
 
       - name: Check dispatch headers
@@ -36,3 +36,44 @@ jobs:
           test -f NOTICE.md
           test -f UPSTREAM.md
           test -f LICENSE
+
+  cpu-universality-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CPU-only test build
+        run: |
+          cmake -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_CUDA=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_SERVER=OFF \
+            -DLLAMA_BUILD_TOOLS=OFF \
+            -DLLAMA_BUILD_TESTS=ON
+
+      - name: Build scoped universality and dispatch targets
+        run: |
+          cmake --build build --target \
+            test-llama-archs \
+            test-sandwich-dispatch \
+            test-sandwich-dispatch-parity \
+            test-moe-cache-shares \
+            test-arg-parser \
+            -j$(nproc)
+
+      - name: Run 5 universality surface suites
+        run: |
+          ./build/bin/test-llama-archs --memory-delegation
+          ./build/bin/test-llama-archs --graph-invariants
+          ./build/bin/test-llama-archs --template-surface
+          ./build/bin/test-llama-archs --quant-surface
+          ./build/bin/test-llama-archs --rope-surface
+
+      - name: Run dispatch, cache, and arg-parser tests
+        run: |
+          ./build/bin/test-sandwich-dispatch
+          ./build/bin/test-sandwich-dispatch-parity
+          ./build/bin/test-moe-cache-shares
+          ./build/bin/test-arg-parser
