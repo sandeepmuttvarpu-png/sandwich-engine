@@ -6381,7 +6381,6 @@ static int test_rope_surface(const std::string & arch_filter, const size_t seed,
     // Keys: "<tier>:<arch>:<label>[:<scaling>:<ctx>]:<inv>"
     const std::set<std::string> expected_gaps = {
         // Tier A findings
-        "A:baichuan:Dense:LongCtx_Graph",             // DORMANT-BUG: baichuan.cpp:13 uses ALiBi (0 ROPE nodes); llama-model.cpp:3951 declares NORM
         "A:sensenova_u1:Dense:Type_Match",            // BENIGN: sensenova-u1.cpp:116-118 split-axis NEOX+offset; llama-model.cpp:4096 declares MROPE
         // Tier B: DORMANT-BUG — 5 of 6 rep archs omit layer.rope_long/rope_short tensor creation when GGUF sets longrope
         "B:qwen3:Dense:LONGROPE:short:Scaling_Params",

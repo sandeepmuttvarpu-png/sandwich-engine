@@ -3943,12 +3943,15 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_STARCODER:
             return LLAMA_ROPE_TYPE_NONE;
 
+        case LLM_ARCH_BAICHUAN:
+            // only Baichuan 7B uses RoPE; 13B uses ALiBi and other variants disable rope_pattern
+            return model->type == LLM_TYPE_7B ? LLAMA_ROPE_TYPE_NORM : LLAMA_ROPE_TYPE_NONE;
+
         // use what we call a normal RoPE, operating on pairs of consecutive head values
         case LLM_ARCH_LLAMA:
         case LLM_ARCH_LLADA:
         case LLM_ARCH_LLAMA4:
         case LLM_ARCH_DECI:
-        case LLM_ARCH_BAICHUAN:
         case LLM_ARCH_INTERNLM2:
         case LLM_ARCH_MINICPM:
         case LLM_ARCH_XVERSE:
