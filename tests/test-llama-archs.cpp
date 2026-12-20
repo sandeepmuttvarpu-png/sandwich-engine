@@ -4625,8 +4625,10 @@ static int test_template_surface(const std::string & /*arch_filter*/, const int 
             LOG("L1-MAP-GAP: %s exists in src/llama-chat.h enum but is MISSING from LLM_CHAT_TEMPLATES map (src/llama-chat.cpp:28-83)\n", en.c_str());
         }
     }
-    // Also exercise DOTS1 directly via enum
-    eval_l1("dots1(enum-only)", LLM_CHAT_TEMPLATE_DOTS1);
+    // Also exercise DOTS1 directly via enum only if missing from LLM_CHAT_TEMPLATES map
+    if (!l1_enum_to_str.count("LLM_CHAT_TEMPLATE_DOTS1")) {
+        eval_l1("dots1(enum-only)", LLM_CHAT_TEMPLATE_DOTS1);
+    }
 
     // ------------------------------------------------------------------
     // Layer 2: common/chat.cpp Jinja fallback + bundled models/templates/*.jinja
@@ -4863,10 +4865,8 @@ static int test_template_surface(const std::string & /*arch_filter*/, const int 
     assert_cond(l2_names.size() == EXPECTED_L2_COUNT && fnv1a_sorted(l2_names) == EXPECTED_L2_FNV,
             "L2 bundled template surface changed (expected 75 .jinja files, hash 0x25cae3cde3396727); re-audit --template-surface");
 
-    // 3. Lock L1 enum->map gap set
-    const std::set<std::string> expected_l1_map_gaps = {
-        "LLM_CHAT_TEMPLATE_DOTS1", // DORMANT-BUG: src/llama-chat.h:53, detected :219, rendered :793, missing from LLM_CHAT_TEMPLATES map (:28-83)
-    };
+    // 3. Lock L1 enum->map gap set (empty after registering dots1)
+    const std::set<std::string> expected_l1_map_gaps = {};
     std::set<std::string> actual_l1_map_gaps;
     for (const auto & en : l1_enum_names) {
         if (!l1_enum_to_str.count(en)) {
@@ -4874,7 +4874,7 @@ static int test_template_surface(const std::string & /*arch_filter*/, const int 
         }
     }
     assert_cond(actual_l1_map_gaps == expected_l1_map_gaps,
-            "L1 enum->LLM_CHAT_TEMPLATES gap set changed (expected {LLM_CHAT_TEMPLATE_DOTS1})");
+            "L1 enum->LLM_CHAT_TEMPLATES gap set changed (expected {})");
 
     // ------------------------------------------------------------------
     // Pre-type bidirectional audit (src/llama-vocab.{h,cpp})
@@ -5001,7 +5001,7 @@ static int test_template_surface(const std::string & /*arch_filter*/, const int 
     }
 
     LOG("Template Surface Audit: L1=%zu (%zu map + %zu enum-only), L2=%zu (1 fallback + %zu bundled), Total=%zu x %zu invs = %zu cells\n",
-            builtin_names.size() + 1, builtin_names.size(), l1_missing_from_map,
+            builtin_names.size() + l1_missing_from_map, builtin_names.size(), l1_missing_from_map,
             1 + jinja_files.size(), jinja_files.size(),
             rows.size(), NUM_TMPL_INVS, rows.size() * NUM_TMPL_INVS);
     LOG("Cell Totals: PASS=%zu, FAIL=%zu (expected=%zu: %zu DORMANT-BUG + %zu BENIGN, unexpected=%zu), NA=%zu, NC=%zu, stale_gaps=%zu\n",
