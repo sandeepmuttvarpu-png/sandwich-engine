@@ -908,6 +908,14 @@ common_chat_templates_ptr common_chat_templates_init(const struct llama_model * 
         if (!template_tool_use_src.empty()) {
             default_template_src = template_tool_use_src;
         } else {
+            if (default_template_src.empty()) {
+                char model_desc[256] = "unknown";
+                if (model != nullptr) {
+                    llama_model_desc(model, model_desc, sizeof(model_desc));
+                }
+                LOG_WRN("%s: model '%s' has no tokenizer.chat_template; falling back to built-in ChatML template (CHATML_TEMPLATE_SRC)\n",
+                        __func__, model_desc);
+            }
             default_template_src = CHATML_TEMPLATE_SRC;
         }
     }
