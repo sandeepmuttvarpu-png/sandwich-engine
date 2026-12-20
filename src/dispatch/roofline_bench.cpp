@@ -7,9 +7,10 @@
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
 #include "ggml-cpu.h"
+#ifdef GGML_USE_CUDA
 #include "ggml-cuda.h"
-
 #include <cuda_runtime.h>
+#endif
 
 #ifdef GGML_USE_IO_URING
 #include <liburing.h>
@@ -119,6 +120,7 @@ uint64_t probe_ram_total_mb() {
     return 0;
 }
 
+#ifdef GGML_USE_CUDA
 double probe_nvidia_smi_used_mb() {
     FILE * pipe = popen("nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null", "r");
     if (!pipe) {
@@ -176,6 +178,7 @@ struct CudaPinnedBuffer {
     CudaPinnedBuffer(const CudaPinnedBuffer &) = delete;
     CudaPinnedBuffer & operator=(const CudaPinnedBuffer &) = delete;
 };
+#endif // GGML_USE_CUDA
 
 struct ThpBuffer {
     void * ptr = nullptr;
@@ -577,7 +580,9 @@ bool write_all(int fd, const uint8_t * data, size_t total_bytes) {
     return true;
 }
 
+#ifdef GGML_USE_CUDA
 double g_cached_ctx_overhead_mb = -1.0;
+#endif
 
 double probe_pcore_freq_ghz(const std::vector<int> & pcore_ids) {
     std::vector<uint64_t> khz_list;
@@ -898,6 +903,7 @@ void measure_cpu_vec_dot_alu(HostRooflineProfile & prof, const std::vector<int> 
     }
 }
 
+#ifdef GGML_USE_CUDA
 void populate_quant_tensor_finite(struct ggml_tensor * t, ggml_type type, int K) {
     const auto * traits  = ggml_get_type_traits(type);
     const auto * ctraits = ggml_get_type_traits_cpu(type);
@@ -1147,6 +1153,7 @@ void measure_gpu_kernel_surface(HostRooflineProfile & prof) {
         }
     }
 }
+#endif // GGML_USE_CUDA
 
 } // namespace
 
@@ -1156,6 +1163,7 @@ HostRooflineKey HostRooflineBench::detect_machine_key(const std::string & storag
     key.ram_total_mb = probe_ram_total_mb();
     key.storage_path = resolve_storage_dir(storage_dir);
 
+#ifdef GGML_USE_CUDA
     int dev_count = 0;
     if (cudaGetDeviceCount(&dev_count) == cudaSuccess && dev_count > 0) {
         cudaDeviceProp prop{};
@@ -1163,11 +1171,12 @@ HostRooflineKey HostRooflineBench::detect_machine_key(const std::string & storag
             key.gpu_name = prop.name;
         }
     }
+    cudaDriverGetVersion(&key.cuda_driver_version);
+    cudaRuntimeGetVersion(&key.cuda_runtime_version);
+#endif
     if (key.gpu_name.empty()) {
         key.gpu_name = "CPU-Only";
     }
-    cudaDriverGetVersion(&key.cuda_driver_version);
-    cudaRuntimeGetVersion(&key.cuda_runtime_version);
     return key;
 }
 
@@ -1178,9 +1187,14 @@ HostRooflineProfile HostRooflineBench::run_live(const std::string & storage_dir)
     prof.timestamp = iso_timestamp_now();
     prof.key       = detect_machine_key(storage_dir);
 
+#ifdef GGML_USE_CUDA
     int dev_count = 0;
     const bool has_cuda = (cudaGetDeviceCount(&dev_count) == cudaSuccess && dev_count > 0);
+#else
+    const bool has_cuda = false;
+#endif
 
+#ifdef GGML_USE_CUDA
     // 1e: Measure base CUDA context overhead BEFORE creating/allocating CUDA buffers.
     if (has_cuda) {
         const double before_used_mb = probe_nvidia_smi_used_mb();
@@ -1298,6 +1312,7 @@ HostRooflineProfile HostRooflineBench::run_live(const std::string & storage_dir)
             }
         }
     }
+#endif // GGML_USE_CUDA
 
     // 1b + 1c: Host DDR5 streaming & scattered 1 MiB random reads across 256 MiB (> 24 MiB L3) at top-k=4
     constexpr size_t kWorkingSetBytes = 256ULL * 1024ULL * 1024ULL;
@@ -1374,9 +1389,13 @@ HostRooflineProfile HostRooflineBench::run_live(const std::string & storage_dir)
     measure_cpu_vec_dot_alu(prof, pcore_ids);
 
     // 2b: Real ggml-cuda dense mul_mat & sparse mul_mat_id kernel efficiency surface
+#ifdef GGML_USE_CUDA
     if (has_cuda) {
         measure_gpu_kernel_surface(prof);
     }
+#else
+    (void) has_cuda;
+#endif
 
     const auto t_bench_end = SteadyClock::now();
     prof.benchmark_duration_ms = std::chrono::duration<double, std::milli>(t_bench_end - t_bench_start).count();
