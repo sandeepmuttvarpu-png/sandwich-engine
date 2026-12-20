@@ -253,6 +253,12 @@ llama_test(
     LABEL "main behavior"
     ARGS --template-surface
 )
+llama_test(
+    test-llama-archs
+    NAME test-quant-surface
+    LABEL "main behavior"
+    ARGS --quant-surface
+)
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     llama_build(test-fp8.cpp)
     set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")
