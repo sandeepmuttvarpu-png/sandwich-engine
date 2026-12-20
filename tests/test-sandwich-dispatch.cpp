@@ -765,11 +765,18 @@ static void test_strata_backend() {
         SANDWICH_TEST_CHECK(sandwich::tui::strata_is_model_moe(fake_dense_name.string()));
         fs::remove_all(moe_tmp);
     }
-    if (std::filesystem::exists("/home/sandeep/ai-models/dense/dolphin-2.8-mistral-7b-v02-GGUF/dolphin-2.8-mistral-7b-v02-Q4_K_S.gguf")) {
-        SANDWICH_TEST_CHECK(!sandwich::tui::strata_is_model_moe("/home/sandeep/ai-models/dense/dolphin-2.8-mistral-7b-v02-GGUF/dolphin-2.8-mistral-7b-v02-Q4_K_S.gguf"));
-    }
-    if (std::filesystem::exists("/home/sandeep/ai-models/moe/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf")) {
-        SANDWICH_TEST_CHECK(sandwich::tui::strata_is_model_moe("/home/sandeep/ai-models/moe/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf"));
+    if (const char * model_root = std::getenv("SANDWICH_MODEL_ROOT"); model_root && model_root[0] != '\0') {
+        namespace fs = std::filesystem;
+        const fs::path dolphin = fs::path(model_root) / "dense/dolphin-2.8-mistral-7b-v02-GGUF/dolphin-2.8-mistral-7b-v02-Q4_K_S.gguf";
+        if (fs::exists(dolphin)) {
+            SANDWICH_TEST_CHECK(!sandwich::tui::strata_is_model_moe(dolphin.string()));
+        }
+        const fs::path qwen36 = fs::path(model_root) / "moe/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf";
+        if (fs::exists(qwen36)) {
+            SANDWICH_TEST_CHECK(sandwich::tui::strata_is_model_moe(qwen36.string()));
+        }
+    } else {
+        printf("  [SKIP] Optional real-model MoE/Dense check (SANDWICH_MODEL_ROOT not set).\n");
     }
     printf("  Model MoE vs Dense classification verified.\n");
 
@@ -1220,7 +1227,7 @@ static void test_drafter_vocab_mismatch_rejected() {
     req.explicit_non_model_spec = false;
     req.override_total_vram_mb = 7767;
     req.override_free_vram_mb  = 7765;
-    // Note: find_compatible_drafter also scans /home/sandeep/ai-models/drafters, none have vocab=256
+    // Note: find_compatible_drafter also scans $SANDWICH_MODEL_ROOT/drafters, none have vocab=256
     sandwich::dispatch::TieringPlan rejected_plan = sandwich::dispatch::plan_auto_dispatch(req);
     SANDWICH_TEST_CHECK(rejected_plan.valid);
     SANDWICH_TEST_CHECK(rejected_plan.drafter_path.empty());
@@ -2355,7 +2362,7 @@ static void test_host_roofline_profile_json_roundtrip_and_invalidation() {
     p.key.cuda_runtime_version = 13000;
     p.key.cpu_model           = "13th Gen Intel(R) Core(TM) i7-13620H";
     p.key.ram_total_mb        = 23683;
-    p.key.storage_path        = "/home/sandeep/.config/sandwich";
+    p.key.storage_path        = "/tmp/sandwich-test-config";
 
     p.vram_bw_gbps             = 198.4;
     p.host_ddr5_bw_gbps        = 49.2;
@@ -2679,27 +2686,36 @@ static void test_real_fleet_kv_parity_15_models() {
     namespace fs = std::filesystem;
     printf("[test_real_fleet_kv_parity_15_models] Starting...\n");
 
-    // 15 loadable fleet models (the 2 excluded local models are unsupported arches: dory and inkling2_loop)
-    const char * paths[] = {
-        "/home/sandeep/ai-models/dense/Supra2.5-Pro-Instruct/Supra2.5-65M.F16.gguf",
-        "/home/sandeep/ai-models/dense/Bonsai-27B-GGUF/Bonsai-27B-Q1_0.gguf",
-        "/home/sandeep/ai-models/dense/Muse-Glimmer-30B-GGUF/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf",
-        "/home/sandeep/ai-models/dense/NVIDIA-Nemotron-3-Nano-4B-GGUF/NVIDIA-Nemotron-3-Nano-4B-Q6_K.gguf",
-        "/home/sandeep/ai-models/dense/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-IQ3_XXS.gguf",
-        "/home/sandeep/ai-models/dense/c4ai-command-r-08-2024-GGUF/c4ai-command-r-08-2024-IQ3_XS.gguf",
-        "/home/sandeep/ai-models/dense/dolphin-2.8-mistral-7b-v02-GGUF/dolphin-2.8-mistral-7b-v02-Q4_K_S.gguf",
-        "/home/sandeep/ai-models/dense/gemma-4-31B-it-QAT-GGUF/gemma-4-31B-it-QAT-Q4_0.gguf",
-        "/home/sandeep/ai-models/moe/DeepSeek-Coder-V2-Lite-Instruct-GGUF/DeepSeek-Coder-V2-Lite-Instruct-IQ3_XXS.gguf",
-        "/home/sandeep/ai-models/moe/GLM-4.7-Flash-GGUF/GLM-4.7-Flash-UD-IQ3_XXS.gguf",
-        "/home/sandeep/ai-models/moe/LFM2-8B-A1B-Instruct-Quantum-IQ1C-Qwen3.6-35B-A3B-DISTILL-i1-GGUF/LFM2-8B-A1B-Instruct-Quantum-IQ1C-Qwen3.6-35B-A3B-DISTILL.i1-IQ2_XXS.gguf",
-        "/home/sandeep/ai-models/moe/Nemotron-3-Nano-30B-A3B-GGUF/Nemotron-3-Nano-30B-A3B-UD-IQ3_XXS.gguf",
-        "/home/sandeep/ai-models/moe/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf",
-        "/home/sandeep/ai-models/moe/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_XXS-00001-of-00002.gguf",
-        "/home/sandeep/ai-models/moe/flint-GGUF/flint-UD-IQ3_XXS.gguf",
+    const char * model_root = std::getenv("SANDWICH_MODEL_ROOT");
+    if (!model_root || model_root[0] == '\0') {
+        printf("[test_real_fleet_kv_parity_15_models] SKIP (SANDWICH_MODEL_ROOT not set).\n");
+        return;
+    }
+
+    // 15 loadable fleet models relative to $SANDWICH_MODEL_ROOT
+    // (the 2 excluded local models are unsupported arches: dory and inkling2_loop)
+    const char * rel_paths[] = {
+        "dense/Supra2.5-Pro-Instruct/Supra2.5-65M.F16.gguf",
+        "dense/Bonsai-27B-GGUF/Bonsai-27B-Q1_0.gguf",
+        "dense/Muse-Glimmer-30B-GGUF/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf",
+        "dense/NVIDIA-Nemotron-3-Nano-4B-GGUF/NVIDIA-Nemotron-3-Nano-4B-Q6_K.gguf",
+        "dense/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-IQ3_XXS.gguf",
+        "dense/c4ai-command-r-08-2024-GGUF/c4ai-command-r-08-2024-IQ3_XS.gguf",
+        "dense/dolphin-2.8-mistral-7b-v02-GGUF/dolphin-2.8-mistral-7b-v02-Q4_K_S.gguf",
+        "dense/gemma-4-31B-it-QAT-GGUF/gemma-4-31B-it-QAT-Q4_0.gguf",
+        "moe/DeepSeek-Coder-V2-Lite-Instruct-GGUF/DeepSeek-Coder-V2-Lite-Instruct-IQ3_XXS.gguf",
+        "moe/GLM-4.7-Flash-GGUF/GLM-4.7-Flash-UD-IQ3_XXS.gguf",
+        "moe/LFM2-8B-A1B-Instruct-Quantum-IQ1C-Qwen3.6-35B-A3B-DISTILL-i1-GGUF/LFM2-8B-A1B-Instruct-Quantum-IQ1C-Qwen3.6-35B-A3B-DISTILL.i1-IQ2_XXS.gguf",
+        "moe/Nemotron-3-Nano-30B-A3B-GGUF/Nemotron-3-Nano-30B-A3B-UD-IQ3_XXS.gguf",
+        "moe/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf",
+        "moe/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_XXS-00001-of-00002.gguf",
+        "moe/flint-GGUF/flint-UD-IQ3_XXS.gguf",
     };
 
     int tested = 0;
-    for (const char * p : paths) {
+    for (const char * rel : rel_paths) {
+        const std::string p_str = (fs::path(model_root) / rel).string();
+        const char * p = p_str.c_str();
         std::error_code ec;
         if (!fs::exists(p, ec)) {
             continue;
