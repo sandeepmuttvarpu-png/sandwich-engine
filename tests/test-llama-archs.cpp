@@ -22,6 +22,7 @@
 #include "../src/llama-memory-hybrid-idx.h"
 #include "../src/llama-memory-hybrid-iswa.h"
 #include "../src/llama-memory-recurrent.h"
+#include "../src/dispatch/model_descriptor.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -208,6 +209,7 @@ static void usage(char ** argv) {
     LOG("  --memory-delegation      Audit composite memory/context delegation matrix and run CPU behavioral checks\n");
     LOG("  --graph-invariants       Audit (arch x KV policy) x graph-construction invariants in fork-isolated CPU children\n");
     LOG("  --template-surface       Audit Layer 1/2 chat templates and tokenizer pre-type tables (weight-free CPU)\n");
+    LOG("  --quant-surface          Audit Axis 3 CPU slice: descriptor quant classification vs synthetic graph\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -5013,6 +5015,845 @@ static int test_template_surface(const std::string & /*arch_filter*/, const int 
 #endif
 }
 
+namespace quant_surface_audit {
+
+// Axis 3 (CPU slice): descriptor quant classification vs synthetic graph & cpu_dev.
+// OP half (GPU test-backend-ops cross-product) is explicitly out of scope here.
+static const char * QINV_NAMES[] = {
+    "Role_Coverage",
+    "Decl_vs_Emit",
+    "Block_Align",
+    "Lazy_Excl",
+    "Fallback_Honest",
+    "CPU_Backend_Op",
+    "Real_Quant_Mix",
+};
+static constexpr size_t NUM_QINVS = sizeof(QINV_NAMES) / sizeof(QINV_NAMES[0]);
+
+enum class q_status : uint8_t {
+    PASS  = 0,
+    FAIL  = 1,
+    NA    = 2,
+    NC_GPU = 3, // NOT-CHECKABLE: intentionally GPU-only op/type
+    NC_WT  = 4, // NOT-CHECKABLE: needs real quantized weights
+    ABORT  = 5,
+};
+
+static std::string upper_type(ggml_type t) {
+    const char * raw = ggml_type_name(t);
+    if (!raw || !*raw) return "UNKNOWN";
+    std::string s(raw);
+    for (char & c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return s;
+}
+
+static bool is_turbo_type(ggml_type t) noexcept {
+    return t == GGML_TYPE_TURBO2_0 || t == GGML_TYPE_TURBO3_0 || t == GGML_TYPE_TURBO4_0;
+}
+
+static bool is_gpu_only_op(const struct ggml_tensor * node) noexcept {
+    if (!node) return false;
+    if (node->op == GGML_OP_TURBO_WHT || node->op == GGML_OP_LIGHTNING_INDEXER) {
+        return true;
+    }
+    if (is_turbo_type(node->type)) {
+        return true;
+    }
+    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+        if (node->src[s] && is_turbo_type(node->src[s]->type)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool qstarts(const std::string & s, const char * pfx) {
+    const size_t n = strlen(pfx);
+    return s.size() >= n && s.compare(0, n, pfx) == 0;
+}
+
+static bool is_known_blk_role_suffix(const std::string & suffix) {
+    // Mirrors src/dispatch/model_descriptor.cpp:353-488
+    if (qstarts(suffix, "attn_q.") || qstarts(suffix, "attn_k.") || qstarts(suffix, "attn_v.") ||
+        qstarts(suffix, "attn_qkv.") || qstarts(suffix, "attn_output.") || qstarts(suffix, "attn_kv_a_mqa.") ||
+        qstarts(suffix, "attn_kv_b.") || qstarts(suffix, "attn_k_b.") || qstarts(suffix, "attn_v_b.") ||
+        qstarts(suffix, "attn_q_a.") || qstarts(suffix, "attn_q_b.") ||
+        qstarts(suffix, "attn_norm") || qstarts(suffix, "attn_q_norm") || qstarts(suffix, "attn_k_norm") ||
+        qstarts(suffix, "attn_kv_a_norm") || qstarts(suffix, "attn_q_a_norm") || qstarts(suffix, "attn_gate.") ||
+        qstarts(suffix, "attn_sinks") || qstarts(suffix, "post_attention_norm") ||
+        qstarts(suffix, "ssm_") || qstarts(suffix, "shortconv") || qstarts(suffix, "rwkv") ||
+        qstarts(suffix, "wkv") || qstarts(suffix, "kda") ||
+        qstarts(suffix, "indexer") ||
+        qstarts(suffix, "ffn_gate_inp") || qstarts(suffix, "exp_probs_b") ||
+        qstarts(suffix, "ffn_gate_shexp") || qstarts(suffix, "ffn_up_shexp") ||
+        qstarts(suffix, "ffn_down_shexp") || qstarts(suffix, "ffn_gate_up_shexp") ||
+        qstarts(suffix, "ffn_gate_exps") || qstarts(suffix, "ffn_up_exps") ||
+        qstarts(suffix, "ffn_down_exps") || qstarts(suffix, "ffn_gate_up_exps") ||
+        qstarts(suffix, "ffn_gate.") || qstarts(suffix, "ffn_up.") ||
+        qstarts(suffix, "ffn_down.") || qstarts(suffix, "ffn_gate_up.") ||
+        qstarts(suffix, "ffn_norm") || qstarts(suffix, "post_ffw_norm") ||
+        qstarts(suffix, "layer_output_norm") || qstarts(suffix, "ple_")) {
+        return true;
+    }
+    return false;
+}
+
+static bool is_lazy_name(const std::string & name) {
+    return name == "per_layer_token_embd.weight" ||
+           name == "per_layer_token_embd" ||
+           qstarts(name, "per_layer_token_embd.") ||
+           qstarts(name, "per_layer_tok_embd.") ||
+           qstarts(name, "engram_embd.") ||
+           qstarts(name, "engram_table.");
+}
+
+static bool split_blk_name(const std::string & name, std::string & suffix) {
+    if (!qstarts(name, "blk.")) return false;
+    size_t pos = 4;
+    if (pos >= name.size() || !isdigit(static_cast<unsigned char>(name[pos]))) return false;
+    while (pos < name.size() && isdigit(static_cast<unsigned char>(name[pos]))) pos++;
+    if (pos >= name.size() || name[pos] != '.') return false;
+    suffix = name.substr(pos + 1);
+    return true;
+}
+
+struct q_child_packet {
+    int32_t  rc = 0; // 0 = ok, 1 = no ctx, 2 = error, 3 = signaled
+    uint8_t  status[NUM_QINVS] = {};
+    char     detail[NUM_QINVS][256] = {};
+    char     ctx_err[256] = {};
+    uint32_t n_roles_mask = 0; // bit0=attn,1=ffn_exp,2=ffn_dense,3=norms,4=embd,5=lazy,6=indexer,7=recurrent,8=output
+    uint32_t n_gpu_only_ops = 0;
+    uint32_t n_cpu_unsupported_non_gpu = 0;
+    uint32_t n_unclassified_blk = 0;
+    uint32_t n_lazy_tensors = 0;
+    char     unclassified_sample[96] = {};
+    char     cpu_unsup_sample[96] = {};
+    char     role_attn_q[24] = {};
+    char     role_rexp_q[24] = {};
+    char     role_sexp_q[24] = {};
+    char     role_embd_q[24] = {};
+    char     role_gate_q[24] = {};
+    char     role_out_q[24]  = {};
+    char     role_lazy_q[24] = {};
+    uint8_t  is_moe = 0;
+};
+
+static void qset(q_child_packet & p, size_t i, q_status st, const std::string & msg = "") {
+    p.status[i] = static_cast<uint8_t>(st);
+    if (!msg.empty()) {
+        snprintf(p.detail[i], sizeof(p.detail[i]), "%s", msg.c_str());
+    } else {
+        p.detail[i][0] = '\0';
+    }
+}
+
+static void qfail(q_child_packet & p, size_t i, const std::string & msg) {
+    if (p.status[i] != static_cast<uint8_t>(q_status::FAIL)) {
+        qset(p, i, q_status::FAIL, msg);
+    }
+}
+
+static q_child_packet run_quant_child(
+        const graph_inv_audit::target_cfg & tgt,
+        bool is_turbo_kv,
+        ggml_backend_dev_t cpu_dev,
+        size_t seed,
+        float stdev) {
+    q_child_packet pkt;
+#if defined(__unix__) || defined(__APPLE__)
+    int pipefd[2] = {-1, -1};
+    if (pipe(pipefd) != 0) {
+        pkt.rc = 2;
+        snprintf(pkt.ctx_err, sizeof(pkt.ctx_err), "pipe() failed");
+        return pkt;
+    }
+    fflush(nullptr);
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        pkt.rc = 2;
+        snprintf(pkt.ctx_err, sizeof(pkt.ctx_err), "fork() failed");
+        return pkt;
+    }
+    if (pid == 0) {
+        close(pipefd[0]);
+        q_child_packet cp;
+        for (size_t i = 0; i < NUM_QINVS; ++i) qset(cp, i, q_status::PASS);
+        qset(cp, 6, q_status::NC_WT, "synthetic weights use F32/F16/BF16, not real mixed IQ/K-quant GGUFs");
+
+        struct log_cap_t { char last_err[256] = {}; } lcap;
+        llama_log_set([](ggml_log_level level, const char * text, void * ud) {
+            if (level == GGML_LOG_LEVEL_ERROR && text && *text) {
+                auto * lc = static_cast<log_cap_t *>(ud);
+                std::string s(text);
+                while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+                snprintf(lc->last_err, sizeof(lc->last_err), "%s", s.c_str());
+            }
+        }, &lcap);
+
+        try {
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(tgt.arch, tgt.moe);
+            if (tgt.arch == LLM_ARCH_BAILINGMOE3) {
+                GGML_ASSERT(gguf_remove_key(gguf_ctx.get(), "bailingmoe3.kda.safe_gate") >= 0);
+            }
+            if (tgt.idx_n_head > 0) {
+                kv_writer ms(tgt.arch, gguf_ctx.get());
+                ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, tgt.idx_n_head);
+            }
+            if (tgt.idx_key_len > 0) {
+                kv_writer ms(tgt.arch, gguf_ctx.get());
+                ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, tgt.idx_key_len);
+                if (tgt.idx_key_len == 64 && tgt.arch == LLM_ARCH_QWEN4EXP) {
+                    ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT, uint32_t(64));
+                    ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS, std::vector<uint32_t>({ 11, 11, 10, 0 }));
+                }
+            }
+
+            llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, { cpu_dev });
+
+            // Bridge (b): build a header-only gguf_context copying KV + tensor headers (zero weight data)
+            // and invoke public ModelCapabilityDescriptor::from_gguf_context().
+            gguf_context_ptr hdr_ctx(gguf_init_empty());
+            gguf_set_kv(hdr_ctx.get(), gguf_ctx.get());
+            std::set<std::string> seen_hdr_names;
+            for (const auto & kv : model->tensors_by_name) {
+                if (kv.second && kv.second->name[0] != '\0' && seen_hdr_names.insert(kv.second->name).second) {
+                    gguf_add_tensor(hdr_ctx.get(), kv.second);
+                }
+            }
+            const auto desc = sandwich::dispatch::ModelCapabilityDescriptor::from_gguf_context(hdr_ctx.get(), "");
+
+            cp.is_moe = desc.is_moe ? 1 : 0;
+            snprintf(cp.role_attn_q, sizeof(cp.role_attn_q), "%s", desc.quant.attention.c_str());
+            snprintf(cp.role_rexp_q, sizeof(cp.role_rexp_q), "%s", desc.quant.routed_experts.c_str());
+            snprintf(cp.role_sexp_q, sizeof(cp.role_sexp_q), "%s", desc.quant.shared_experts.c_str());
+            snprintf(cp.role_embd_q, sizeof(cp.role_embd_q), "%s", desc.quant.embeddings.c_str());
+            snprintf(cp.role_gate_q, sizeof(cp.role_gate_q), "%s", desc.quant.router_gates.c_str());
+            snprintf(cp.role_out_q,  sizeof(cp.role_out_q),  "%s", desc.quant.output.c_str());
+            snprintf(cp.role_lazy_q, sizeof(cp.role_lazy_q), "%s", desc.quant.lazy_lookup_tables.c_str());
+
+            // Scan model tensors for role occupancy, block alignment, fallback honesty, and expected dominant types
+            std::map<ggml_type, uint64_t> obs_attn, obs_rexp, obs_sexp, obs_embd, obs_gate, obs_out, obs_lazy;
+            bool has_attn_proj = false, has_rexp = false, has_sexp = false, has_embd = false;
+            bool has_gate = false, has_out = false, has_lazy = false;
+            bool has_norm = false, has_idx = false, has_recr = false, has_dense_ffn = false;
+
+            for (const auto & kv : model->tensors_by_name) {
+                const std::string & name = kv.first;
+                const ggml_tensor * t = kv.second;
+                if (!t) continue;
+                const int64_t blck = ggml_blck_size(t->type);
+                const uint64_t sz = ggml_nbytes(t);
+                if (ggml_is_quantized(t->type) && blck > 1 && (t->ne[0] % blck) != 0) {
+                    qfail(cp, 2, "weight tensor " + name + " type=" + upper_type(t->type) +
+                                 " ne0=" + std::to_string(t->ne[0]) + " % blck=" + std::to_string(blck) + " != 0");
+                }
+                std::string suffix;
+                if (!split_blk_name(name, suffix)) {
+                    if (is_lazy_name(name)) {
+                        has_lazy = true; cp.n_lazy_tensors++; obs_lazy[t->type] += std::max<uint64_t>(1, sz);
+                    } else if (name == "token_embd.weight") {
+                        has_embd = true; obs_embd[t->type] += std::max<uint64_t>(1, sz);
+                    } else if (name == "output.weight") {
+                        has_out = true; obs_out[t->type] += std::max<uint64_t>(1, sz);
+                    } else if (name.find("norm") != std::string::npos) {
+                        has_norm = true;
+                    }
+                    continue;
+                }
+                const bool is_mat = (t->ne[1] > 1);
+                if (qstarts(suffix, "attn_q.") || qstarts(suffix, "attn_k.") || qstarts(suffix, "attn_v.") ||
+                    qstarts(suffix, "attn_qkv.") || qstarts(suffix, "attn_output.") || qstarts(suffix, "attn_kv_a_mqa.") ||
+                    qstarts(suffix, "attn_kv_b.") || qstarts(suffix, "attn_k_b.") || qstarts(suffix, "attn_v_b.") ||
+                    qstarts(suffix, "attn_q_a.") || qstarts(suffix, "attn_q_b.")) {
+                    if (is_mat) { has_attn_proj = true; obs_attn[t->type] += std::max<uint64_t>(1, sz); }
+                } else if (qstarts(suffix, "ssm_") || qstarts(suffix, "shortconv") || qstarts(suffix, "rwkv") ||
+                           qstarts(suffix, "wkv") || qstarts(suffix, "kda")) {
+                    has_recr = true;
+                } else if (qstarts(suffix, "indexer")) {
+                    has_idx = true;
+                } else if (qstarts(suffix, "ffn_gate_inp") || qstarts(suffix, "exp_probs_b")) {
+                    if (qstarts(suffix, "ffn_gate_inp.weight")) { has_gate = true; obs_gate[t->type] += std::max<uint64_t>(1, sz); }
+                } else if (qstarts(suffix, "ffn_gate_shexp") || qstarts(suffix, "ffn_up_shexp") ||
+                           qstarts(suffix, "ffn_down_shexp") || qstarts(suffix, "ffn_gate_up_shexp")) {
+                    if (is_mat) { has_sexp = true; obs_sexp[t->type] += std::max<uint64_t>(1, sz); }
+                } else if (qstarts(suffix, "ffn_gate_exps") || qstarts(suffix, "ffn_up_exps") ||
+                           qstarts(suffix, "ffn_down_exps") || qstarts(suffix, "ffn_gate_up_exps")) {
+                    has_rexp = true; obs_rexp[t->type] += std::max<uint64_t>(1, sz);
+                } else if (qstarts(suffix, "ffn_gate.") || qstarts(suffix, "ffn_up.") ||
+                           qstarts(suffix, "ffn_down.") || qstarts(suffix, "ffn_gate_up.")) {
+                    has_dense_ffn = true;
+                } else if (suffix.find("norm") != std::string::npos) {
+                    has_norm = true;
+                }
+                if (!is_known_blk_role_suffix(suffix)) {
+                    cp.n_unclassified_blk++;
+                    if (cp.unclassified_sample[0] == '\0') {
+                        snprintf(cp.unclassified_sample, sizeof(cp.unclassified_sample), "%s", name.c_str());
+                    }
+                }
+            }
+
+            if (has_attn_proj) cp.n_roles_mask |= (1u << 0);
+            if (has_rexp)      cp.n_roles_mask |= (1u << 1);
+            if (has_dense_ffn) cp.n_roles_mask |= (1u << 2);
+            if (has_norm)      cp.n_roles_mask |= (1u << 3);
+            if (has_embd)      cp.n_roles_mask |= (1u << 4);
+            if (has_lazy)      cp.n_roles_mask |= (1u << 5);
+            if (has_idx)       cp.n_roles_mask |= (1u << 6);
+            if (has_recr)      cp.n_roles_mask |= (1u << 7);
+            if (has_out)       cp.n_roles_mask |= (1u << 8);
+
+            // Invariant 0: Role_Coverage
+            if (!desc.valid || desc.unknown_architecture) {
+                qfail(cp, 0, "descriptor invalid or unknown_architecture (" + desc.architecture + ")");
+            } else if (has_attn_proj && desc.quant.attention == "UNKNOWN") {
+                qfail(cp, 0, "attn projection matrices present but desc.quant.attention=UNKNOWN");
+            } else if (has_rexp && desc.quant.routed_experts == "UNKNOWN") {
+                qfail(cp, 0, "routed expert tensors present but desc.quant.routed_experts=UNKNOWN");
+            } else if (has_sexp && desc.quant.shared_experts == "UNKNOWN") {
+                qfail(cp, 0, "shared expert tensors present but desc.quant.shared_experts=UNKNOWN");
+            } else if (has_embd && desc.quant.embeddings == "UNKNOWN") {
+                qfail(cp, 0, "token_embd present but desc.quant.embeddings=UNKNOWN");
+            } else if (has_gate && desc.quant.router_gates == "UNKNOWN") {
+                qfail(cp, 0, "ffn_gate_inp present but desc.quant.router_gates=UNKNOWN");
+            } else if (has_out && desc.quant.output == "UNKNOWN") {
+                qfail(cp, 0, "output.weight present but desc.quant.output=UNKNOWN");
+            }
+
+            // Invariant 1 (part A): weight role declared-vs-emitted agreement
+            auto dominant_of = [](const std::map<ggml_type, uint64_t> & m) -> std::string {
+                if (m.empty()) return "UNKNOWN";
+                ggml_type bt = GGML_TYPE_F32; uint64_t bb = 0;
+                for (const auto & [t, b] : m) { if (b > bb) { bb = b; bt = t; } }
+                return upper_type(bt);
+            };
+            auto chk_role = [&](bool present, const std::string & role_name,
+                                const std::string & decl, const std::map<ggml_type, uint64_t> & obs) {
+                if (!present) return;
+                const std::string got = dominant_of(obs);
+                if (decl != got) {
+                    qfail(cp, 1, role_name + " decl=" + decl + " vs model=" + got);
+                }
+            };
+            chk_role(has_attn_proj, "attention",      desc.quant.attention,      obs_attn);
+            chk_role(has_sexp,      "shared_experts", desc.quant.shared_experts, obs_sexp);
+            chk_role(has_embd,      "embeddings",     desc.quant.embeddings,     obs_embd);
+            chk_role(has_gate,      "router_gates",   desc.quant.router_gates,   obs_gate);
+            chk_role(has_out,       "output",         desc.quant.output,         obs_out);
+            if (has_rexp) {
+                // descriptor prefers ffn_down_exps dominant when present (model_descriptor.cpp:771-773)
+                std::map<ggml_type, uint64_t> obs_down;
+                for (const auto & kv : model->tensors_by_name) {
+                    std::string sfx;
+                    if (split_blk_name(kv.first, sfx) && qstarts(sfx, "ffn_down_exps") && kv.second) {
+                        obs_down[kv.second->type] += std::max<uint64_t>(1, ggml_nbytes(kv.second));
+                    }
+                }
+                const std::string got = dominant_of(!obs_down.empty() ? obs_down : obs_rexp);
+                if (desc.quant.routed_experts != got) {
+                    qfail(cp, 1, "routed_experts decl=" + desc.quant.routed_experts + " vs model=" + got);
+                }
+            }
+
+            // Invariant 3: Lazy_Excl
+            if (!has_lazy) {
+                qset(cp, 3, q_status::NA);
+            } else {
+                if (desc.total_lazy_table_bytes == 0 || desc.quant.lazy_lookup_tables == "UNKNOWN") {
+                    qfail(cp, 3, "lazy lookup table present but total_lazy_table_bytes=0 or quant=UNKNOWN");
+                }
+            }
+
+            // Invariant 4: Fallback_Honest (per-arch check for unclassified blk.i.* silently folded into attn_weight_bytes)
+            if (cp.n_unclassified_blk > 0) {
+                qfail(cp, 4, std::to_string(cp.n_unclassified_blk) + " unclassified blk.* tensor(s) folded into attn_weight_bytes, e.g. " +
+                             std::string(cp.unclassified_sample));
+            }
+
+            // Build graph under declared KV policy (F16 or TURBO4)
+            llama_context_params ctx_params = llama_context_default_params();
+            ctx_params.n_ctx           = 0;
+            ctx_params.n_batch         = 64;
+            ctx_params.n_ubatch        = 64;
+            ctx_params.n_threads       = 2;
+            ctx_params.n_threads_batch = 2;
+            const ggml_type kv_t = is_turbo_kv ? GGML_TYPE_TURBO4_0 : GGML_TYPE_F16;
+            ctx_params.type_k          = kv_t;
+            ctx_params.type_v          = kv_t;
+            ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+
+            graph_inv_audit::node_capture_t cap;
+            ctx_params.cb_eval           = graph_inv_audit::graph_node_capture_cb;
+            ctx_params.cb_eval_user_data = &cap;
+
+            llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+            if (!lctx) {
+                cp.rc = 1;
+                snprintf(cp.ctx_err, sizeof(cp.ctx_err), "%s",
+                        lcap.last_err[0] ? lcap.last_err : "llama_init_from_model returned nullptr");
+            } else {
+                const bool encode_model =
+                    tgt.arch == LLM_ARCH_T5 || tgt.arch == LLM_ARCH_DREAM ||
+                    tgt.arch == LLM_ARCH_LLADA || tgt.arch == LLM_ARCH_LLADA_MOE ||
+                    tgt.arch == LLM_ARCH_RND1;
+                const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+                const auto tokens = get_tokens(4, n_vocab, seed);
+                common_batch batch(lctx.get());
+                for (uint32_t pos = 0; pos < tokens.size(); ++pos) {
+                    batch.add(tokens[pos], (llama_pos) pos, 0, true);
+                }
+
+                auto inspect_nodes = [&](const std::vector<const struct ggml_tensor *> & nodes) {
+                    for (const struct ggml_tensor * node : nodes) {
+                        if (!node) continue;
+                        // Invariant 2: Block_Align on node and operands
+                        auto chk_align = [&](const struct ggml_tensor * t, const char * role) {
+                            if (!t || !ggml_is_quantized(t->type)) return;
+                            const int64_t blck = ggml_blck_size(t->type);
+                            if (blck > 1 && (t->ne[0] % blck) != 0) {
+                                qfail(cp, 2, std::string(ggml_op_name(node->op)) + " " + role +
+                                             " type=" + upper_type(t->type) + " ne0=" + std::to_string(t->ne[0]) +
+                                             " % blck=" + std::to_string(blck) + " != 0");
+                            }
+                        };
+                        chk_align(node, "out");
+                        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                            if (node->src[s]) chk_align(node->src[s], "src");
+                        }
+
+                        // Invariant 1 (part B): FA_KV_Type matches declared policy
+                        if (node->op == GGML_OP_FLASH_ATTN_EXT) {
+                            const ggml_tensor * k = node->src[1];
+                            const ggml_tensor * v = node->src[2];
+                            if (k && k->type != kv_t) {
+                                qfail(cp, 1, "FA K type=" + upper_type(k->type) + " != declared " + upper_type(kv_t));
+                            }
+                            if (v && v->type != kv_t) {
+                                qfail(cp, 1, "FA V type=" + upper_type(v->type) + " != declared " + upper_type(kv_t));
+                            }
+                        }
+
+                        // Invariant 5: CPU_Backend_Op
+                        // Note: ggml_backend_cpu_device_supports_op() (ggml-cpu.cpp:485-486) defaults to `return true;`
+                        // for TURBO_WHT, LIGHTNING_INDEXER, and FLASH_ATTN_EXT(TURBO*). Explicitly mark any node using
+                        // GPU-only ops or TURBO* operands as NC_GPU so CPU support is never overclaimed.
+                        if (is_gpu_only_op(node)) {
+                            cp.n_gpu_only_ops++;
+                        } else if (!ggml_backend_dev_supports_op(cpu_dev, node)) {
+                            cp.n_cpu_unsupported_non_gpu++;
+                            if (cp.cpu_unsup_sample[0] == '\0') {
+                                snprintf(cp.cpu_unsup_sample, sizeof(cp.cpu_unsup_sample), "%s(%s)",
+                                        ggml_op_name(node->op), upper_type(node->type).c_str());
+                            }
+                            qfail(cp, 5, std::string("cpu_dev rejects non-GPU op ") + ggml_op_name(node->op) +
+                                         " type=" + upper_type(node->type));
+                        }
+                    }
+                };
+
+                if (encode_model) {
+                    cap.nodes.clear();
+                    if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_ENCODE, batch.get()) != 0) {
+                        cp.rc = 2;
+                        snprintf(cp.ctx_err, sizeof(cp.ctx_err), "ENCODE failed: %s", lcap.last_err);
+                    } else {
+                        inspect_nodes(cap.nodes);
+                    }
+                }
+                if (cp.rc == 0) {
+                    cap.nodes.clear();
+                    if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                        cp.rc = 2;
+                        snprintf(cp.ctx_err, sizeof(cp.ctx_err), "DECODE failed: %s", lcap.last_err);
+                    } else {
+                        inspect_nodes(cap.nodes);
+                    }
+                }
+                if (cp.rc == 0 && cp.status[5] == static_cast<uint8_t>(q_status::PASS) && cp.n_gpu_only_ops > 0) {
+                    qset(cp, 5, q_status::NC_GPU, std::to_string(cp.n_gpu_only_ops) + " GPU-only op/turbo node(s) skipped on cpu_dev");
+                }
+            }
+        } catch (const std::exception & err) {
+            cp.rc = 2;
+            snprintf(cp.ctx_err, sizeof(cp.ctx_err), "exception: %s", err.what());
+        }
+
+        const uint8_t * ptr = reinterpret_cast<const uint8_t *>(&cp);
+        size_t rem = sizeof(cp);
+        while (rem > 0) {
+            const ssize_t n = write(pipefd[1], ptr, rem);
+            if (n <= 0) break;
+            ptr += n;
+            rem -= static_cast<size_t>(n);
+        }
+        close(pipefd[1]);
+        _exit(0);
+    }
+
+    close(pipefd[1]);
+    std::vector<uint8_t> buf;
+    buf.reserve(sizeof(q_child_packet));
+    uint8_t tmp[512];
+    for (;;) {
+        const ssize_t n = read(pipefd[0], tmp, sizeof(tmp));
+        if (n > 0) buf.insert(buf.end(), tmp, tmp + n);
+        else if (n == 0) break;
+        else if (errno != EINTR) break;
+    }
+    close(pipefd[0]);
+    int wstatus = 0;
+    while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {}
+    if (WIFSIGNALED(wstatus)) {
+        pkt.rc = 3;
+        snprintf(pkt.ctx_err, sizeof(pkt.ctx_err), "CHILD_SIGNALED(sig=%d)", WTERMSIG(wstatus));
+        return pkt;
+    }
+    if (!WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0 || buf.size() != sizeof(q_child_packet)) {
+        pkt.rc = 2;
+        snprintf(pkt.ctx_err, sizeof(pkt.ctx_err), "abnormal exit (status=%d, bytes=%zu)", wstatus, buf.size());
+        return pkt;
+    }
+    std::memcpy(&pkt, buf.data(), sizeof(pkt));
+#else
+    (void) tgt; (void) is_turbo_kv; (void) cpu_dev; (void) seed; (void) stdev;
+    pkt.rc = 2;
+    snprintf(pkt.ctx_err, sizeof(pkt.ctx_err), "fork isolation requires POSIX");
+#endif
+    return pkt;
+}
+
+static void run_tmp_gguf_probes(size_t & n_assertions, size_t & n_unexpected_fails) {
+    auto mk_tmp = [](const char * tag) -> std::filesystem::path {
+        return std::filesystem::temp_directory_path() /
+               ("test-quant-surface-" + std::string(tag) + "-" + std::to_string(getpid()) + ".gguf");
+    };
+    struct file_guard {
+        std::filesystem::path p;
+        ~file_guard() { std::error_code ec; std::filesystem::remove(p, ec); }
+    };
+    auto chk = [&](bool ok, const std::string & msg) {
+        n_assertions++;
+        if (!ok) {
+            n_unexpected_fails++;
+            LOG_ERR("PROBE FAIL: %s\n", msg.c_str());
+        }
+    };
+
+    // Standalone Probe A (Bridge (b): header-only /tmp GGUF -> ModelCapabilityDescriptor::from_gguf)
+    // Verifies lazy-role exclusion across all 4 lazy-table prefixes (8.30/8.33 regression guard).
+    {
+        file_guard fg{ mk_tmp("lazy") };
+        gguf_context_ptr g(gguf_init_empty());
+        gguf_set_val_str(g.get(), "general.architecture", "qwen4exp");
+        gguf_set_val_u32(g.get(), "qwen4exp.block_count", 1);
+        gguf_set_val_u32(g.get(), "qwen4exp.embedding_length", 64);
+        gguf_set_val_u32(g.get(), "qwen4exp.attention.head_count", 2);
+        gguf_set_val_u32(g.get(), "qwen4exp.attention.head_count_kv", 1);
+        gguf_set_val_u32(g.get(), "qwen4exp.attention.key_length", 32);
+        gguf_set_val_u32(g.get(), "qwen4exp.attention.value_length", 32);
+
+        struct ggml_init_params gp = { 1024 * 1024, nullptr, true };
+        ggml_context_ptr gctx(ggml_init(gp));
+        auto add_t = [&](const char * name, ggml_type t, int64_t ne0, int64_t ne1) -> uint64_t {
+            ggml_tensor * ten = ggml_new_tensor_2d(gctx.get(), t, ne0, ne1);
+            ggml_set_name(ten, name);
+            gguf_add_tensor(g.get(), ten);
+            return ggml_nbytes(ten);
+        };
+        const uint64_t b_embd = add_t("token_embd.weight",          GGML_TYPE_F16,  64, 64);
+        (void)                  add_t("blk.0.attn_q.weight",        GGML_TYPE_F16,  64, 64);
+        const uint64_t b_l1   = add_t("per_layer_token_embd.weight", GGML_TYPE_Q8_0, 64, 16);
+        const uint64_t b_l2   = add_t("per_layer_tok_embd.0.weight", GGML_TYPE_F16,  64, 16);
+        const uint64_t b_l3   = add_t("engram_embd.0.weight",        GGML_TYPE_Q8_0, 64, 16);
+        const uint64_t b_l4   = add_t("engram_table.0.weight",       GGML_TYPE_Q4_0, 64, 16);
+        const uint64_t b_lazy = b_l1 + b_l2 + b_l3 + b_l4;
+
+        gguf_write_to_file(g.get(), fg.p.c_str(), /*only_meta=*/true);
+        // Make sparse file larger than lazy table bytes so gpu_eligible_model_bytes() exercises subtraction (0 real blocks)
+        std::error_code ec;
+        const uint64_t hdr_sz = std::filesystem::file_size(fg.p, ec);
+        const uint64_t sparse_sz = hdr_sz + b_lazy + b_embd + 8192;
+        std::filesystem::resize_file(fg.p, sparse_sz, ec);
+
+        const auto desc = sandwich::dispatch::ModelCapabilityDescriptor::from_gguf(fg.p.string());
+        chk(desc.total_lazy_table_bytes == b_lazy, "lazy probe: total_lazy_table_bytes mismatch");
+        chk(desc.total_global_weight_bytes == b_embd, "lazy probe: lazy table leaked into total_global_weight_bytes");
+        chk(desc.gpu_eligible_model_bytes() == sparse_sz - b_lazy, "lazy probe: gpu_eligible_model_bytes mismatch");
+        chk(desc.quant.lazy_lookup_tables == "Q8_0", "lazy probe: quant.lazy_lookup_tables != Q8_0");
+        LOG("PROBE_LAZY_EXCL: PASS total_lazy=%" PRIu64 " global=%" PRIu64 " gpu_elig=%" PRIu64 " quant_lazy=%s\n",
+            desc.total_lazy_table_bytes, desc.total_global_weight_bytes,
+            desc.gpu_eligible_model_bytes(), desc.quant.lazy_lookup_tables.c_str());
+    }
+
+    // Standalone Probe B (Bridge (b): header-only /tmp GGUF -> ModelCapabilityDescriptor::from_gguf)
+    // Locks known fallback-honesty gap: unknown blk.0.mystery_proj.weight, ffn_norm, and indexer fold into
+    // attn_weight_bytes (model_descriptor.cpp:402-406,485-490), and absent roles default to "UNKNOWN" not "UNCLASSIFIED".
+    {
+        file_guard fg{ mk_tmp("fallback") };
+        gguf_context_ptr g(gguf_init_empty());
+        gguf_set_val_str(g.get(), "general.architecture", "llama");
+        gguf_set_val_u32(g.get(), "llama.block_count", 1);
+        gguf_set_val_u32(g.get(), "llama.embedding_length", 64);
+        gguf_set_val_u32(g.get(), "llama.attention.head_count", 2);
+        gguf_set_val_u32(g.get(), "llama.attention.head_count_kv", 2);
+
+        struct ggml_init_params gp = { 1024 * 1024, nullptr, true };
+        ggml_context_ptr gctx(ggml_init(gp));
+        auto add_t = [&](const char * name, ggml_type t, int64_t ne0, int64_t ne1) -> uint64_t {
+            ggml_tensor * ten = ggml_new_tensor_2d(gctx.get(), t, ne0, ne1);
+            ggml_set_name(ten, name);
+            gguf_add_tensor(g.get(), ten);
+            return ggml_nbytes(ten);
+        };
+        const uint64_t b_attn = add_t("blk.0.attn_q.weight",       GGML_TYPE_F16, 64, 64);
+        const uint64_t b_myst = add_t("blk.0.mystery_proj.weight", GGML_TYPE_Q4_0, 64, 64);
+        const uint64_t b_norm = add_t("blk.0.ffn_norm.weight",     GGML_TYPE_F32, 64, 1);
+        (void) add_t("blk.0.ffn_gate.weight",   GGML_TYPE_F32, 64, 64);
+        (void) add_t("blk.0.ssm_in.weight",     GGML_TYPE_F32, 64, 64);
+        const uint64_t b_idx  = add_t("blk.0.indexer.wk.weight",   GGML_TYPE_Q8_0, 64, 64);
+
+        gguf_write_to_file(g.get(), fg.p.c_str(), /*only_meta=*/true);
+        const auto desc = sandwich::dispatch::ModelCapabilityDescriptor::from_gguf(fg.p.string());
+        const uint64_t attn_bytes = desc.layers.empty() ? 0 : desc.layers[0].attn_weight_bytes;
+        // Expected-gap assertions (flip loudly if model_descriptor.cpp adds UNCLASSIFIED tracking)
+        chk(attn_bytes == b_attn + b_myst + b_norm + b_idx,
+            "fallback probe: expected silent fold changed — re-audit model_descriptor.cpp:402-406,485-490");
+        chk(desc.quant.routed_experts == "UNKNOWN",
+            "fallback probe: absent role default changed from UNKNOWN — re-audit model_descriptor.hpp:72-78");
+        LOG("PROBE_FALLBACK: EXPECTED-GAP (DORMANT-BUG) attn_only=%" PRIu64 " mystery=%" PRIu64 " ffn_norm=%" PRIu64
+            " indexer=%" PRIu64 " folded_attn_bytes=%" PRIu64 " absent_default=%s\n",
+            b_attn, b_myst, b_norm, b_idx, attn_bytes, desc.quant.routed_experts.c_str());
+    }
+}
+
+} // namespace quant_surface_audit
+
+static int test_quant_surface(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity) {
+    const int old_log_thold = common_log_get_verbosity_thold();
+    common_log_set_verbosity_thold(verbosity);
+    struct log_thold_guard {
+        int old_thold;
+        ~log_thold_guard() { common_log_set_verbosity_thold(old_thold); }
+    } _thold_guard{old_log_thold};
+
+    struct user_data_t {
+        struct { ggml_log_callback callback; void * user_data; } log_old;
+        int verbosity;
+        user_data_t(int v) : verbosity(v) { llama_log_get(&log_old.callback, &log_old.user_data); }
+    };
+    user_data_t ud(verbosity);
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const auto * u = static_cast<const user_data_t *>(user_data);
+        if (common_log_get_verbosity(level) <= u->verbosity) {
+            u->log_old.callback(level, text, u->log_old.user_data);
+        }
+    }, &ud);
+
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (!cpu_dev) {
+        LOG_ERR("%s: CPU backend device not found\n", __func__);
+        llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+        return 1;
+    }
+
+    using namespace quant_surface_audit;
+    size_t n_assertions = 0;
+    size_t n_unexpected_fails = 0;
+    size_t n_stale_gaps = 0;
+    run_tmp_gguf_probes(n_assertions, n_unexpected_fails);
+
+    std::vector<graph_inv_audit::target_cfg> targets;
+    for (const llm_arch & arch : llama_arch_all()) {
+        if (arch == LLM_ARCH_UNKNOWN || !arch_matches(arch_filter, arch) || !arch_supported(arch)) {
+            continue;
+        }
+        if (arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+            continue;
+        }
+        for (bool moe : {false, true}) {
+            if (moe && !moe_implemented(arch)) continue;
+            if (!moe && moe_mandatory(arch)) continue;
+            targets.push_back({ arch, moe, moe ? "MoE" : "Dense", 0, 0 });
+        }
+    }
+    if (arch_matches(arch_filter, LLM_ARCH_QWEN4EXP)) {
+        targets.push_back({ LLM_ARCH_QWEN4EXP, true, "MoE_idx64_64", 64, 64 });
+        targets.push_back({ LLM_ARCH_QWEN4EXP, true, "MoE_idx4_128", 4, 128 });
+    }
+
+    // Expected gaps (logged, NOT fixed — ZERO src/ edits)
+    const std::set<std::string> expected_aborts = {
+        "deepseek4:MoE:TURBO4",   // DORMANT-BUG: deepseek4.cpp:1207 ggml_reshape_3d vs 128-padded TURBO4 out
+        "deepseek41:MoE:TURBO4",  // DORMANT-BUG: deepseek41.cpp:751 ggml_reshape_3d vs 128-padded TURBO4 out
+    };
+    const std::set<std::string> expected_no_ctx = {
+        "grok:MoE:TURBO4",        // Unsupported: flash_attn disabled (llama-context.cpp:5001,5031)
+    };
+    const std::set<std::string> expected_signals = {
+        "t5:Dense:TURBO4",        // DORMANT-BUG: SIGSEGV non-FA cont(transpose(TURBO4 V)) blck_size=32 into ne0=4
+    };
+    const std::set<std::string> expected_decl_vs_emit = {
+        "dream:Dense:TURBO4",     // BENIGN: dream.cpp:68 build_attn_inp_no_cache() bypasses KV cache
+        "llada:Dense:TURBO4",     // BENIGN: llada.cpp:90 build_attn_inp_no_cache() bypasses KV cache
+        "llada-moe:MoE:TURBO4",   // BENIGN: llada-moe.cpp:68 build_attn_inp_no_cache() bypasses KV cache
+        "rnd1:MoE:TURBO4",        // BENIGN: rnd1.cpp:80 build_attn_inp_no_cache() bypasses KV cache
+    };
+    // 26 arch configs with blk.i.* tensors falling through model_descriptor.cpp:485-490 into attn_weight_bytes
+    const std::set<std::string> expected_unclassified_configs = {
+        "bitnet:Dense", "cogvlm:Dense", "dbrx:MoE", "deepseek41:MoE", "deepseek4:MoE",
+        "gemma3n:Dense", "gemma4:Dense", "glm5-next:MoE", "grok:MoE", "grovemoe:MoE",
+        "hy_v4:MoE", "k2-horizon:MoE", "kimi-k31:MoE", "kimi-k3:MoE", "limite:Dense",
+        "maion-coder:MoE", "metis16:MoE", "mistral-large4:MoE", "mpt:Dense", "muse-spark:MoE",
+        "qwen4exp:MoE", "qwen4exp:MoE_idx4_128", "qwen4exp:MoE_idx64_64",
+        "ricursive:Dense", "talkie:Dense", "xing4_0:MoE",
+    };
+
+    std::set<std::string> seen_targets, seen_aborts, seen_no_ctx, seen_signals, seen_dve, seen_uncl;
+    std::set<std::string> lazy_configs, idx_configs, recr_configs;
+    std::array<size_t, 9> role_arch_cnt = {}; // counted once per target config (F16 pass)
+
+    size_t n_cols = 0, n_pass = 0, n_fail_exp = 0, n_fail_unexp = 0;
+    size_t n_na = 0, n_nc_gpu = 0, n_nc_wt = 0, n_abt = 0;
+    std::array<size_t, NUM_QINVS> ip={}, ifa={}, ina={}, incg={}, incw={}, iab={};
+
+    for (const auto & tgt : targets) {
+        const char * aname = llama_arch_name(tgt.arch);
+        const std::string tkey = std::string(aname) + ":" + tgt.label;
+        seen_targets.insert(tkey);
+
+        for (bool is_turbo : {false, true}) {
+            n_cols++;
+            const char * kv = is_turbo ? "TURBO4" : "F16";
+            const std::string ckey = tkey + ":" + kv;
+
+            if (expected_aborts.count(ckey)) {
+                n_assertions++;
+                seen_aborts.insert(ckey);
+                n_abt++; iab[2]++;
+                for (size_t i = 0; i < NUM_QINVS; ++i) if (i != 2) { n_na++; ina[i]++; }
+                continue;
+            }
+            const q_child_packet p = run_quant_child(tgt, is_turbo, cpu_dev, seed, stdev);
+            if (p.rc == 3) {
+                n_assertions++;
+                if (expected_signals.count(ckey)) {
+                    seen_signals.insert(ckey);
+                    n_fail_exp++; ifa[2]++;
+                } else {
+                    n_unexpected_fails++; n_fail_unexp++; ifa[2]++;
+                    LOG_ERR("UNEXPECTED SIGNAL [%s]: %s\n", ckey.c_str(), p.ctx_err);
+                }
+                for (size_t i = 0; i < NUM_QINVS; ++i) if (i != 2) { n_na++; ina[i]++; }
+                continue;
+            }
+            if (p.rc == 1) {
+                n_assertions++;
+                if (expected_no_ctx.count(ckey)) {
+                    seen_no_ctx.insert(ckey);
+                    n_na += NUM_QINVS; for (size_t i = 0; i < NUM_QINVS; ++i) ina[i]++;
+                } else {
+                    n_unexpected_fails++; n_fail_unexp++; ifa[0]++;
+                    LOG_ERR("UNEXPECTED NO-CTX [%s]: %s\n", ckey.c_str(), p.ctx_err);
+                }
+                continue;
+            }
+            if (p.rc == 2) {
+                n_assertions++; n_unexpected_fails++; n_fail_unexp++; ifa[0]++;
+                for (size_t i = 1; i < NUM_QINVS; ++i) { n_na++; ina[i]++; }
+                LOG_ERR("UNEXPECTED PROC-FAIL [%s]: %s\n", ckey.c_str(), p.ctx_err);
+                continue;
+            }
+
+            if (!is_turbo) {
+                for (size_t b = 0; b < 9; ++b) {
+                    if (p.n_roles_mask & (1u << b)) role_arch_cnt[b]++;
+                }
+                if (p.n_roles_mask & (1u << 5)) lazy_configs.insert(tkey);
+                if (p.n_roles_mask & (1u << 6)) idx_configs.insert(tkey);
+                if (p.n_roles_mask & (1u << 7)) recr_configs.insert(tkey);
+            }
+            if (p.n_unclassified_blk > 0) seen_uncl.insert(tkey);
+
+            for (size_t i = 0; i < NUM_QINVS; ++i) {
+                const auto st = static_cast<q_status>(p.status[i]);
+                if (st == q_status::NA)     { n_na++;     ina[i]++;  continue; }
+                if (st == q_status::NC_GPU) { n_nc_gpu++; incg[i]++; continue; }
+                if (st == q_status::NC_WT)  { n_nc_wt++;  incw[i]++; continue; }
+                n_assertions++;
+                if (st == q_status::PASS) {
+                    n_pass++; ip[i]++;
+                } else {
+                    bool expected = false;
+                    if (i == 1 && expected_decl_vs_emit.count(ckey)) { expected = true; seen_dve.insert(ckey); }
+                    if (i == 4 && expected_unclassified_configs.count(tkey)) { expected = true; }
+                    if (expected) {
+                        n_fail_exp++; ifa[i]++;
+                    } else {
+                        n_unexpected_fails++; n_fail_unexp++; ifa[i]++;
+                        LOG_ERR("UNEXPECTED FAIL [%s] %s: %s\n", ckey.c_str(), QINV_NAMES[i], p.detail[i]);
+                    }
+                }
+            }
+        }
+    }
+
+    if (arch_filter.empty()) {
+        auto fnv1a_sorted = [](std::set<std::string> items) -> uint64_t {
+            uint64_t h = 14695981039346656037ULL;
+            for (const auto & s : items) {
+                for (unsigned char c : s) { h ^= c; h *= 1099511628211ULL; }
+                h ^= static_cast<unsigned char>('\n'); h *= 1099511628211ULL;
+            }
+            return h;
+        };
+        auto chk_lock = [&](bool ok, const std::string & msg) {
+            n_assertions++;
+            if (!ok) { n_unexpected_fails++; LOG_ERR("LOCK FAIL: %s\n", msg.c_str()); }
+        };
+        auto chk_gap = [&](bool ok, const std::string & msg) {
+            n_assertions++;
+            if (!ok) { n_stale_gaps++; LOG_ERR("STALE GAP: %s\n", msg.c_str()); }
+        };
+        static constexpr size_t   EXPECTED_TARGET_COUNT = 153;
+        static constexpr uint64_t EXPECTED_TARGET_FNV   = 0xb0b3ace6f5993ad2ULL;
+        chk_lock(seen_targets.size() == EXPECTED_TARGET_COUNT && fnv1a_sorted(seen_targets) == EXPECTED_TARGET_FNV,
+                "target surface changed (expected 153 configs, hash 0xb0b3ace6f5993ad2)");
+        chk_gap(seen_aborts == expected_aborts, "expected_aborts drift");
+        chk_gap(seen_no_ctx == expected_no_ctx, "expected_no_ctx drift");
+        chk_gap(seen_signals == expected_signals, "expected_signals drift");
+        chk_gap(seen_dve == expected_decl_vs_emit, "expected_decl_vs_emit drift");
+        chk_gap(seen_uncl == expected_unclassified_configs, "expected_unclassified_configs drift");
+    }
+
+    LOG("Quant Surface Audit (Axis 3 CPU slice — descriptor half; GPU op half deferred): %zu invs x %zu cols = %zu cells (targets=%zu)\n",
+            NUM_QINVS, n_cols, NUM_QINVS * n_cols, targets.size());
+    LOG("Totals: PASS=%zu, FAIL(expected)=%zu, FAIL(unexpected)=%zu, ABORT=%zu, NA=%zu, NC_GPU=%zu, NC_WT=%zu, stale_gaps=%zu\n",
+            n_pass, n_fail_exp, n_fail_unexp, n_abt, n_na, n_nc_gpu, n_nc_wt, n_stale_gaps);
+    for (size_t i = 0; i < NUM_QINVS; ++i) {
+        LOG("  %-15s: PASS=%3zu  FAIL=%3zu  ABORT=%zu  NA=%3zu  NC_GPU=%3zu  NC_WT=%3zu\n",
+                QINV_NAMES[i], ip[i], ifa[i], iab[i], ina[i], incg[i], incw[i]);
+    }
+    LOG("Role Occupancy (of %zu configs): attn=%zu, ffn_exp=%zu, ffn_dense=%zu, norms=%zu, embd=%zu, lazy=%zu, indexer=%zu, recurrent=%zu, output=%zu\n",
+            targets.size(), role_arch_cnt[0], role_arch_cnt[1], role_arch_cnt[2], role_arch_cnt[3],
+            role_arch_cnt[4], role_arch_cnt[5], role_arch_cnt[6], role_arch_cnt[7], role_arch_cnt[8]);
+    auto join_set = [](const std::set<std::string> & s) {
+        std::string out;
+        for (const auto & x : s) { if (!out.empty()) out += ", "; out += x; }
+        return out;
+    };
+    LOG("  lazy configs    (%zu): %s\n", lazy_configs.size(), join_set(lazy_configs).c_str());
+    LOG("  indexer configs (%zu): %s\n", idx_configs.size(),  join_set(idx_configs).c_str());
+    LOG("  recurrent cnt   (%zu)\n", recr_configs.size());
+    LOG("Assertions=%zu, unexpected_fails=%zu, stale_gaps=%zu\n",
+            n_assertions, n_unexpected_fails, n_stale_gaps);
+
+    llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+    return (n_unexpected_fails == 0 && n_stale_gaps == 0) ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -5020,7 +5861,7 @@ int main(int argc, char ** argv) {
 
     bool req_graph_invariants = false;
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--graph-invariants") == 0) {
+        if (strcmp(argv[i], "--graph-invariants") == 0 || strcmp(argv[i], "--quant-surface") == 0) {
             req_graph_invariants = true;
             break;
         }
@@ -5050,6 +5891,7 @@ int main(int argc, char ** argv) {
     bool memory_delegation = false;
     bool graph_invariants = false;
     bool template_surface = false;
+    bool quant_surface = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -5127,6 +5969,8 @@ int main(int argc, char ** argv) {
             graph_invariants = true;
         } else if (strcmp(argv[i], "--template-surface") == 0) {
             template_surface = true;
+        } else if (strcmp(argv[i], "--quant-surface") == 0) {
+            quant_surface = true;
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -5159,6 +6003,9 @@ int main(int argc, char ** argv) {
         }
         if (template_surface) {
             return test_template_surface(arch_filter, verbosity);
+        }
+        if (quant_surface) {
+            return test_quant_surface(arch_filter, seed, stdev, verbosity);
         }
         return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
     } catch (const std::exception & err) {
