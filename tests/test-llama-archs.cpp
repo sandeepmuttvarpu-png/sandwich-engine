@@ -2596,13 +2596,11 @@ static int test_memory_delegation(const std::string & arch_filter, const size_t 
         { "llama_memory_hybrid_idx_context", "get_turbo_innerq_scale_inv", "OVERRIDDEN-PARTIAL", "ctx_attn",               "ctx_recr, ctx_idx",      "BENIGN",      "mem_idx forces GGML_TYPE_F16 under TURBO* and reads via get_rows" },
         { "llama_kv_cache_iswa",             "seq_pos_min",                "OVERRIDDEN-PARTIAL", "kv_swa",                 "kv_base",                "BENIGN",      "by design checks kv_swa (tighter/equal boundary when base is superset)" },
         { "llama_kv_cache_iswa",             "seq_pos_max",                "OVERRIDDEN-PARTIAL", "kv_swa",                 "kv_base",                "BENIGN",      "paired init_batch advances kv_base and kv_swa identically" },
-        { "llama_kv_cache_iswa_context",     "get_turbo_innerq_scale_inv", "OVERRIDDEN-PARTIAL", "ctx_base (short-circuit)","ctx_swa (if base scale null)", "DORMANT-BUG", "returns ctx_base->get_turbo_innerq_scale_inv() without fallback to ctx_swa when base has 0 layers (all-SWA)" },
         { "llama_kv_cache_dsa",              "seq_pos_min",                "OVERRIDDEN-PARTIAL", "kv_mla",                 "kv_lid",                 "BENIGN",      "paired init_batch/seq_* keep kv_mla and kv_lid positions identical" },
         { "llama_kv_cache_dsa",              "seq_pos_max",                "OVERRIDDEN-PARTIAL", "kv_mla",                 "kv_lid",                 "BENIGN",      "paired init_batch/seq_* keep kv_mla and kv_lid positions identical" },
         { "llama_kv_cache_dsa_context",      "get_turbo_innerq_scale_inv", "OVERRIDDEN-PARTIAL", "ctx_mla",                "ctx_lid",                "BENIGN",      "kv_lid is K-only indexer cache read by ggml_lightning_indexer" },
         { "llama_kv_cache_dsa_iswa",         "seq_pos_min",                "OVERRIDDEN-PARTIAL", "kv_swa",                 "kv_dsa",                 "BENIGN",      "by design checks kv_swa under paired DSA+SWA init_batch" },
         { "llama_kv_cache_dsa_iswa",         "seq_pos_max",                "OVERRIDDEN-PARTIAL", "kv_swa",                 "kv_dsa",                 "BENIGN",      "paired init_batch advances kv_dsa and kv_swa identically" },
-        { "llama_kv_cache_dsa_iswa_context", "get_turbo_innerq_scale_inv", "OVERRIDDEN-PARTIAL", "ctx_dsa (short-circuit)", "ctx_swa (if dsa scale null)",  "DORMANT-BUG", "returns ctx_dsa->get_turbo_innerq_scale_inv() without fallback to ctx_swa when ctx_dsa has no scale" },
         { "llama_kv_cache_msa",              "seq_pos_min",                "OVERRIDDEN-PARTIAL", "kv_base",                "kv_idx",                 "BENIGN",      "paired init_batch/seq_* keep kv_base and kv_idx in sync" },
         { "llama_kv_cache_msa",              "seq_pos_max",                "OVERRIDDEN-PARTIAL", "kv_base",                "kv_idx",                 "BENIGN",      "paired init_batch/seq_* keep kv_base and kv_idx in sync" },
         { "llama_kv_cache_msa_context",      "get_turbo_innerq_scale_inv", "OVERRIDDEN-PARTIAL", "ctx_base",               "ctx_idx",                "BENIGN",      "kv_idx forces GGML_TYPE_F16 under TURBO* and reads via get_rows" },
@@ -2613,7 +2611,6 @@ static int test_memory_delegation(const std::string & arch_filter, const size_t 
         { "llama_kv_cache_dsv4_context",     "next",                       "OVERRIDDEN-PARTIAL", "ctx_raw, ctx_csa/hca/lid", "ctx_csa_mem, ctx_hca_mem, ctx_lid_mem", "DORMANT-BUG", "ignores ctx_*_mem and would null-deref ctx_csa if next() called on init_update context" },
         { "llama_kv_cache_dsv4_context",     "get_turbo_innerq_scale_inv", "OVERRIDDEN-PARTIAL", "ctx_raw",                "ctx_csa_mem, ctx_hca_mem, ctx_lid_mem", "DORMANT-BUG", "only queries ctx_raw; dsv4 is also documented broken under TURBO* KV" },
         { "llama_kv_cache_dsv4_raw_context", "next",                       "OVERRIDDEN-PARTIAL", "ctx_base_mem",           "ctx_swa_mem",            "BENIGN",      "ctx_swa_mem only non-null on init_update where ubatches.empty() returns early" },
-        { "llama_kv_cache_dsv4_raw_context", "get_turbo_innerq_scale_inv", "OVERRIDDEN-PARTIAL", "ctx_base_mem (short-circuit)", "ctx_swa_mem (and nullptr in init_full)", "DORMANT-BUG", "init_full leaves both ctx_*_mem null -> always nullptr; batch short-circuits ctx_base_mem" },
     };
 
     auto find_expected_suspect = [&](const std::string & cname, const std::string & mname) -> const known_suspect * {
@@ -2787,12 +2784,12 @@ static int test_memory_delegation(const std::string & arch_filter, const size_t 
     }
 
     check(observed_absent_sentinel == 0, "ABSENT+SENTINEL suspect count == 0");
-    check(observed_partial == expected_suspects.size(), "OVERRIDDEN-PARTIAL suspect count == 29");
-    check(matched_suspect_keys.size() == expected_suspects.size(), "all 29 expected suspects verified in source");
+    check(observed_partial == expected_suspects.size(), "OVERRIDDEN-PARTIAL suspect count == 26");
+    check(matched_suspect_keys.size() == expected_suspects.size(), "all 26 expected suspects verified in source");
 
     LOG("Source Scan: 20 interface virtuals (19 PURE-VIRTUAL / 1 SENTINEL / 0 MEANINGFUL), "
         "8 composite memories + 9 composite contexts (165 active matrix cells), "
-        "0 ABSENT+SENTINEL, %zu OVERRIDDEN-PARTIAL (0 LIVE / 8 DORMANT-BUG / 21 BENIGN / 0 UNKNOWN)\n",
+        "0 ABSENT+SENTINEL, %zu OVERRIDDEN-PARTIAL (0 LIVE / 5 DORMANT-BUG / 21 BENIGN / 0 UNKNOWN)\n",
         observed_partial);
 
     // 4. Behavioral verification (CPU-only, zero src/ edits)

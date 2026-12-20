@@ -2031,7 +2031,9 @@ const llama_ubatch & llama_kv_cache_dsv4_raw_context::get_ubatch() const {
 
 ggml_tensor * llama_kv_cache_dsv4_raw_context::get_turbo_innerq_scale_inv() const {
     if (ctx_base_mem) {
-        return ctx_base_mem->get_turbo_innerq_scale_inv();
+        if (ggml_tensor * scale = ctx_base_mem->get_turbo_innerq_scale_inv()) {
+            return scale;
+        }
     }
     return ctx_swa_mem ? ctx_swa_mem->get_turbo_innerq_scale_inv() : nullptr;
 }
