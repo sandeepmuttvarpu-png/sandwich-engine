@@ -1178,12 +1178,21 @@ static void test_low_host_memory_budget() {
     SANDWICH_TEST_CHECK(low_plan.moe_3tier);
     SANDWICH_TEST_CHECK(low_plan.moe_warm_ram_mb == (int32_t)(6000 - sandwich::dispatch::HOST_RAM_RESERVE_MB));
 
-    // 3. Ample available host RAM (20,000 MiB) -> keeps 14,336 MiB warm pool
+    // 3. Ample available host RAM (20,000 MiB) -> keeps configured guard (14,336 on >=22 GiB host, 12,288 otherwise)
+    int32_t expected_high_pool = 12288;
+#if defined(_SC_PHYS_PAGES) && defined(_SC_PAGE_SIZE)
+    {
+        const int64_t total_host_ram_mb = ((int64_t) sysconf(_SC_PHYS_PAGES) * (int64_t) sysconf(_SC_PAGE_SIZE)) / (1024 * 1024);
+        if (total_host_ram_mb >= 22000) {
+            expected_high_pool = 14336;
+        }
+    }
+#endif
     sandwich::dispatch::DispatchRequest high_req = low_req;
     high_req.override_avail_ram_mb = 20000;
     sandwich::dispatch::TieringPlan high_plan = sandwich::dispatch::plan_auto_dispatch(high_req);
     SANDWICH_TEST_CHECK(high_plan.valid);
-    SANDWICH_TEST_CHECK(high_plan.moe_warm_ram_mb == 14336);
+    SANDWICH_TEST_CHECK(high_plan.moe_warm_ram_mb == expected_high_pool);
 
     fs::remove_all(tmp_dir);
     printf("  Low-RAM pool: %d MiB, Ample-RAM pool: %d MiB\n",
