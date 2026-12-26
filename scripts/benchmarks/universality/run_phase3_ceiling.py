@@ -188,12 +188,14 @@ def main():
         print(f"\n=== Model {idx+1}/{len(MODELS)}: {spec['id']} ===", flush=True)
         # Print resolved plan if --sandwich-auto
         plan_line = None
-        if "--sandwich-auto" in spec["args"]:
+        args: list[str] = spec["args"]  # type: ignore[assignment]
+        reps: int = int(spec["reps"])  # type: ignore[arg-type]
+        if "--sandwich-auto" in args:
             env_p = os.environ.copy()
             env_p["SANDWICH_DISPATCH_PRINT"] = "1"
             env_p["SANDWICH_AUTOTUNE_DISABLE"] = "1"
             pr = subprocess.run(
-                [str(LLAMA_CLI), "-m", spec["model"], *spec["args"]],
+                [str(LLAMA_CLI), "-m", str(spec["model"]), *args],
                 capture_output=True, text=True, env=env_p, timeout=30,
             )
             m = re.search(r"SANDWICH_DISPATCH_PRINT argv:\s+([^\n]+)", pr.stdout + "\n" + pr.stderr)
@@ -202,11 +204,11 @@ def main():
                 print(f"Plan: {plan_line}", flush=True)
 
         runs = []
-        for r in range(1, spec["reps"] + 1):
+        for r in range(1, reps + 1):
             res = run_one(spec, r)
             runs.append(res)
             print(f"  Rep {r}: pp={res['prompt_tps']} t/s, tg={res['gen_tps']} t/s, VRAM={res['peak_vram_mib']} MiB, VmHWM={res['peak_vmhwm_mib']} MiB", flush=True)
-            if r < spec["reps"]:
+            if r < reps:
                 time.sleep(4)
 
         pp_m, pp_s = mean_sd([x["prompt_tps"] for x in runs])

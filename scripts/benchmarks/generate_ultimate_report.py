@@ -198,7 +198,7 @@ For long contexts (32K to 64K tokens), uncompressed FP16 KV cache rapidly overwh
         lines.append(f"### 2.{idx+1} Model: {m['name']}")
         lines.append(f"- **Architecture Topology:** {m['arch']}")
         lines.append(f"- **Parameter Profile:** {m.get('params', 'N/A')}")
-        lines.append(f"- **GGUF Binary:** `{os.path.basename(m['path'])}`")
+        lines.append(f"- **GGUF Binary:** `{os.path.basename(str(m['path']))}`")
         lines.append(f"- **Sandwich Dispatch Strategy:** `{m['dispatch']}`")
         lines.append(f"- **Architectural Role & Attention Config:** {m['tech_notes']} ($d_{{head}}={m.get('d_head', 128)}, n_{{kv\\_heads}}={m.get('n_kv_heads', 8)}$)\n")
 

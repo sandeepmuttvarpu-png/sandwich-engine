@@ -306,7 +306,7 @@ def main():
         time.sleep(2)
 
         # For major MoE models, also evaluate Hot-Only Speculative Draft mode
-        if item["type"] == "MoE" and item["name"].startswith(("Qwen3.6-35B", "GLM-4.7-Flash", "Nemotron-3-Nano-30B")):
+        if item["type"] == "MoE" and str(item["name"]).startswith(("Qwen3.6-35B", "GLM-4.7-Flash", "Nemotron-3-Nano-30B")):
             res_hot = run_single(item, extra_flags=["--moe-hot-only"], label_suffix=" [Hot-Only VRAM Draft]")
             if res_hot:
                 results.append(res_hot)

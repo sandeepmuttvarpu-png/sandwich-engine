@@ -201,20 +201,23 @@ def run_test(model_spec, ctx, kv_type, prompt_key):
     vram_tracker.start()
 
     t0 = time.time()
+    stdout: str = ""
     try:
         proc = subprocess.Popen(
-            cmd,
+            [str(x) for x in cmd],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             errors="replace"
         )
-        stdout, _ = proc.communicate(timeout=model_spec.get("timeout", 180))
+        stdout_out, _ = proc.communicate(timeout=model_spec.get("timeout", 180))
+        stdout = stdout_out or ""
         retcode = proc.returncode
     except subprocess.TimeoutExpired:
         proc.kill()
-        stdout, _ = proc.communicate()
+        stdout_out, _ = proc.communicate()
+        stdout = stdout_out or ""
         retcode = -9
     except Exception as e:
         stdout = str(e)
@@ -258,7 +261,7 @@ def run_test(model_spec, ctx, kv_type, prompt_key):
         status = "FAIL"
         note = f"Exit code {retcode}"
 
-    ttft = (nom_tokens / prompt_speed) if prompt_speed > 0 else 0.0
+    ttft = (float(int(nom_tokens)) / prompt_speed) if prompt_speed > 0 else 0.0  # type: ignore[arg-type]
 
     return {
         "status": status,
@@ -297,8 +300,10 @@ def format_report(results):
             continue
 
         lines.append(f"## 2.{MODELS.index(m)+1} Model: {m['name']} ({m['arch']})")
-        lines.append(f"**GGUF File:** `{os.path.basename(m['path'])}`  ")
-        lines.append(f"**Optimal Sandwich Dispatch:** `{' '.join(m['extra_args'])}`\n")
+        lines.append(f"**GGUF File:** `{os.path.basename(str(m['path']))}`  ")
+        extra_args = m["extra_args"]
+        extra_args_str = " ".join(str(a) for a in extra_args) if isinstance(extra_args, list) else str(extra_args)
+        lines.append(f"**Optimal Sandwich Dispatch:** `{extra_args_str}`\n")
 
         lines.append("| Ctx | TurboQuant | Prompt Size | Prompt Speed (t/s) | Gen Speed (t/s) | TTFT (s) | Peak VRAM | Status |")
         lines.append("|---|---|---|---|---|---|---|---|")
@@ -307,7 +312,7 @@ def format_report(results):
             ctx_label = f"{ctx // 1024}k"
             for q in KV_TYPES:
                 for p_key in ["small", "medium", "large"]:
-                    p_label = PROMPTS[p_key]["label"].split()[0]
+                    p_label = str(PROMPTS[p_key]["label"]).split()[0]
                     key = f"{ctx}_{q}_{p_key}"
                     data = m_res.get(key)
                     if not data:
@@ -360,7 +365,7 @@ def main():
         print(f"\n=======================================================", flush=True)
         print(f"▶ MODEL: {m['name']} [{m['arch']}]", flush=True)
 
-        if not os.path.exists(m["path"]):
+        if not os.path.exists(str(m["path"])):
             print(f"  [SKIP] Model not found: {m['path']}", flush=True)
             continue
 

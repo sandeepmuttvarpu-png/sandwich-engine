@@ -29,6 +29,7 @@ def test_model_acceptance(model_path, model_name, drafter_name):
     t_start = time.time()
 
     # Wait for server ready
+    assert proc.stdout is not None
     while time.time() - t_start < 120:
         line = proc.stdout.readline()
         if line:
@@ -77,6 +78,7 @@ def test_model_acceptance(model_path, model_name, drafter_name):
     proc.send_signal(signal.SIGINT)
 
     # Read remaining logs
+    assert proc.stdout is not None
     while True:
         line = proc.stdout.readline()
         if not line and proc.poll() is not None:

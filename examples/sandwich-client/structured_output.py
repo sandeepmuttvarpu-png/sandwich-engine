@@ -55,7 +55,9 @@ def main():
             temperature=0.2,
         )
 
-        result: HardwareOptimizationResult = response.choices[0].message.parsed
+        result: HardwareOptimizationResult | None = response.choices[0].message.parsed
+        if result is None:
+            raise ValueError("Server returned empty parsed structured output")
         print("\n✓ Structured Response Received Successfully:\n")
         print(json.dumps(result.model_dump(), indent=2))
 
