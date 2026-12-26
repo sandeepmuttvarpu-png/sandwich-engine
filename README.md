@@ -6,9 +6,11 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![CUDA: 12.0+ / 12.8 / 13.x](https://img.shields.io/badge/CUDA-12.0%2B%20%7C%2012.8-green.svg)](https://developer.nvidia.com/cuda-toolkit)
 [![C++ Standard: C++17](https://img.shields.io/badge/C%2B%2B-17-blue.svg)](CMakeLists.txt)
-[![CTest: 80/80 Passing](https://img.shields.io/badge/CTest-80%2F80%20(100%25)-brightgreen)](docs/audit/)
+[![CTest: 87/87 Passing](https://img.shields.io/badge/CTest-87%2F87%20(100%25)-brightgreen)](docs/audit/)
+[![Release: sandwich-v0.1.0](https://img.shields.io/badge/Release-sandwich--v0.1.0-blue)](https://github.com/sandeepmuttvarpu-png/sandwich-engine/releases)
 [![Parity: Bit-Identical Verified](https://img.shields.io/badge/Parity-Bit--Identical%20(SHA256)-success)](docs/audit/)
-[![Audit Score: 0.661 / 0.915](https://img.shields.io/badge/Audited%20Score-0.661%20%7C%20Ceiling%200.915-orange)](docs/techniques.md)
+[![Audit Score: 0.716 / 0.915](https://img.shields.io/badge/Audited%20Score-0.716%20%7C%20Ceiling%200.915-orange)](docs/techniques.md)
+[![Universality: 6.5/10 Instrumented](https://img.shields.io/badge/Universality-6.5%2F10%20Instrumented-teal)](docs/audit/CONFIDENCE_v4.9.md)
 [![Hardware Target: Consumer Asymmetric Silicon](https://img.shields.io/badge/Hardware-VRAM%20%2B%20DDR5%20%2B%20NVMe-purple)](#)
 
 ---
@@ -126,16 +128,45 @@ Sandwich Engine enforces a rigorous 4-tier truth scoring methodology across its 
 * **Authoritative Close-Out Score:** **53.00 / 74 (0.716)** (Phase 2 Batch 4 Promotion)
 * **Structural Single-Node Physical Ceiling:** **0.915** (67.70 / 74)
 * **Current Model Family Ceiling:** **0.866** (64.05 / 74)
-* **CTest Verification Suite:** **87 total** (`77` CPU subset + `10` GPU tests), including **5 CPU-only surface suites** (`~6,480+` assertions: `test-memory-delegation`, `test-graph-invariants`, `test-template-surface`, `test-quant-surface`, `test-rope-surface`).
-* **Universality Instrumentation Status:** **`5.5 of 10` CPU-instrumented** (Axes 1, 2, 4, 6, 7 instrumented; Axis 3 `PARTIAL` descriptor half only). Remaining `4.5 / 10` requires GPU/weights/upstream oracle (Axis 3 GPU op half via `test-backend-ops`, Axis 5 upstream oracle, Axes 8–10 multimodal/speculation/numerical).
+* **CTest Verification Suite:** **87/87 passing** (sequential & `-j4`), including **5 portable CPU-only universality surface suites** (`test-memory-delegation`, `test-graph-invariants`, `test-template-surface`, `test-quant-surface`, `test-rope-surface`). `--graph-invariants` executes every column under fork (**`KNOWN-ABORT=0`**, `PASS=2,163`, `FAIL(expected)=0`, `FAIL(unexpected)=0`, `unsupported_cols=3`: `grok`, `t5`, `deepseek41`).
+* **CI & Release:** Both GitHub Actions workflows are green (*Sandwich Quality & Invariant Checks*: `validate-dispatch` + `cpu-universality-tests`, and *Python Type-Check* via `ty`). Branch protection enforces both required status checks. Tagged **`sandwich-v0.1.0`** at `2553f9eb4` (avoiding upstream `v0.1.0`–`v0.9.0` collision); engine builds **CPU-only** without CUDA (`roofline_bench.cpp` guarded with `#ifdef GGML_USE_CUDA`, TUI backend reports honest no-GPU state).
+* **Universality Instrumentation Status:** **`6.5 of 10` instrumented** (Axes 1, 2, 4, 6, 7, 9 instrumented; Axis 3 `PARTIAL` descriptor half only). Remaining: Axis 3 GPU op half (`test-backend-ops`), Axis 5 external upstream tokenizer oracle (+ Strata comparison), Axes 8 & 10.
+* **Analytical Planner Reserves & Defaults:**
+  * `NATIVE_MTP_RESERVED_VRAM_MB = 320` for built-in `--native-mtp` / `--spec-type draft-mtp`.
+  * `DFLASH2_RESERVED_VRAM_MB = 512` for external DFlash2 drafters (accounts for ~493–513 MiB CUDA0 compute scratch even at `-ngld 0`).
+  * `HOST_RAM_MAX_LAZY_EXTRA_RESERVE_MB = 4096` (**4 GiB** Engram page-cache proxy + 2 GiB OS = **6,144 MiB** total reserve; override via `SANDWICH_LAZY_RESERVE_MB`). Lowering from 8 GiB to 4 GiB delivered **+68.7%** decode on `Qwen4-35B-A3B` by default.
+  * `SANDWICH_AUTO` honors explicit diagnostic knobs (`-nofanq`, `-ctk/-ctv`, `-fa off`, `-t`, `-ot`, `--moe-warm-ram-mb`) and prints warnings for any overridden flag.
 * **Current Measured Profiles (8 GB RTX 5050 Laptop GPU, 24 GB DDR5, NVMe):**
   * *Certified C4 (`Qwen3.6-35B-A3B` + `DFlash2 -ngld 99`, `GGML_CUDA_PDL=0`):* peak VRAM **`6,614 MiB`** (`<= 7,323 MiB` Conv(b)), Pure Token SHA256 **`481b2a7aea43731e77979bca6631cfac9d32bd42d023d63c91552b245931a6aa`** (`~426–455 t/s` prefill / `~30.0–31.3 t/s` decode).
+  * *`Qwen4-35B-A3B` (`qwen4exp` + Q8_0 Engram, default 4 GiB lazy reserve):* **`123.2 t/s` prefill / `44.20 t/s` decode** (`96.4%` expert coverage, `T3=0`; warm-interleaved re-run verified `+68.7%` vs 8 GiB reserve).
   * *`Qwen3.8-Flash-Next` (`qwen4exp`, analytic `ub 512`):* **`13.8 t/s` prefill / `2.8 t/s` decode** (`Conv(b) = 7,267.13 MiB <= 7,323 MiB`; CPU-compute-bound on host `IQ3_XXS` expert matmul).
-  * *`Qwen4-35B-A3B` (`qwen4exp` + Q8_0 Engram):* **`123.2 t/s` prefill / `44.20 t/s` decode** `(96.4% expert coverage, T3=0)` — **default behavior** since `d285fc22a` lowered `HOST_RAM_MAX_LAZY_EXTRA_RESERVE_MB` from `8 GiB` to **`4 GiB`** (`6,144 MiB` total reserve = 2 GiB OS + 4 GiB Engram proxy; override via `SANDWICH_LAZY_RESERVE_MB`). Prior `8 GiB` default yielded `~25 t/s` (~`60%` coverage).
-* **Known Gaps & Open Findings (Tracked, Not Overclaimed):**
-  * *Fixed:* `dynamic_yarn` no longer overrides an explicit `--rope-scaling none` (9 Tier-B `--rope-surface` cells promoted to strict `PASS`; `UNSPECIFIED` retains dynamic scaling).
+  * *32k Host-KV Quantization Ladder (`DeepSeek-Coder-V2-Lite-IQ3_XXS`, `-ngl 99 -nkvo`):* `K4/V4` 5/5 (2.28 t/s) → `K4/V2` 5/5 (+13.2%) → `K3/V3` 5/5 (+24.6%) → **`K3/V2` 5/5 (+33.9%, 67.7% bytes)** → `K2/V2` 0/5 (`K2` is the cliff; `V2` is free).
+* **Axis 9 — Speculation × Architecture (`prompts/prompt_1k.txt`, `--sandwich-auto`, `-ngld 0`, `-n 128`, `SANDWICH_LAZY_RESERVE_MB=4096`):**
+
+| Pair | Arch Class | `-nofanq` SHA Match | `tg` nospec → spec (`-nofanq` / `-fanq`) | `acc` / `mean_comm` | `draft` / `inject` / `verify` ms | `T3` | Primary Mechanism |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`qwen36_dflash2`** | MoE | Diverged >char 200 | `49.0 → 44.7` (`-8.8%`) / `49.1 → 43.7` (`-11.0%`) | `77.8%` / `4.63` | `760.1 / 338.0 / 1682.9` | `0 → 0` | CPU drafter overhead (missed break-even by `169 ms`) |
+| **`qwen4_dflash2`** | MoE + Engram | Diverged >char 200 | `28.4 → 18.6` (`-34.5%`) / `33.5 → 20.2` (`-39.7%`) | `83.3%` / `2.35` (`-fanq`: `89.6%` / `2.39`) | `1936.7 / 498.8 / 3797.3` | `~2,100` | BF16 CPU draft (`1.94 s`) + Engram pressure |
+| **`qwen4_native_mtp`** | MoE + Engram (native) | Diverged (synonym) | `33.1 → 25.2` (`-23.9%`) / `33.0 → 27.3` (`-17.3%`) | `46.8%` / `2.40` | `600.0 / 388.9 / 3962.1` | `2,109 → 3,155` | Expert-union I/O amplification (`T3 +49.6%`) |
+| **`flint_dflash2`** | MoE + SWA | Diverged (synonym) | `39.4 → 21.2` (`-46.2%`*) / `40.7 → 29.2` (`-28.3%`) | `85.9%` / `3.93` | `1459.4 / 397.5 / 2442.3` | `0 → 0` | CPU drafter overhead (`43%` of warm decode) |
+| **`qwen38_27b_dflash2`** | Dense GQA (`-ngl 23`) | **PASS (`4/4` identical)** | `5.0 → 3.0` (`-40.0%`) / `4.8 → 3.0` (`-37.5%`) | `97.8%` / `4.78` | `3279.2 / 770.9 / 37562.4` | N/A | Partial-offload dense verify (`1.63 s/cycle` vs `0.20 s/tok`) |
+| **`flash_next_mtp`** | Hybrid recurrent + QSA | Diverged (synonym) | `2.8 → 2.4` (`-14.3%`) / `3.2 → 2.4` (`-25.0%`) | `95.2%` / `1.95` | `7461.5 / 3478.2 / 41504.5` | `~32k` | Massive `T3` + CPU draft; **coherent rollback verified** |
+
+  *\*Cold first-arm `majflt=345k`. Losslessness is achievable (`qwen38_27b_dflash2` `4/4` bit-identical); `5/6` coherent single-word synonym divergences reflect batch-shape non-invariance under `-nofanq`.*
+* **Fixed This Cycle:**
+  * `minimax-m3` WHT bypass closed by extracting shared `apply_turbo_q_wht` / `apply_turbo_o_inv_wht` helpers (`FA_Turbo_WHT 146/1 → 148/0`).
+  * `deepseek4` padded `TURBO4` output reshape fixed (`10/10` invariants pass under fork).
+  * `t5` / `t5encoder` quantized-V (`kq_b`) crash replaced with clean `NO-CTX` rejection (`src/llama-context.cpp:5041-5046`).
+  * `deepseek41` `:528` restored to strict `==`; `TURBO2/3/4` cleanly rejected (`src/llama-context.cpp:5048-5056`) because `raw_k` (`128`) and `comp_all` (jointly rotated `[comp|ik]` at `256`) are mid-transform WHT tensors (full design note in `docs/audit/CONFIDENCE_v4.9.md ### 8.49`).
+  * `dynamic_yarn` no longer overrides explicit `--rope-scaling none` (`9` Tier-B `--rope-surface` cells promoted to strict `PASS`).
+  * `LLM_CHAT_TEMPLATE_DOTS1` registered; `add_generation_prompt=false` honored on `rwkv-world`/`Solar`; `baichuan` 7B/13B branch split verified.
+  * `roofline_bench.cpp` guarded for CPU-only builds; TUI backend no longer fabricates an `RTX 5050` when CUDA is absent; `test-arg-parser` made hermetic.
+  * `DFLASH2_RESERVED_VRAM_MB = 512` added alongside `NATIVE_MTP_RESERVED_VRAM_MB = 320`.
+* **Known Open Gaps & Deferred Work (Tracked, Not Overclaimed):**
+  * *Design task:* `deepseek41` + `TURBO*` support (cleanly rejected; requires separate/un-rotated `comp_ctx` storage + padded/rotated `comp_k`).
+  * *`DORMANT-BUG` clusters:* `5` representative archs missing `rope_long`/`rope_short` tensors under `longrope`; Axis 4 (`8` composite-memory partial delegations); Axis 6 remaining L1/L2 template gaps; Axis 3 CPU slice (`26` unclassified `blk.*` configs folded into `attn_weight_bytes`).
   * *Open GitHub Issues:* `#2`, `#4`, `#6`, `#7` (NMSE divergences & CUDA `src[5]` refactor).
-  * *Open `DORMANT-BUG` Clusters:* Axis 4 (`8` composite-memory partial delegations), Axis 2 (`deepseek4`/`deepseek41` padded `TURBO4` reshape `GGML_ASSERT`s, `minimax-m3.cpp:197-207` direct `ggml_flash_attn_ext` bypassing `build_attn_mha`, `t5 x TURBO4` `SIGSEGV`), Axis 6 (`LLM_CHAT_TEMPLATE_DOTS1` missing map, silent arch-to-ChatML fallback, `common/chat.cpp:1074-1076` omitting `add_generation_prompt=false`, `4` L1 + `2` L2 `GenPrompt`/`SysUser` gaps), Axis 3 CPU slice (`26` unclassified `blk.*` configs folded into `attn_weight_bytes`), Axis 7 (`5` representative archs missing `rope_long`/`rope_short` tensors under `longrope`, `baichuan` ALiBi declared `NORM`).
+  * *Highest-leverage next milestone:* external upstream `llama.cpp` baseline (Axis 5 tokenizer oracle + independent Strata comparison).
 
 For complete audit ledgers, reproduction scripts, and tier breakdowns, refer to [docs/techniques.md](docs/techniques.md) and [docs/audit/](docs/audit/).
 
@@ -224,7 +255,7 @@ sandwich run -m /path/to/target-model.gguf \
 | Flag | Description | Default |
 | :--- | :--- | :---: |
 | `--sandwich-auto` | Automatically orchestrates VRAM allocation, 70% RAM rule, drafter pairing, and thread affinity. | `false` |
-| `--vram-guard LIMIT` | Establishes an absolute VRAM allocation ceiling (e.g., `7100M`) to prevent OS compositor crashes. | `7100M` |
+| `--vram-guard LIMIT` | Establishes an absolute VRAM allocation ceiling (e.g., `7323M` Convention (b)) to prevent OS compositor crashes. | `7323M` |
 | `--sandwich-pcore-threads N` | Binds compute threads strictly to $N$ physical performance cores on hybrid CPUs. | All P-cores |
 | `--thp-align` | Enforces 2MB Transparent HugePages alignment with `madvise(MADV_HUGEPAGE)` to minimize TLB miss penalties. | Auto |
 
