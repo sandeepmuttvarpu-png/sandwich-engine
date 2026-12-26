@@ -490,3 +490,18 @@ if (TARGET gguf-model-data)
 endif()
 
 llama_build(benchmarks/bench_iq_dequant_gemm.cpp LINK ggml ggml-cpu llama-common)
+
+# Axis 9: persistent speculation x arch losslessness check under -nofanq.
+# CI-safe: exits 77 (SKIP) when SANDWICH_MODEL_ROOT or llama-cli is absent.
+# RUN_SERIAL TRUE avoids concurrent VRAM OOM on 8 GB GPUs under ctest -j4.
+add_test(NAME test-spec-lossless
+    COMMAND ${PYTHON_FP8_TEST_CMD} ${CMAKE_CURRENT_SOURCE_DIR}/test_spec_lossless.py
+            --cli $<TARGET_FILE:llama-cli>
+            --prompt ${PROJECT_SOURCE_DIR}/prompts/prompt_1k.txt
+)
+set_tests_properties(test-spec-lossless PROPERTIES
+    RUN_SERIAL TRUE
+    TIMEOUT 900
+    SKIP_RETURN_CODE 77
+    LABELS "model;behavior;backend"
+)
