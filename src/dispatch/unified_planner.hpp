@@ -93,6 +93,12 @@ constexpr int64_t ANALYTIC_UBATCH_SAFETY_MARGIN_MB = 64;
 // NextN graph/alignment headroom resident alongside target buffers (5 x 64-MiB quanta).
 constexpr int64_t NATIVE_MTP_RESERVED_VRAM_MB = 320;
 
+// Analytical GPU reserve for external DFlash2 drafters (-md *DFlash* --spec-type draft-dflash):
+// Even with -ngld 0, ctx_dft allocates ~493-513 MiB CUDA0 compute scratch
+// (measured: qwen36_dflash2 512.68 MiB, qwen4_dflash2 493.01 MiB; 8 x 64-MiB quanta).
+// Paired with ANALYTIC_UBATCH_SAFETY_MARGIN_MB (64 MiB), gives 576 MiB headroom in MoE auto-sizing.
+constexpr int64_t DFLASH2_RESERVED_VRAM_MB = 512;
+
 // Derive linear CUDA compute buffer model compute_mb(ub) = base + slope * ub from descriptor
 // dimensions, calibrated on Flash Next (H=2560, active_ffn=6400 -> base=450.09, slope=0.2453125).
 AnalyticComputeVramModel estimate_analytic_compute_vram(const ModelCapabilityDescriptor & desc) noexcept;

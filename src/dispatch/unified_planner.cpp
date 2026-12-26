@@ -658,6 +658,14 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
     if (req.native_mtp) {
         base_budget.extra_reserved_mb += NATIVE_MTP_RESERVED_VRAM_MB;
     }
+    if (!req.explicit_drafter_path.empty()) {
+        std::string lower_dft = req.explicit_drafter_path;
+        std::transform(lower_dft.begin(), lower_dft.end(), lower_dft.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (lower_dft.find("dflash") != std::string::npos) {
+            base_budget.extra_reserved_mb += DFLASH2_RESERVED_VRAM_MB;
+        }
+    }
 
     auto assign_projection = [&](const DriverVramProjection & proj) {
         plan.projected_weights_vram_mb    = proj.weights_mb;
