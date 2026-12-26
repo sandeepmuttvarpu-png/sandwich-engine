@@ -505,3 +505,15 @@ set_tests_properties(test-spec-lossless PROPERTIES
     SKIP_RETURN_CODE 77
     LABELS "model;behavior;backend"
 )
+
+# Axis 5: tokenizer oracle comparing sandwich vs upstream llama-tokenize token IDs.
+# CI-safe: exits 77 (SKIP) when SANDWICH_MODEL_ROOT or upstream llama-tokenize is absent.
+add_test(NAME test-tokenizer-oracle
+    COMMAND ${PYTHON_FP8_TEST_CMD} ${CMAKE_CURRENT_SOURCE_DIR}/test_tokenizer_oracle.py
+            --sandwich-bin $<TARGET_FILE:llama-tokenize>
+)
+set_tests_properties(test-tokenizer-oracle PROPERTIES
+    TIMEOUT 300
+    SKIP_RETURN_CODE 77
+    LABELS "behavior"
+)
