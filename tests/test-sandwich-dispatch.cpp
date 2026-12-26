@@ -3553,15 +3553,15 @@ static void test_lazy_table_role_and_gpu_projection_invariance() {
     SANDWICH_TEST_CHECK(plq8.projected_driver_vram_mb  == pl0.projected_driver_vram_mb);
     SANDWICH_TEST_CHECK(pl40.projected_driver_vram_mb  == pl0.projected_driver_vram_mb);
 
-    // Demand-paged lazy tables remain GO (20.27 GiB on 16.05 GiB avail -> GO with 6,196 MiB pool + WARN);
+    // Demand-paged lazy tables remain GO (20.27 GiB on 16.05 GiB avail -> GO with 10,292 MiB pool + WARN);
     // NO-GO triggers ONLY when resident set (reserve + floor + host KV/weights) exceeds MemAvailable.
     SANDWICH_TEST_CHECK(pl0.host_ram_feasible  && !pl0.host_ram_thrashing_warning  && pl0.moe_warm_ram_mb  == 14336);
-    SANDWICH_TEST_CHECK(pl10.host_ram_feasible &&  pl10.host_ram_thrashing_warning && pl10.moe_warm_ram_mb == 9268);
-    SANDWICH_TEST_CHECK(plq8.host_ram_feasible &&  plq8.host_ram_thrashing_warning && plq8.moe_warm_ram_mb == 6196);
+    SANDWICH_TEST_CHECK(pl10.host_ram_feasible &&  pl10.host_ram_thrashing_warning && pl10.moe_warm_ram_mb == 10292);
+    SANDWICH_TEST_CHECK(plq8.host_ram_feasible &&  plq8.host_ram_thrashing_warning && plq8.moe_warm_ram_mb == 10292);
     SANDWICH_TEST_CHECK(pl0.host_avail_ram_mb == 16436 && plq8.host_avail_ram_mb == 16436);
     SANDWICH_TEST_CHECK(pl0.moe_routed_experts_mb > 0 && plq8.moe_expert_coverage_pct > 0.0 && plq8.moe_expert_coverage_pct < pl0.moe_expert_coverage_pct);
     SANDWICH_TEST_CHECK(!plq8.host_ram_warning.empty());
-    SANDWICH_TEST_CHECK(pl40.host_ram_feasible &&  pl40.host_ram_thrashing_warning && pl40.moe_warm_ram_mb == 6196);
+    SANDWICH_TEST_CHECK(pl40.host_ram_feasible &&  pl40.host_ram_thrashing_warning && pl40.moe_warm_ram_mb == 10292);
     SANDWICH_TEST_CHECK(!pl_nogo.host_ram_feasible && pl_nogo.moe_warm_ram_mb == 0);
     SANDWICH_TEST_CHECK(!pl_lowram.host_ram_feasible && pl_lowram.moe_warm_ram_mb == 0);
 
@@ -3824,9 +3824,9 @@ static void test_moe_warm_ram_mb_user_set_pin() {
         return sandwich::dispatch::plan_auto_dispatch(req);
     };
 
-    // Unpinned request must get dynamic cap (6,196 MiB on 16,436 MiB avail with 20.27 GiB lazy table)
+    // Unpinned request must get dynamic cap (10,292 MiB on 16,436 MiB avail with 20.27 GiB lazy table, 4 GiB extra reserve)
     const auto pl_unpinned = run_pin_plan(14336, false);
-    SANDWICH_TEST_CHECK(pl_unpinned.moe_warm_ram_mb == 6196);
+    SANDWICH_TEST_CHECK(pl_unpinned.moe_warm_ram_mb == 10292);
     SANDWICH_TEST_CHECK(pl_unpinned.host_ram_feasible && pl_unpinned.host_ram_thrashing_warning);
 
     // Pinned 7168 MiB and pinned 5120 MiB must survive auto-dispatch unchanged
@@ -4083,12 +4083,12 @@ static void test_external_engram_path_two_consumers() {
 
     const auto pl_with_ext = run_ext_plan(qwen_ext_q8.string());
     SANDWICH_TEST_CHECK(pl_with_ext.host_ram_feasible);
-    SANDWICH_TEST_CHECK(pl_with_ext.moe_warm_ram_mb == 6196);
+    SANDWICH_TEST_CHECK(pl_with_ext.moe_warm_ram_mb == 10292);
     SANDWICH_TEST_CHECK(pl_with_ext.host_ram_thrashing_warning);
     SANDWICH_TEST_CHECK(!pl_with_ext.host_ram_warning.empty());
-    SANDWICH_TEST_CHECK(pl_with_ext.host_ram_warning.find("reserve 10240 MiB") != std::string::npos);
+    SANDWICH_TEST_CHECK(pl_with_ext.host_ram_warning.find("reserve 6144 MiB") != std::string::npos);
 
-    printf("  [PASS] external engram two-consumers (no symlink): load_without_ext=nullptr, load_with_ext=ok, lazy=%llu B, warm_mb=%d (reserve 10240 MiB), warn=%s\n",
+    printf("  [PASS] external engram two-consumers (no symlink): load_without_ext=nullptr, load_with_ext=ok, lazy=%llu B, warm_mb=%d (reserve 6144 MiB), warn=%s\n",
            (unsigned long long) desc_ext.total_lazy_table_bytes,
            pl_with_ext.moe_warm_ram_mb,
            pl_with_ext.host_ram_warning.c_str());
