@@ -5036,6 +5036,15 @@ llama_context * llama_init_from_model(
         }
     }
 
+    // Relative position bias (kq_b) disables flash attention downstream (llama-graph.cpp:3206),
+    // which would route quantized V into the non-FA ggml_cont(ggml_transpose(v)) path and crash.
+    if (ggml_is_quantized(params.type_v) &&
+            (model->arch == LLM_ARCH_T5 || model->arch == LLM_ARCH_T5ENCODER)) {
+        LLAMA_LOG_ERROR("%s: quantized V cache (%s) is not supported for %s (kq_b disables flash attention)\n",
+                __func__, ggml_type_name(params.type_v), llama_model_arch_name(model));
+        return nullptr;
+    }
+
     if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && ggml_is_quantized(params.type_k)) {
         const uint32_t blck_size  = ggml_blck_size(params.type_k);
         const bool     k_is_turbo = (params.type_k == GGML_TYPE_TURBO2_0 || params.type_k == GGML_TYPE_TURBO3_0 ||
