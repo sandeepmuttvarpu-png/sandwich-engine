@@ -188,8 +188,12 @@ def main():
         print(f"\n=== Model {idx+1}/{len(MODELS)}: {spec['id']} ===", flush=True)
         # Print resolved plan if --sandwich-auto
         plan_line = None
-        args: list[str] = spec["args"]  # type: ignore[assignment]
-        reps: int = int(spec["reps"])  # type: ignore[arg-type]
+        raw_args = spec["args"]
+        assert isinstance(raw_args, list)
+        args: list[str] = [str(x) for x in raw_args]
+        raw_reps = spec["reps"]
+        assert isinstance(raw_reps, int)
+        reps: int = raw_reps
         if "--sandwich-auto" in args:
             env_p = os.environ.copy()
             env_p["SANDWICH_DISPATCH_PRINT"] = "1"
