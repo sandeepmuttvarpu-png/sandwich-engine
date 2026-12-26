@@ -170,7 +170,7 @@ def container_engine(request):
     engine = request.param
     reason = _container_engine_unavailable_reason(engine)
     if reason is not None:
-        pytest.skip(reason)  # ty: ignore[too-many-positional-arguments, invalid-argument-type]
+        pytest.skip(reason)  # ty: ignore[too-many-positional-arguments]
     return engine
 
 
@@ -181,7 +181,7 @@ def container_id(container_engine: str):
         capture_output=True, text=True,
     )
     if proc.returncode != 0:
-        pytest.skip(f"failed to start {container_engine} container: {proc.stderr.strip()}")  # ty: ignore[too-many-positional-arguments, invalid-argument-type]
+        pytest.skip(f"failed to start {container_engine} container: {proc.stderr.strip()}")  # ty: ignore[too-many-positional-arguments]
 
     cid = proc.stdout.strip()
     try:
@@ -249,7 +249,7 @@ def test_tools_builtin_docker_runtime_cleans_up_spawned_container():
     # sets to the short id. podman is covered by the attach path above
     reason = _container_engine_unavailable_reason("docker")
     if reason is not None:
-        pytest.skip(reason)  # ty: ignore[too-many-positional-arguments, invalid-argument-type]
+        pytest.skip(reason)  # ty: ignore[too-many-positional-arguments]
 
     global server
     server.server_tools_runtime = f"docker:{CONTAINER_IMAGE}"

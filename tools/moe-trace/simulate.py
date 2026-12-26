@@ -56,7 +56,7 @@ def top_by_freq(steps_by_layer, S):
         for ids in steps:
             for e in ids:
                 freq[e] += 1
-        resident[layer] = set(sorted(freq, key=freq.get, reverse=True)[:S])
+        resident[layer] = set(sorted(freq, key=lambda k: freq[k], reverse=True)[:S])
     return resident
 
 
@@ -73,7 +73,7 @@ def sim_lru(decode, S):
                     hits += 1
                 else:
                     if len(cache) >= S:
-                        cache.pop(min(cache, key=cache.get))
+                        cache.pop(min(cache, key=lambda k: cache[k]))
                     ins += 1
                 cache[e] = clock
                 total += 1
@@ -116,7 +116,7 @@ def sim_reelect(decode, prefill, S, K, alpha=0.98):
         for ids in prefill.get(layer, []):        # free warm-up from prompt routing
             for e in ids:
                 score[e] += 1.0
-        cache = set(sorted(score, key=score.get, reverse=True)[:S])
+        cache = set(sorted(score, key=lambda k: score[k], reverse=True)[:S])
         for step, ids in enumerate(steps):
             for e in ids:
                 hits += e in cache
@@ -125,7 +125,7 @@ def sim_reelect(decode, prefill, S, K, alpha=0.98):
             if step % K == K - 1:
                 for k in score:
                     score[k] *= alpha
-                new = set(sorted(score, key=score.get, reverse=True)[:S])
+                new = set(sorted(score, key=lambda k: score[k], reverse=True)[:S])
                 ins += len(new - cache)
                 cache = new
     return hits / max(total, 1), ins / max(n_steps, 1)
