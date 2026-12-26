@@ -3909,8 +3909,8 @@ static int test_graph_invariants(const std::string & arch_filter, const size_t s
         std::string reason;
     };
     const std::vector<expected_gap_t> expected_gaps = {
-        // Previously hidden behind deepseek41:751 KNOWN-ABORT (now executed under fork and surfaced at :528)
-        { "deepseek41", "MoE",   "TURBO4", "CHILD_SIGNAL", "", "DORMANT-BUG", "src/models/deepseek41.cpp:528 GGML_ASSERT(comp_all->ne[0] == n_embd_head + n_idx_embd) under TURBO4 128-padding" },
+        // Stacked assert progression under TURBO4 128-padding: :751 (fixed) -> :528 (fixed) -> :735 ggml_concat(raw_k, comp_k)
+        { "deepseek41", "MoE",   "TURBO4", "CHILD_SIGNAL", "", "DORMANT-BUG", "src/models/deepseek41.cpp:735 ggml_concat(raw_k, comp_k) at ggml.c:2713 (raw_k 128-padded vs comp_k unpadded)" },
     };
     auto find_gap = [&](const char * a, const std::string & l, const char * kv, const char * inv) -> const expected_gap_t * {
         for (const auto & g : expected_gaps) {
@@ -3979,20 +3979,10 @@ static int test_graph_invariants(const std::string & arch_filter, const size_t s
             n_cols++;
             const char * kv_lbl = is_turbo ? "TURBO4" : "F16";
 
-            // Pre-classified KNOWN-ABORTs (never executed)
+            // Execute every column under fork (never skip KNOWN-ABORTs — skipping hides stacked asserts).
             if (const auto * kg = find_gap(aname, tgt.label, kv_lbl, "KNOWN-ABORT")) {
-                n_known_abort++;
-                n_assertions++;
-                matched_gaps.insert(kg->arch + ":" + kg->label + ":" + kg->kv);
-                // Out_PreReshape = ABORT; remaining 9 cells = NA (aborted before graph completion)
-                inv_abt[9]++;
-                for (size_t i = 0; i + 1 < NUM_INVS; ++i) {
-                    n_cell_na++;
-                    inv_na[i]++;
-                }
-                LOG("KNOWN-ABORT [%s (%s) x %s] (%s): %s\n",
-                        aname, tgt.label.c_str(), kv_lbl, kg->severity.c_str(), kg->reason.c_str());
-                continue;
+                LOG("KNOWN-ABORT [%s (%s) x %s] executing under fork to surface death site (%s)\n",
+                        aname, tgt.label.c_str(), kv_lbl, kg->reason.c_str());
             }
 
             const child_audit_packet pkt = run_single_child(tgt, is_turbo, cpu_dev, seed, stdev);
