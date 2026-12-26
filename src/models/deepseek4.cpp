@@ -1204,7 +1204,18 @@ ggml_tensor * llama_model_deepseek4::graph::build_attention_impl(
                 1.0f/sqrtf(float(n_embd_head)), il);
     }
 
-    out = ggml_reshape_3d(ctx0, out, n_embd_head, n_head, nt);
+    // TurboQuant: if V was padded (e.g. n_embd_head=64 -> 128), slice back to n_embd_head
+    // before reshape (mirrors src/llama-graph.cpp:3542-3554).
+    if (out->ne[0] != n_embd_head * n_head) {
+        GGML_ASSERT(out->ne[0] % n_head == 0);
+        const int64_t padded_v_head = out->ne[0] / n_head;
+        out = ggml_reshape_4d(ctx0, out, padded_v_head, n_head, nt, 1);
+        out = ggml_view_4d(ctx0, out, n_embd_head, n_head, nt, 1,
+                           out->nb[1], out->nb[2], out->nb[3], 0);
+        out = ggml_cont_3d(ctx0, out, n_embd_head, n_head, nt);
+    } else {
+        out = ggml_reshape_3d(ctx0, out, n_embd_head, n_head, nt);
+    }
     out = ggml_rope_ext_back(ctx0, out, inp_pos, nullptr, n_embd_head_rope, rope_type, n_ctx_orig_l,
             freq_base_l, freq_scale_l, ext_factor_l, attn_factor_l, beta_fast_l, beta_slow_l);
     out = ggml_rope_set_offset(out, n_embd_head_nope);

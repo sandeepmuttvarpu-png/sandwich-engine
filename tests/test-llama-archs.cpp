@@ -3908,10 +3908,7 @@ static int test_graph_invariants(const std::string & arch_filter, const size_t s
         std::string severity;  // "LIVE-BUG" | "DORMANT-BUG" | "BENIGN" | "UNKNOWN"
         std::string reason;
     };
-    const std::vector<expected_gap_t> expected_gaps = {
-        { "deepseek4",  "MoE",   "TURBO4", "KNOWN-ABORT",  "",           "DORMANT-BUG", "src/models/deepseek4.cpp:1207 ggml_reshape_3d(out, n_embd_head=64, n_head, nt) vs 128-padded TURBO4 out" },
-        { "deepseek41", "MoE",   "TURBO4", "KNOWN-ABORT",  "",           "DORMANT-BUG", "src/models/deepseek41.cpp:751 ggml_reshape_3d(out, n_embd_head=64, n_head, nt) vs 128-padded TURBO4 out" },
-    };
+    const std::vector<expected_gap_t> expected_gaps = {};
     auto find_gap = [&](const char * a, const std::string & l, const char * kv, const char * inv) -> const expected_gap_t * {
         for (const auto & g : expected_gaps) {
             if (g.arch == a && g.label == l && g.kv == kv && (g.inv == inv || (!g.alt_inv.empty() && g.alt_inv == inv))) {
