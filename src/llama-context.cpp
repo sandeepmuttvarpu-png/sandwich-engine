@@ -5045,6 +5045,16 @@ llama_context * llama_init_from_model(
         return nullptr;
     }
 
+    // DeepSeek-V4.1 packs [comp | ik] into one compressed cache row; TURBO* zero-pads and WHT-rotates
+    // the entire row jointly and pads raw_k to 128 while comp_k stays unpadded, breaking concat/layout.
+    if (model->arch == LLM_ARCH_DEEPSEEK41 &&
+            (params.type_k == GGML_TYPE_TURBO2_0 || params.type_k == GGML_TYPE_TURBO3_0 || params.type_k == GGML_TYPE_TURBO4_0 ||
+             params.type_v == GGML_TYPE_TURBO2_0 || params.type_v == GGML_TYPE_TURBO3_0 || params.type_v == GGML_TYPE_TURBO4_0)) {
+        LLAMA_LOG_ERROR("%s: TURBO* KV cache (%s/%s) is not supported for %s (compressed [comp|ik] cache cannot share WHT padding)\n",
+                __func__, ggml_type_name(params.type_k), ggml_type_name(params.type_v), llama_arch_name(model->arch));
+        return nullptr;
+    }
+
     if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && ggml_is_quantized(params.type_k)) {
         const uint32_t blck_size  = ggml_blck_size(params.type_k);
         const bool     k_is_turbo = (params.type_k == GGML_TYPE_TURBO2_0 || params.type_k == GGML_TYPE_TURBO3_0 ||
