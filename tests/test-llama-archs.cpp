@@ -3909,8 +3909,8 @@ static int test_graph_invariants(const std::string & arch_filter, const size_t s
         std::string reason;
     };
     const std::vector<expected_gap_t> expected_gaps = {
-        // Stacked assert progression under TURBO4 128-padding: :751 (fixed) -> :528 (fixed) -> :735 ggml_concat(raw_k, comp_k)
-        { "deepseek41", "MoE",   "TURBO4", "CHILD_SIGNAL", "", "DORMANT-BUG", "src/models/deepseek41.cpp:735 ggml_concat(raw_k, comp_k) at ggml.c:2713 (raw_k 128-padded vs comp_k unpadded)" },
+        // Empty: deepseek41 x TURBO* is cleanly rejected at context creation (llama-context.cpp:5048),
+        // matching t5/t5encoder (llama-context.cpp:5041). :528 assert restored to strict ==.
     };
     auto find_gap = [&](const char * a, const std::string & l, const char * kv, const char * inv) -> const expected_gap_t * {
         for (const auto & g : expected_gaps) {
@@ -4013,7 +4013,7 @@ static int test_graph_invariants(const std::string & arch_filter, const size_t s
             }
             if (pkt.rc == 1) {
                 n_assertions++;
-                if (is_turbo && (tgt.arch == LLM_ARCH_GROK || tgt.arch == LLM_ARCH_T5 || tgt.arch == LLM_ARCH_T5ENCODER)) {
+                if (is_turbo && (tgt.arch == LLM_ARCH_GROK || tgt.arch == LLM_ARCH_T5 || tgt.arch == LLM_ARCH_T5ENCODER || tgt.arch == LLM_ARCH_DEEPSEEK41)) {
                     n_na_cols++;
                     n_cell_na += NUM_INVS;
                     for (size_t i = 0; i < NUM_INVS; ++i) inv_na[i]++;
