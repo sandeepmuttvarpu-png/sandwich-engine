@@ -5041,7 +5041,7 @@ llama_context * llama_init_from_model(
     if (ggml_is_quantized(params.type_v) &&
             (model->arch == LLM_ARCH_T5 || model->arch == LLM_ARCH_T5ENCODER)) {
         LLAMA_LOG_ERROR("%s: quantized V cache (%s) is not supported for %s (kq_b disables flash attention)\n",
-                __func__, ggml_type_name(params.type_v), llama_model_arch_name(model));
+                __func__, ggml_type_name(params.type_v), llama_arch_name(model->arch));
         return nullptr;
     }
 
