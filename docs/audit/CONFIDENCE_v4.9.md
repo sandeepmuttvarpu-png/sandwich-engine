@@ -1512,6 +1512,22 @@ Verified exact numerical parity against sequential reference in `tests/test_flas
   - *Empirical check:* `0/80` failures running `test-backend-ops` directly on `ne=[1,1,1,1]`. Monte Carlo (`N=200,000` draws of `(a,b,c) ~ U(-10,10)`, simulating just `2 ulp` `rsqrtf` + FMA vs `1/sqrtf`) reproduced `99/200,000` failures (`0.0495%`, ~1 in 2,000), `max_nmse = 1.825e-4`, caused by classic **catastrophic cancellation** when `sign(a+b+c)*b + c ≈ 0` (e.g., `y_cpu = 7.820e-5`, `y_gpu = 7.926e-5`). Not a CUDA kernel defect; tolerance intentionally left unchanged at `1e-7`.
 - **3. Release Tag:** `sandwich-v0.1.0` intentionally remains on `2553f9eb4` (both CI workflows green: `Python Type-Check 51910542843`, `Sandwich Quality & Invariant Checks 51910542845`; chosen to avoid upstream `v0.1.0`–`v0.9.0` tag collision).
 
+### 8.50 Universality Axis 9: Speculation x Arch & `DFLASH2_RESERVED_VRAM_MB = 512` (Status `6.5 of 10`)
+- **0. Scope & Fix:** Added `DFLASH2_RESERVED_VRAM_MB = 512` (`src/dispatch/unified_planner.hpp:99`, wired at `src/dispatch/unified_planner.cpp:661-668`, fixture `#6` in `tests/test-sandwich-dispatch.cpp:4306-4315`), mirroring `NATIVE_MTP_RESERVED_VRAM_MB = 320`. Unblocked both previously-OOM'd DFlash2 pairs (`qwen36_dflash2` delta `+491.02 MiB` -> peak `7,423.03 MiB`; `qwen4_dflash2` delta `+507.61 MiB` -> peak `7,435.48 MiB`).
+- **1. Run Matrix (`6` Pairs across `5` Arch Classes; `--sandwich-auto -c 4096 -ub 512 -n 128 --temp 0 --seed 42 --no-warmup --single-turn -f prompts/prompt_1k.txt`, `SANDWICH_LAZY_RESERVE_MB=4096`, `GGML_CUDA_PDL=0`):**
+  - `qwen36_dflash2` (MoE, `-ngld 0`, `T3=0`): `-nofanq` `49.0 -> 44.7 t/s` (`-8.8%`, `acc=77.8%`, `mean_comm=4.63`, `draft=760.1/inject=338.0/verify=1682.9 ms`), `-fanq` `49.1 -> 43.7 t/s` (`-11.0%`). Prefix identical past char 200; diverged later (`56dfa29f8369` vs `1fdbbeddccad`).
+  - `qwen4_dflash2` (MoE+Engram, BF16 `-ngld 0`, `T3~2.1k`): `-nofanq` `28.4 -> 18.6 t/s` (`-34.5%`, cold nospec), `-fanq` `33.5 -> 20.2 t/s` (`-39.7%`, warm, `acc=89.6%`, `mean_comm=2.39`, `draft=1936.7/inject=498.8/verify=3797.3 ms`). Prefix identical; diverged later (`60ae7d72a316` vs `b2c836d8fdf8`).
+  - `qwen4_native_mtp` (MoE+Engram, native MTP): `-nofanq` `33.1 -> 25.2 t/s` (`-23.9%`, `T3: 2,109 -> 3,155` `+49.6%`, `acc=46.8%`, `mean_comm=2.40`, `draft=600.0/inject=388.9/verify=3962.1 ms`); `-fanq` `33.0 -> 27.3 t/s` (`-17.3%`). Diverged at `"repeated many times"` vs `"repeated 16 times"`.
+  - `flint_dflash2` (MoE+SWA, `-ngld 0`, `T3=0`): `-nofanq` `39.4 -> 21.2 t/s` (`-46.2%`, cold spec `majflt=345k`), `-fanq` `40.7 -> 29.2 t/s` (`-28.3%`, warm, `acc=85.9%`, `mean_comm=3.93`, `draft=1459.4/inject=397.5/verify=2442.3 ms`). Diverged at `"They provided a system design spec"` vs `"They provided system design spec"`.
+  - `qwen38_27b_dflash2` (dense GQA, `-ngl 23`, `-ngld 0`): **`4/4` bit-identical (`3551d0e627cc`)** across both `-nofanq` and `-fanq`; `acc=97.8%`, `mean_comm=4.78`, `draft=3279.2/inject=770.9/verify=37562.4 ms`; `tg` `5.0 -> 3.0 t/s` (`-40.0%`).
+  - `flash_next_mtp` (hybrid recurrent+QSA, `-ngld 0`, `T3~32k`): `-nofanq` `2.8 -> 2.4 t/s` (`-14.3%`, `acc=95.2%`, `mean_comm=1.95`, `draft=7461.5/inject=3478.2/verify=41504.5 ms`); `-fanq` `3.2 -> 2.4 t/s` (`-25.0%`). **Coherent recurrent-state rollback verified** (2 rejected drafts); diverged at `"covering specified points"` vs `"covering specified bullets"`.
+- **2. Verdicts & Axis Status (`INSTRUMENTED`, Cumulative `6.5 of 10`):**
+  - *Losslessness under `-nofanq`:* **`1/6` bit-identical** (`qwen38_27b_dflash2`, dense GQA); **`5/6` diverged** at near-tie / single-word synonym boundaries (all coherent; batch-shape non-invariance persists under `-nofanq`).
+  - *Net gain under default `--sandwich-auto` (`-ngld 0`):* **`0/6` positive, `6/6` negative.**
+  - *Negative mechanisms isolated:* (1) expert-union I/O amplification (`qwen4_native_mtp`, `T3 +49.6%`); (2) CPU drafter overhead (`flint_dflash2` `43%` of decode even at `T3=0`; `qwen36_dflash2` missed break-even by `169 ms`; `qwen4_dflash2` BF16 draft `1.94 s`); (3) partial-offload dense verify (`qwen38_27b_dflash2`, `1.63 s/cycle` vs `0.20 s/tok`); (4) hybrid recurrent + massive `T3` (`flash_next_mtp`, `T3~32k`).
+  - *Uncovered:* long-context speculation, multi-draft cascades, GPU-resident `-ngld 99` DFlash2 across MoEs, non-zero temperature speculation.
+
+
 
 
 
