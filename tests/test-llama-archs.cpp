@@ -5974,6 +5974,7 @@ struct tier_b_opts {
     bool                    use_ctx_scaling_override = false;
     bool                    long_ctx = false;       // false: n_ctx=256, pos={0,64,128,200}; true: n_ctx=512, pos={0,128,256,400}
     bool                    force_partial = false;  // set n_rot = head_dim / 2 (even)
+    uint32_t                n_layer_override = 0;   // if > 0, passed as n_layer_min to get_gguf_ctx()
 };
 
 static rope_child_pkt run_rope_child(
@@ -6011,7 +6012,7 @@ static rope_child_pkt run_rope_child(
         }, &lcap);
 
         try {
-            gguf_context_ptr gguf_ctx = get_gguf_ctx(tgt.arch, tgt.moe);
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(tgt.arch, tgt.moe, opts.n_layer_override);
             if (tgt.arch == LLM_ARCH_BAILINGMOE3) {
                 GGML_ASSERT(gguf_remove_key(gguf_ctx.get(), "bailingmoe3.kda.safe_gate") >= 0);
             }
@@ -6521,6 +6522,32 @@ static int test_rope_surface(const std::string & arch_filter, const size_t seed,
             LOG("DYNAMIC_YARN_FIXTURE: explicit_NONE(fs=%.2f,ext=%.2f)=%s UNSPECIFIED(fs=%.2f,ext=%.2f)=%s\n",
                     pn.obs_freq_scale, pn.obs_ext_factor, none_ok ? "PASS" : "FAIL",
                     pu.obs_freq_scale, pu.obs_ext_factor, unspec_ok ? "PASS" : "FAIL");
+        }
+
+        // Targeted fixture: verify BOTH Baichuan branches (default n_layer=2 hits LLM_TYPE_UNKNOWN)
+        if (arch_matches(arch_filter, LLM_ARCH_BAICHUAN)) {
+            const graph_inv_audit::target_cfg bc_tgt = { LLM_ARCH_BAICHUAN, false, "Dense", 0, 0 };
+            tier_b_opts o7;  o7.n_layer_override  = 32;
+            tier_b_opts o13; o13.n_layer_override = 40;
+            const rope_child_pkt p7  = run_rope_child(bc_tgt, o7,  cpu_dev, seed, stdev);
+            const rope_child_pkt p13 = run_rope_child(bc_tgt, o13, cpu_dev, seed, stdev);
+            const bool ok7  = (p7.rc  == 0 && p7.decl_rope_type  == LLAMA_ROPE_TYPE_NORM && p7.n_rope  >  0);
+            const bool ok13 = (p13.rc == 0 && p13.decl_rope_type == LLAMA_ROPE_TYPE_NONE && p13.n_rope == 0);
+            n_assertions++;
+            if (!ok7) {
+                n_fail_unexp++;
+                LOG_ERR("BAICHUAN_BRANCHES FAIL (7B): rc=%d type=%s n_rope=%u\n",
+                        p7.rc, rope_type_name(p7.decl_rope_type), p7.n_rope);
+            }
+            n_assertions++;
+            if (!ok13) {
+                n_fail_unexp++;
+                LOG_ERR("BAICHUAN_BRANCHES FAIL (13B): rc=%d type=%s n_rope=%u\n",
+                        p13.rc, rope_type_name(p13.decl_rope_type), p13.n_rope);
+            }
+            LOG("BAICHUAN_BRANCHES: 7B(n_layer=32,type=%s,n_rope=%u)=%s 13B(n_layer=40,type=%s,n_rope=%u)=%s\n",
+                    rope_type_name(p7.decl_rope_type),  p7.n_rope,  ok7  ? "PASS" : "FAIL",
+                    rope_type_name(p13.decl_rope_type), p13.n_rope, ok13 ? "PASS" : "FAIL");
         }
 
         // Surface locks
