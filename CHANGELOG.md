@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `#31 test-template-surface` (Axis 6: L1/L2 chat templates + 67-enum pre-type audit, `944` assertions)
   - `#32 test-quant-surface` (Axis 3 CPU slice `PARTIAL`: descriptor quant classification vs synthetic graph, `1,382` assertions)
   - `#33 test-rope-surface` (Axis 7: two-tier RoPE type × scaling audit + `op_params` decoder + `dynamic_yarn` fixture, `818` assertions)
-- **Measured Profiles:** Certified C4 peak VRAM **`6,614 MiB`** (`<= 7,323 MiB` Conv(b), SHA `481b2a7aea43731e77979bca6631cfac9d32bd42d023d63c91552b245931a6aa`); `Qwen3.8-Flash-Next` **`13.8 t/s` prefill / `2.8 t/s` decode** (`ub 512`); `Qwen4-35B-A3B` **`123.2 t/s` prefill / `44.20 t/s` decode** `(96.4% expert coverage, T3=0, SANDWICH_LAZY_RESERVE_MB=4096)` (default `8 GiB` reserve yields `~25 t/s`).
+- **Measured Profiles:** Certified C4 peak VRAM **`6,614 MiB`** (`<= 7,323 MiB` Conv(b), SHA `481b2a7aea43731e77979bca6631cfac9d32bd42d023d63c91552b245931a6aa`); `Qwen3.8-Flash-Next` **`13.8 t/s` prefill / `2.8 t/s` decode** (`ub 512`); `Qwen4-35B-A3B` **`123.2 t/s` prefill / `44.20 t/s` decode** `(96.4% expert coverage, T3=0, default 4 GiB lazy extra reserve as of d285fc22a; override via SANDWICH_LAZY_RESERVE_MB)`. Prior `8 GiB` reserve yielded `~25 t/s`.
 
 ## [Previous Unreleased] - UI Overhaul & Architecture Tooling
 
