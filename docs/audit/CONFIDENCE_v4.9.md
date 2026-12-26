@@ -1539,6 +1539,16 @@ Verified exact numerical parity against sequential reference in `tests/test_flas
 - **Live Verification:** `qwen38_27b_dflash2` **`PASS`** (`3551d0e627cc`, `87.1 s`); `qwen36_dflash2` **`EXPECTED-FAIL`** (`56dfa29f8369` vs `1fdbbeddccad`, `word_idx=39`, `59.9 s`); `unexpected_fails=0`, `stale_gaps=0`, `76.0 C -> 71.0 C`.
 - **Axis Status:** Axis 9 `0 -> 1.0 (INSTRUMENTED)`, cumulative **`6.5 of 10`**.
 
+### 8.52 Universality Axis 5: Tokenizer Oracle (`test-tokenizer-oracle`, `CTest 89`, Status `7.5 of 10`)
+- **Upstream Baseline:** Cloned `ggml-org/llama.cpp` to `/home/sandeep/dev/upstream-llama-cpp` at SHA **`9835ebd03ce75497e8c6ab04397d1ef4a5c47ebe`** (`9835ebd`, `llama.cpp 1.2.0-dev`, `ggml 1.3.0`); built `llama-tokenize` and `llama-cli` with `-DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120`.
+- **Test Structure:** Added portable `tests/test_tokenizer_oracle.py` registered in `tests/CMakeLists.txt:509-519` as `test-tokenizer-oracle` (`#87` of `89`; `SKIP_RETURN_CODE 77`, `TIMEOUT 300`, `LABELS "behavior"`). Exits `77` cleanly when `SANDWICH_MODEL_ROOT`, `sandwich llama-tokenize`, or `upstream llama-tokenize` is absent.
+- **Matrix & Results (`10` Model Families x `5` Adversarial Categories x `{parse_special, no_parse_special}` = `100` Checks):**
+  - *Categories:* `special_think` (`<|im_start|>`, `<|im_end|>`, `<think>`, `</think>`), `unicode_multilingual` (accented Latin, CJK, Japanese, Korean, Devanagari, Arabic, emoji), `whitespace_edges`, `numbers_code_urls`, `combining_diacritics` (including zero-width space).
+  - *Models (`10/10` pass `10/10` each):* `qwen4`, `qwen36`, `qwen38_27b`, `gemma4`, `flint`, `glm47_flash`, `deepseek_coder_v2`, `nemotron3_nano`, `command_r`, `mistral_7b`.
+  - *Totals:* **`models=10, pass=100, expected_fail=0, unexpected_fail=0, stale_gaps=0, errors=0`**.
+- **Axis Status:** Axis 5 `0 -> 1.0 (INSTRUMENTED)`, cumulative **`7.5 of 10`**.
+
+
 
 
 
