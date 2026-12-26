@@ -517,3 +517,18 @@ set_tests_properties(test-tokenizer-oracle PROPERTIES
     SKIP_RETURN_CODE 77
     LABELS "behavior"
 )
+
+# Axis 10: numerical surface parity comparing sandwich vs upstream llama-perplexity.
+# CI-safe: exits 77 (SKIP) when SANDWICH_MODEL_ROOT or upstream llama-perplexity is absent.
+# RUN_SERIAL TRUE avoids concurrent VRAM OOM on 8 GB GPUs under ctest -j4.
+add_test(NAME test-numerical-parity
+    COMMAND ${PYTHON_FP8_TEST_CMD} ${CMAKE_CURRENT_SOURCE_DIR}/test_numerical_parity.py
+            --sandwich-bin $<TARGET_FILE:llama-perplexity>
+            --prompt ${PROJECT_SOURCE_DIR}/prompts/prompt_1k.txt
+)
+set_tests_properties(test-numerical-parity PROPERTIES
+    RUN_SERIAL TRUE
+    TIMEOUT 1800
+    SKIP_RETURN_CODE 77
+    LABELS "model;behavior;backend"
+)
