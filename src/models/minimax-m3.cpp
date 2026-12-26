@@ -180,6 +180,9 @@ ggml_tensor * llama_model_minimax_m3::graph::build_attn_msa_fa(
         ggml_tensor * mask,    // [n_keys, R, 1, C] f16, contiguous
         int64_t Gp, float kq_scale, int il) const {
 
+    // TurboQuant: apply shared forward WHT to Q (and 128-pad if needed) before reshaping
+    q_cur = apply_turbo_q_wht(q_cur, k->type);
+
     const int64_t D  = q_cur->ne[0];
     const int64_t HQ = q_cur->ne[1];
     const int64_t T  = q_cur->ne[2];
@@ -198,6 +201,9 @@ ggml_tensor * llama_model_minimax_m3::graph::build_attn_msa_fa(
                                           hparams.f_max_alibi_bias, 0.0f);
     ggml_prec_set_acc(o, GGML_PREC_F32);
     cb(o, "msa_fattn", il);
+
+    // TurboQuant: apply shared inverse WHT to FA output when V is TURBO*-rotated
+    o = apply_turbo_o_inv_wht(o, k, v);
 
     // [D, Gp, R, C] -> [D, Gp, C, R] -> [n_embd, T]
     o = ggml_permute(ctx0, o, 0, 1, 3, 2);

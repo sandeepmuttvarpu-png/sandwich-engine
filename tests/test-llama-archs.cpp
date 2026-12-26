@@ -3911,7 +3911,6 @@ static int test_graph_invariants(const std::string & arch_filter, const size_t s
     const std::vector<expected_gap_t> expected_gaps = {
         { "deepseek4",  "MoE",   "TURBO4", "KNOWN-ABORT",  "",           "DORMANT-BUG", "src/models/deepseek4.cpp:1207 ggml_reshape_3d(out, n_embd_head=64, n_head, nt) vs 128-padded TURBO4 out" },
         { "deepseek41", "MoE",   "TURBO4", "KNOWN-ABORT",  "",           "DORMANT-BUG", "src/models/deepseek41.cpp:751 ggml_reshape_3d(out, n_embd_head=64, n_head, nt) vs 128-padded TURBO4 out" },
-        { "minimax-m3", "MoE",   "TURBO4", "FA_Turbo_WHT", "",           "DORMANT-BUG", "src/models/minimax-m3.cpp:197-207 build_attn_msa_fa calls ggml_flash_attn_ext directly without fwd/inv TURBO_WHT" },
         { "t5",         "Dense", "TURBO4", "CHILD_SIGNAL", "FA_KV_Type", "DORMANT-BUG", "src/llama-context.cpp:5025-5034 + llama-graph.cpp:3206,3316 + t5.cpp:147-151 kq_b!=nullptr forces non-FA cont(transpose(TURBO4 V))" },
     };
     auto find_gap = [&](const char * a, const std::string & l, const char * kv, const char * inv) -> const expected_gap_t * {

@@ -1293,6 +1293,15 @@ struct llm_graph_context {
     // attention
     //
 
+    ggml_tensor * apply_turbo_q_wht(
+            ggml_tensor * q,       // [n_embd_head_q, n_head_q, n_tokens]
+            ggml_type     k_type) const;
+
+    ggml_tensor * apply_turbo_o_inv_wht(
+            ggml_tensor       * cur,
+            const ggml_tensor * k,
+            const ggml_tensor * v) const;
+
     ggml_tensor * build_attn_mha(
             ggml_tensor * q,       // [n_embd_head_q, n_head_q, n_tokens]
             ggml_tensor * k,       // [n_embd_head_k, n_head_k, n_tokens]
