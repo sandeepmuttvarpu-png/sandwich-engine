@@ -1548,6 +1548,26 @@ Verified exact numerical parity against sequential reference in `tests/test_flas
   - *Totals:* **`models=10, pass=100, expected_fail=0, unexpected_fail=0, stale_gaps=0, errors=0`**.
 - **Axis Status:** Axis 5 `0 -> 1.0 (INSTRUMENTED)`, cumulative **`7.5 of 10`**.
 
+### 8.53 Universality Axis 3 (GPU Op Half): `test-backend-ops` Quant x Op Matrix (`CUDA0`, `0` `src/` Edits, Status `8.0 of 10`)
+- **Scope & Hygiene:** Ran `build/bin/test-backend-ops -b CUDA0 -o <OP>` on RTX 5050 Laptop GPU (`sm_120`, `2 MiB` idle, `70.0 C -> 66.0 C`, `199.6 s`) across **14 core ops**: `MUL_MAT`, `MUL_MAT_ID`, `FLASH_ATTN_EXT`, `GET_ROWS`, `CPY`, `SET_ROWS`, `ROPE`, `RMS_NORM`, `SSM_CONV`, `SSM_SCAN`, `TOP_K`, `TOP_K_MASK`, `LIGHTNING_INDEXER`, `TURBO_WHT`.
+- **Totals:** **`9,989 / 9,989` PASS, `0` FAIL, `3,129` `not-supported`** across 13 populated ops + `TURBO_WHT` (`0/0`).
+  - `MUL_MAT`: `2,517/2,517` (`ns=601`, `34.79 s`, `22` types incl. `iq1_s..iq4_xs`, `q2_k..q8_0`, `f16/bf16/f32`)
+  - `MUL_MAT_ID`: `931/931` (`ns=251`, `31.26 s`, same `22` types)
+  - `FLASH_ATTN_EXT`: `4,516/4,516` (`ns=1,215`, `89.56 s`, `bf16,f16,f32,q4_0,q4_1,q5_0,q5_1,q8_0,turbo4`; `iq4_nl` ns)
+  - `GET_ROWS`: `216/216` (`ns=32`, `6.47 s`, same `22` types)
+  - `CPY`: `258/258` (`ns=384`, `0.81 s`, `iq1..iq3` ns_only)
+  - `SET_ROWS`: `159/159` (`ns=608`, `0.54 s`, `iq1..iq3,iq4_xs,q2_k..q6_k` ns_only)
+  - `ROPE`: `490/490` (`ns=20`, `19.04 s`, `f16,f32`) | `RMS_NORM`: `61/61` (`f32`) | `SSM_CONV`: `60/60` (`f32`) | `SSM_SCAN`: `17/17` (`f32`)
+  - `TOP_K`: `534/534` (`f32`) | `TOP_K_MASK`: `38/38` (`f16,f32`) | `LIGHTNING_INDEXER`: `192/192` (`ns=18`, `12.96 s`, `bf16,f16,f32,q4_0..q8_0`; `iq4_nl` ns)
+  - `TURBO_WHT`: **`0/0`** (`0.33 s`)
+- **Surfaced Coverage Gaps (`0` failures, `4` missing test surfaces):**
+  1. `TURBO_WHT` has **zero** test cases in `test-backend-ops` despite being listed in `--list-ops`.
+  2. `turbo2` / `turbo3` have **zero** test cases across all 14 ops (only `turbo4` appears on `FLASH_ATTN_EXT`).
+  3. `LIGHTNING_INDEXER` has **zero** `turbo*` coverage.
+  4. `CPY`/`SET_ROWS` report `iq1..iq3` as `not-supported` on CUDA (expected fallback/dequant paths).
+- **Axis Status:** Axis 3 `0.5 -> 1.0 (INSTRUMENTED)` — cumulative **`8.0 of 10`**.
+
+
 
 
 
