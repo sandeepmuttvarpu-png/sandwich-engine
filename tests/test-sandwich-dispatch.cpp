@@ -4302,6 +4302,17 @@ static void test_explicit_mtp_bypasses_drafter_discovery() {
         SANDWICH_TEST_CHECK(slab_nospec_mb - slab_mtp_mb == sandwich::dispatch::NATIVE_MTP_RESERVED_VRAM_MB);
         SANDWICH_TEST_CHECK(pl_mtp.projected_driver_vram_mb <= pl_mtp.safe_vram_cap_mb);
         SANDWICH_TEST_CHECK(pl_mtp.spec_type == "draft-mtp");
+
+        // 6. MoE Tier-1 target: explicit DFlash2 drafter analytically reserves DFLASH2_RESERVED_VRAM_MB from Tier-1 slab
+        auto req_moe_dflash = req_moe_nospec;
+        req_moe_dflash.explicit_non_model_spec = false;
+        req_moe_dflash.explicit_drafter_path = (tmp_dir / "Target-DFlash2-Q4_K_M.gguf").string();
+        req_moe_dflash.drafter_gpu_layers = 0;
+        const auto pl_dflash = sandwich::dispatch::plan_auto_dispatch(req_moe_dflash);
+        const int64_t slab_dflash_mb = static_cast<int64_t>(pl_dflash.moe_cache_size / (1024ULL * 1024ULL));
+        SANDWICH_TEST_CHECK(slab_nospec_mb > slab_dflash_mb);
+        SANDWICH_TEST_CHECK(slab_nospec_mb - slab_dflash_mb == sandwich::dispatch::DFLASH2_RESERVED_VRAM_MB);
+        SANDWICH_TEST_CHECK(pl_dflash.projected_driver_vram_mb <= pl_dflash.safe_vram_cap_mb);
     }
 
     printf("  [PASS] explicit --native-mtp / --spec-type draft-mtp bypass drafter discovery while unset still discovers\n");
