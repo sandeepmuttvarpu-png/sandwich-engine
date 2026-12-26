@@ -43,11 +43,6 @@ void strata_get_vram_usage(uint64_t & free_bytes, uint64_t & total_bytes) {
         total_bytes = static_cast<uint64_t>(t);
     }
 #endif
-    if (total_bytes == 0) {
-        // Fallback default for RTX 5050 Mobile: 8,151 MiB
-        total_bytes = 8151ULL * 1024ULL * 1024ULL;
-        free_bytes  = 1537ULL * 1024ULL * 1024ULL;
-    }
 }
 
 uint64_t strata_get_ram_usage() {

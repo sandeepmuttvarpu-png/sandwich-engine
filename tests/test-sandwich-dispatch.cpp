@@ -647,11 +647,19 @@ static void test_strata_backend() {
     // 2. Hardware Telemetry & Memory Wrappers
     uint64_t free_vram = 0, total_vram = 0;
     sandwich::tui::strata_get_vram_usage(free_vram, total_vram);
-    SANDWICH_TEST_CHECK(total_vram > 0);
-    printf("  VRAM: Total=%zu MB, Free=%zu MB\n", (size_t)(total_vram / (1024*1024)), (size_t)(free_vram / (1024*1024)));
+    SANDWICH_TEST_CHECK(free_vram <= total_vram);
+    if (total_vram > 0) {
+        printf("  VRAM: Total=%zu MB, Free=%zu MB\n", (size_t)(total_vram / (1024*1024)), (size_t)(free_vram / (1024*1024)));
+    } else {
+        printf("  VRAM: none (CPU-only host; no fabricated fallback)\n");
+    }
 
     sandwich::tui::StrataTelemetry telem = sandwich::tui::strata_get_telemetry();
-    SANDWICH_TEST_CHECK(telem.vram_total_mib > 0.0);
+    if (total_vram > 0) {
+        SANDWICH_TEST_CHECK(telem.vram_total_mib > 0.0);
+    } else {
+        SANDWICH_TEST_CHECK(telem.vram_total_mib == 0.0 && telem.vram_used_mib == 0.0);
+    }
     printf("  Telemetry HUD: VRAM=%.1f/%.1f MiB, Decode=%.2f tok/s, Latency=%.1f ms\n",
            telem.vram_used_mib, telem.vram_total_mib, telem.decode_tokens_per_sec, telem.latency_ms);
 
