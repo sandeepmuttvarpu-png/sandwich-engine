@@ -131,7 +131,7 @@ Sandwich Engine enforces a rigorous 4-tier truth scoring methodology across its 
 * **Current Measured Profiles (8 GB RTX 5050 Laptop GPU, 24 GB DDR5, NVMe):**
   * *Certified C4 (`Qwen3.6-35B-A3B` + `DFlash2 -ngld 99`, `GGML_CUDA_PDL=0`):* peak VRAM **`6,614 MiB`** (`<= 7,323 MiB` Conv(b)), Pure Token SHA256 **`481b2a7aea43731e77979bca6631cfac9d32bd42d023d63c91552b245931a6aa`** (`~426–455 t/s` prefill / `~30.0–31.3 t/s` decode).
   * *`Qwen3.8-Flash-Next` (`qwen4exp`, analytic `ub 512`):* **`13.8 t/s` prefill / `2.8 t/s` decode** (`Conv(b) = 7,267.13 MiB <= 7,323 MiB`; CPU-compute-bound on host `IQ3_XXS` expert matmul).
-  * *`Qwen4-35B-A3B` (`qwen4exp` + Q8_0 Engram):* **`123.2 t/s` prefill / `44.20 t/s` decode** `(96.4% expert coverage, T3=0, SANDWICH_LAZY_RESERVE_MB=4096)` — note **`4096` is NOT the default**; default reserve is `min(lazy/2, 8 GiB) = 8 GiB` (~`60%` coverage), which yields **`~25 t/s`** decode.
+  * *`Qwen4-35B-A3B` (`qwen4exp` + Q8_0 Engram):* **`123.2 t/s` prefill / `44.20 t/s` decode** `(96.4% expert coverage, T3=0)` — **default behavior** since `d285fc22a` lowered `HOST_RAM_MAX_LAZY_EXTRA_RESERVE_MB` from `8 GiB` to **`4 GiB`** (`6,144 MiB` total reserve = 2 GiB OS + 4 GiB Engram proxy; override via `SANDWICH_LAZY_RESERVE_MB`). Prior `8 GiB` default yielded `~25 t/s` (~`60%` coverage).
 * **Known Gaps & Open Findings (Tracked, Not Overclaimed):**
   * *Fixed:* `dynamic_yarn` no longer overrides an explicit `--rope-scaling none` (9 Tier-B `--rope-surface` cells promoted to strict `PASS`; `UNSPECIFIED` retains dynamic scaling).
   * *Open GitHub Issues:* `#2`, `#4`, `#6`, `#7` (NMSE divergences & CUDA `src[5]` refactor).
