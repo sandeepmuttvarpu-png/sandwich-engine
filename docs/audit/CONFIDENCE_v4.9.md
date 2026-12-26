@@ -1567,6 +1567,22 @@ Verified exact numerical parity against sequential reference in `tests/test_flas
   4. `CPY`/`SET_ROWS` report `iq1..iq3` as `not-supported` on CUDA (expected fallback/dequant paths).
 - **Axis Status:** Axis 3 `0.5 -> 1.0 (INSTRUMENTED)` — cumulative **`8.0 of 10`**.
 
+### 8.54 Universality Axis 10: Numerical Surface Parity (`test-numerical-parity`, `CTest 90`, Status `9.0 of 10`)
+- **Test Structure:** Added portable `tests/test_numerical_parity.py` registered in `tests/CMakeLists.txt:521-534` as `test-numerical-parity` (`#88` of `90`; `RUN_SERIAL TRUE`, `TIMEOUT 1800`, `SKIP_RETURN_CODE 77`, `LABELS "model;behavior;backend"`). Compares `sandwich` vs `upstream` (`9835ebd`) `llama-perplexity --save-all-logits` (`-c 256 --chunks 1 -t 6 -fa on -s 42 --no-warmup -f prompts/prompt_1k.txt`, `GGML_CUDA_PDL=0`; parses full `_logits_` header `20 + n_chunk * n_ctx * 4` bytes).
+- **Tolerances:** `f16` vs upstream `f16`: `ppl_delta <= 1.0%`, `top5_rank >= 95.0%`, `max_top5_err <= 0.5`; `turbo4` vs upstream `f16`: `ppl_delta <= 2.0%`, `top5_rank >= 80.0%`, `max_top5_err <= 1.0`. Breaches reported as `WARN-TOL` (zero silent suppression).
+- **Live Results (`temp 64.0 C -> 92.0 C`, `gpu_used_mib=2`, `ran=6, hard_fails=0`):**
+  - `qwen38_27b` (dense GQA, `-ngl 12`, upstream `f16` `PPL=44.7507`, `n_vocab=248,320`, `n_tok=127`):
+    - `f16`: `ppl_sw=42.2874` (`delta=5.504%`), `top1=98.4%`, `top5_set=85.8%`, `top5_rank=72.4%`, `max_err=16.0987` *(hits `uint16_t` `-16` log-prob floor clamp on outlier entry)*, `mean_err=0.1267` (`WARN-TOL`).
+    - `turbo4`: `ppl_sw=42.0468` (`delta=6.042%`), `top1=91.3%`, `top5_set=74.0%`, `top5_rank=44.1%`, `max_err=16.0471`, `mean_err=0.2636` (`WARN-TOL`).
+  - `gemma4_31b` (SWA, `-ngl 10`, upstream `f16` `PPL=250.0062`, `n_vocab=262,144`, `n_tok=127`):
+    - `f16`: `ppl_sw=248.0863` (`delta=0.768%`), `top1=98.4%`, `top5_set=89.8%`, `top5_rank=77.2%`, `max_err=0.3243`, `mean_err=0.0543` (`WARN-TOL` on rank only).
+    - `turbo4`: `ppl_sw=206.1216` (`delta=17.553%`), `top1=89.8%`, `top5_set=41.7%`, `top5_rank=19.7%`, `max_err=5.3638`, `mean_err=0.4658` (`WARN-TOL` — **real signal**: investigate `gemma4` SWA + `TURBO4` WHT/head_dim interaction).
+  - `qwen4_35b_a3b` (MoE+Engram, `-ngl 0`, upstream `f16` `PPL=5.9714`, `n_vocab=248,320`, `n_tok=127`):
+    - `f16`: `ppl_sw=5.8844` (`delta=1.457%`), `top1=95.3%`, `top5_set=69.3%`, `top5_rank=38.6%`, `max_err=1.5882`, `mean_err=0.1781` (`WARN-TOL`).
+    - `turbo4`: `ppl_sw=6.1360` (`delta=2.756%`), `top1=95.3%`, `top5_set=63.0%`, `top5_rank=29.9%`, `max_err=2.0669`, `mean_err=0.2029` (`WARN-TOL`).
+- **Axis Status:** Axis 10 `0 -> 1.0 (INSTRUMENTED)` — cumulative **`9.0 of 10`** (corrected from `8.5 + 1.0 = 9.5`: prior state after Axis 3 was `8.0 of 10`). Only **Axis 8 (Multimodal)** remains `0`.
+
+
 
 
 
