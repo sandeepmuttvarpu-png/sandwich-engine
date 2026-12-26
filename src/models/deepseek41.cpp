@@ -525,9 +525,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         const int64_t n_comp = ci.kq_mask->ne[0];
 
         ggml_tensor * comp_all = comp_ctx->get_k(ctx0, rd);
-        // Under TURBO* KV, comp_all->ne[0] may be zero-padded to a multiple of 128;
-        // both ik (:533) and comp_k (:719) slice using exact widths and comp_all->nb[].
-        GGML_ASSERT(comp_all->ne[0] >= n_embd_head + n_idx_embd && n_comp <= comp_all->ne[2]);
+        GGML_ASSERT(comp_all->ne[0] == n_embd_head + n_idx_embd && n_comp <= comp_all->ne[2]);
         const int64_t n_stream = comp_all->ne[3];
 
         ggml_tensor * top_k = topk_of[hparams.dsv41_topk_src[il]];
