@@ -1527,6 +1527,19 @@ Verified exact numerical parity against sequential reference in `tests/test_flas
   - *Negative mechanisms isolated:* (1) expert-union I/O amplification (`qwen4_native_mtp`, `T3 +49.6%`); (2) CPU drafter overhead (`flint_dflash2` `43%` of decode even at `T3=0`; `qwen36_dflash2` missed break-even by `169 ms`; `qwen4_dflash2` BF16 draft `1.94 s`); (3) partial-offload dense verify (`qwen38_27b_dflash2`, `1.63 s/cycle` vs `0.20 s/tok`); (4) hybrid recurrent + massive `T3` (`flash_next_mtp`, `T3~32k`).
   - *Uncovered:* long-context speculation, multi-draft cascades, GPU-resident `-ngld 99` DFlash2 across MoEs, non-zero temperature speculation.
 
+### 8.51 Persistent Axis 9 Fixture: `test-spec-lossless` (`CTest 88 = 77 CPU + 11 GPU-heavy`, `0` `src/` Edits)
+- **Test Structure:** Added portable `tests/test_spec_lossless.py` registered in `tests/CMakeLists.txt:494-507` as `test-spec-lossless` (`#86` of `88`; `RUN_SERIAL TRUE`, `TIMEOUT 900`, `SKIP_RETURN_CODE 77`, `LABELS "model;behavior;backend"`). Exits `77` cleanly when `SANDWICH_MODEL_ROOT`, `llama-cli`, or `prompts/prompt_1k.txt` is absent.
+- **Invariant & Flags:** Under `-nofanq -n 128 --ignore-eos --temp 0 --seed 42 --no-warmup --simple-io --single-turn -f prompts/prompt_1k.txt` (`GGML_CUDA_PDL=0`, `SANDWICH_LAZY_RESERVE_MB=4096`, exact per-pair `--sandwich-auto` flags with `-ngld 0` / `--native-mtp`), compares pure-token SHA256. Strictly asserts bit-identity on `qwen38_27b_dflash2`; enforces `stale_gaps == 0` on `EXPECTED_GAPS`.
+- **`EXPECTED_GAPS` (`severity = LIVE-BUG`, verified from Axis 9 `-nofanq` logs):**
+  - `qwen36_dflash2`: `nospec=56dfa29f8369` vs `spec=1fdbbeddccad`, `word_idx=39`, `char_idx=358` (`'(64B-4MB),'` vs `'(64B'`)
+  - `qwen4_dflash2`: `nospec=3e0d408b600c` vs `spec=2be97d0025a7`, `word_idx=37`, `char_idx=258` (`'it'` vs `'the'`)
+  - `qwen4_native_mtp`: `nospec=60ae7d72a316` vs `spec=14a49980aaa9`, `word_idx=26`, `char_idx=187` (`'many'` vs `'16'`)
+  - `flint_dflash2`: `nospec=1d1c820202d0` vs `spec=e2da72a579bc`, `word_idx=8`, `char_idx=53` (`'a'` vs `'system'`)
+  - `flash_next_mtp`: `nospec=8bc95cfed156` vs `spec=c565ab723c25`, `word_idx=14`, `char_idx=109` (`'points,'` vs `'bullets,'`)
+- **Live Verification:** `qwen38_27b_dflash2` **`PASS`** (`3551d0e627cc`, `87.1 s`); `qwen36_dflash2` **`EXPECTED-FAIL`** (`56dfa29f8369` vs `1fdbbeddccad`, `word_idx=39`, `59.9 s`); `unexpected_fails=0`, `stale_gaps=0`, `76.0 C -> 71.0 C`.
+- **Axis Status:** Axis 9 `0 -> 1.0 (INSTRUMENTED)`, cumulative **`6.5 of 10`**.
+
+
 
 
 
