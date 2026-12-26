@@ -989,6 +989,7 @@ static void test_dynamic_vram_ceiling_occupied() {
     req_idle.explicit_non_model_spec = true;
     req_idle.override_total_vram_mb = 7767;
     req_idle.override_free_vram_mb  = 7765;
+    req_idle.override_avail_ram_mb  = 18000;
     const auto plan_idle = sandwich::dispatch::plan_auto_dispatch(req_idle);
     SANDWICH_TEST_CHECK(plan_idle.valid);
     SANDWICH_TEST_CHECK(plan_idle.vram_ceiling_mb == 7800);
@@ -1053,6 +1054,7 @@ static void test_moe_full_fit_disables_tiering() {
     req.explicit_non_model_spec = true;
     req.override_total_vram_mb = 7767;
     req.override_free_vram_mb  = 7765;
+    req.override_avail_ram_mb  = 18000;
     const auto plan = sandwich::dispatch::plan_auto_dispatch(req);
     SANDWICH_TEST_CHECK(plan.valid);
     SANDWICH_TEST_CHECK(plan.is_moe);
@@ -1103,6 +1105,7 @@ static void test_all_vram_paths_agree() {
     req.explicit_non_model_spec = true;
     req.override_total_vram_mb = (int64_t) total_mb;
     req.override_free_vram_mb  = (int64_t) free_mb;
+    req.override_avail_ram_mb  = 18000;
     const auto plan = sandwich::dispatch::plan_auto_dispatch(req);
     SANDWICH_TEST_CHECK(plan.valid);
     SANDWICH_TEST_CHECK((uint64_t) plan.vram_runtime_available_mb == expected);
@@ -1252,6 +1255,7 @@ static void test_drafter_vocab_mismatch_rejected() {
     req.explicit_non_model_spec = false;
     req.override_total_vram_mb = 7767;
     req.override_free_vram_mb  = 7765;
+    req.override_avail_ram_mb  = 18000;
     // Note: find_compatible_drafter also scans $SANDWICH_MODEL_ROOT/drafters, none have vocab=256
     sandwich::dispatch::TieringPlan rejected_plan = sandwich::dispatch::plan_auto_dispatch(req);
     SANDWICH_TEST_CHECK(rejected_plan.valid);
@@ -2259,6 +2263,7 @@ static void test_lazy_vmm_compute_and_driver_ceiling_budget() {
     req_peak.explicit_non_model_spec = true;
     req_peak.override_total_vram_mb = 7767;
     req_peak.override_free_vram_mb  = 7674; // post-context free -> safe_vram_cap_mb = 7,323 MiB
+    req_peak.override_avail_ram_mb  = 18000;
     req_peak.override_base_cuda_context_mb = 89;
 
     // 1. Naive load-only baseline (lazy VMM commit = 0, incremental driver overhead = 0) over-commits layers
@@ -2522,6 +2527,7 @@ static void test_runtime_memory_cache_roundtrip_miss_and_ngl_divergence() {
     req_a.explicit_non_model_spec  = true;
     req_a.override_total_vram_mb   = 7767;
     req_a.override_free_vram_mb    = 7674; // post-context free -> safe_vram_cap_mb = 7323
+    req_a.override_avail_ram_mb    = 18000;
     req_a.override_base_cuda_context_mb = 89;
 
     sandwich::dispatch::DispatchRequest req_b = req_a;
@@ -2886,6 +2892,7 @@ static void test_qwen4exp_auto_kv_guard_narrow_scope() {
         req.explicit_non_model_spec = true;
         req.override_total_vram_mb  = 7767;
         req.override_free_vram_mb   = 7674;
+        req.override_avail_ram_mb   = 18000;
         const auto plan = sandwich::dispatch::plan_auto_dispatch(req);
         SANDWICH_TEST_CHECK(plan.valid);
         SANDWICH_TEST_CHECK(plan.model_arch == c.arch);
@@ -2912,6 +2919,7 @@ static void test_qwen4exp_auto_kv_guard_narrow_scope() {
         rq4.explicit_non_model_spec = true;
         rq4.override_total_vram_mb  = 7767;
         rq4.override_free_vram_mb   = 7674;
+        rq4.override_avail_ram_mb   = 18000;
         const auto pq4_long = sandwich::dispatch::plan_auto_dispatch(rq4);
         SANDWICH_TEST_CHECK(pq4_long.kv_type_k == "turbo4" && pq4_long.kv_type_v == "turbo4");
         SANDWICH_TEST_CHECK(pq4_long.no_kv_offload);
@@ -2932,6 +2940,7 @@ static void test_qwen4exp_auto_kv_guard_narrow_scope() {
         rq3_default.explicit_non_model_spec = true;
         rq3_default.override_total_vram_mb  = 7767;
         rq3_default.override_free_vram_mb   = 7674;
+        rq3_default.override_avail_ram_mb   = 18000;
         SANDWICH_TEST_CHECK(!rq3_default.sandwich_predict);
         const auto pq3_default = sandwich::dispatch::plan_auto_dispatch(rq3_default);
         SANDWICH_TEST_CHECK(pq3_default.kv_type_k == "turbo4" && pq3_default.kv_type_v == "turbo4");
@@ -3039,6 +3048,7 @@ static void test_synthetic_architecture_structural_coverage() {
         req.explicit_non_model_spec = true;
         req.override_total_vram_mb  = 7767;
         req.override_free_vram_mb   = 7674;
+        req.override_avail_ram_mb   = 18000;
         const auto plan = sandwich::dispatch::plan_auto_dispatch(req);
         SANDWICH_TEST_CHECK(plan.valid && plan.is_moe && !plan.is_fine_grained);
         SANDWICH_TEST_CHECK(plan.expert_count == 8);
@@ -3099,6 +3109,7 @@ static void test_synthetic_architecture_structural_coverage() {
         req.explicit_non_model_spec = true;
         req.override_total_vram_mb  = 7767;
         req.override_free_vram_mb   = 7674;
+        req.override_avail_ram_mb   = 18000;
         const auto plan = sandwich::dispatch::plan_auto_dispatch(req);
         SANDWICH_TEST_CHECK(plan.valid && plan.head_dim == 0);
         printf("  [PASS] (b) zero-attention all-recurrent (recr=4, full_kv=0, context-invariant budget=%" PRIu64 " B)\n",
@@ -3158,6 +3169,7 @@ static void test_synthetic_architecture_structural_coverage() {
         req.explicit_non_model_spec       = true;
         req.override_total_vram_mb        = 1500;
         req.override_free_vram_mb         = 1450;
+        req.override_avail_ram_mb         = 18000;
         req.override_compute_load_mb      = 100;
         req.override_compute_lazy_vmm_mb  = 150;
         req.override_driver_overhead_mb   = 100;
@@ -3352,6 +3364,7 @@ static void test_kv_budget_matches_final_types() {
         // Force opt_layers=0 (split_kv=true, GPU holds KV) without needing a giant output head tensor
         req.override_total_vram_mb        = 7767;
         req.override_free_vram_mb         = 7674;
+        req.override_avail_ram_mb         = 18000;
         req.vram_guard                    = "400M";
         const auto plan = sandwich::dispatch::plan_auto_dispatch(req);
         SANDWICH_TEST_CHECK(plan.valid);
@@ -3375,6 +3388,7 @@ static void test_kv_budget_matches_final_types() {
         req_part.explicit_non_model_spec = true;
         req_part.override_total_vram_mb  = 7767;
         req_part.override_free_vram_mb   = 7674;
+        req_part.override_avail_ram_mb   = 18000;
         const auto plan_part = sandwich::dispatch::plan_auto_dispatch(req_part);
         SANDWICH_TEST_CHECK(plan_part.valid && plan_part.gpu_layers > 1 && !plan_part.no_kv_offload);
         SANDWICH_TEST_CHECK(plan_part.kv_type_k == "turbo4" && plan_part.kv_type_v == "turbo2");
@@ -3404,6 +3418,7 @@ static void test_kv_budget_matches_final_types() {
         req.explicit_non_model_spec = true;
         req.override_total_vram_mb  = 7767;
         req.override_free_vram_mb   = 7674;
+        req.override_avail_ram_mb   = 18000;
         const auto plan = sandwich::dispatch::plan_auto_dispatch(req);
         SANDWICH_TEST_CHECK(plan.valid && plan.is_moe);
         SANDWICH_TEST_CHECK(plan.kv_type_k == "turbo4" && plan.kv_type_v == "turbo2");
@@ -3532,6 +3547,7 @@ static void test_lazy_table_role_and_gpu_projection_invariance() {
         req.explicit_non_model_spec = true;
         req.override_total_vram_mb  = 7767;
         req.override_free_vram_mb   = 7674;
+        req.override_avail_ram_mb   = 18000;
         req.override_avail_ram_mb   = (int64_t) avail_ram_mb;
         return sandwich::dispatch::plan_auto_dispatch(req);
     };
@@ -3820,6 +3836,7 @@ static void test_moe_warm_ram_mb_user_set_pin() {
         req.explicit_non_model_spec = true;
         req.override_total_vram_mb  = 7767;
         req.override_free_vram_mb   = 7674;
+        req.override_avail_ram_mb   = 18000;
         req.override_avail_ram_mb   = 16436;
         return sandwich::dispatch::plan_auto_dispatch(req);
     };
@@ -4073,6 +4090,7 @@ static void test_external_engram_path_two_consumers() {
         req.explicit_non_model_spec = true;
         req.override_total_vram_mb  = 7767;
         req.override_free_vram_mb   = 7674;
+        req.override_avail_ram_mb   = 18000;
         req.override_avail_ram_mb   = 16436;
         return sandwich::dispatch::plan_auto_dispatch(req);
     };
