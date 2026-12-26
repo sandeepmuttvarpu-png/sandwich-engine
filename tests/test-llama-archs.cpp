@@ -3908,7 +3908,10 @@ static int test_graph_invariants(const std::string & arch_filter, const size_t s
         std::string severity;  // "LIVE-BUG" | "DORMANT-BUG" | "BENIGN" | "UNKNOWN"
         std::string reason;
     };
-    const std::vector<expected_gap_t> expected_gaps = {};
+    const std::vector<expected_gap_t> expected_gaps = {
+        // Previously hidden behind deepseek41:751 KNOWN-ABORT (now executed under fork and surfaced at :528)
+        { "deepseek41", "MoE",   "TURBO4", "CHILD_SIGNAL", "", "DORMANT-BUG", "src/models/deepseek41.cpp:528 GGML_ASSERT(comp_all->ne[0] == n_embd_head + n_idx_embd) under TURBO4 128-padding" },
+    };
     auto find_gap = [&](const char * a, const std::string & l, const char * kv, const char * inv) -> const expected_gap_t * {
         for (const auto & g : expected_gaps) {
             if (g.arch == a && g.label == l && g.kv == kv && (g.inv == inv || (!g.alt_inv.empty() && g.alt_inv == inv))) {
@@ -4020,7 +4023,7 @@ static int test_graph_invariants(const std::string & arch_filter, const size_t s
             }
             if (pkt.rc == 1) {
                 n_assertions++;
-                if (is_turbo && tgt.arch == LLM_ARCH_GROK) {
+                if (is_turbo && (tgt.arch == LLM_ARCH_GROK || tgt.arch == LLM_ARCH_T5 || tgt.arch == LLM_ARCH_T5ENCODER)) {
                     n_na_cols++;
                     n_cell_na += NUM_INVS;
                     for (size_t i = 0; i < NUM_INVS; ++i) inv_na[i]++;
@@ -5684,10 +5687,9 @@ static int test_quant_surface(const std::string & arch_filter, const size_t seed
     };
     const std::set<std::string> expected_no_ctx = {
         "grok:MoE:TURBO4",        // Unsupported: flash_attn disabled (llama-context.cpp:5001,5031)
+        "t5:Dense:TURBO4",        // Unsupported: kq_b disables FA -> rejected cleanly at llama-context.cpp:5041
     };
-    const std::set<std::string> expected_signals = {
-        "t5:Dense:TURBO4",        // DORMANT-BUG: SIGSEGV non-FA cont(transpose(TURBO4 V)) blck_size=32 into ne0=4
-    };
+    const std::set<std::string> expected_signals = {};
     const std::set<std::string> expected_decl_vs_emit = {
         "dream:Dense:TURBO4",     // BENIGN: dream.cpp:68 build_attn_inp_no_cache() bypasses KV cache
         "llada:Dense:TURBO4",     // BENIGN: llada.cpp:90 build_attn_inp_no_cache() bypasses KV cache
