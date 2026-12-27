@@ -9618,6 +9618,34 @@ struct test_lightning_indexer : public test_case {
     }
 };
 
+// GGML_OP_TURBO_WHT
+struct test_turbo_wht : public test_case {
+    const std::array<int64_t, 4> ne;
+    const int direction;
+    const int group_size;
+
+    std::string vars() override {
+        return VARS_TO_STR3(ne, direction, group_size);
+    }
+
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+
+    test_turbo_wht(std::array<int64_t, 4> ne = {128, 4, 2, 1}, int direction = 0, int group_size = 128)
+        : ne(ne), direction(direction), group_size(group_size) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_set_param(a);
+        ggml_set_name(a, "a");
+
+        ggml_tensor * out = ggml_turbo_wht(ctx, a, direction, group_size, nullptr);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_TOP_K_MASK
 struct test_top_k_mask : public test_case {
     const ggml_type type;
@@ -12892,11 +12920,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(192, 128, 8, {8, 1}, 4096, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {20, 1}, 512, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
 
-    // FLASH_ATTN_EXT MMA: turbo4 padded asymmetric head dims (576->640/512, 192->256/128, 320->384/256)
-    test_cases.emplace_back(new test_flash_attn_ext(640, 512, 1, {20, 1}, 512,  1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0, {0, 1, 2, 3}, true, true));
-    test_cases.emplace_back(new test_flash_attn_ext(640, 512, 1, {20, 1}, 512, 16, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0, {0, 1, 2, 3}, true, true));
-    test_cases.emplace_back(new test_flash_attn_ext(256, 128, 4, { 8, 1}, 512,  1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0));
-    test_cases.emplace_back(new test_flash_attn_ext(384, 256, 2, {32, 1}, 512,  1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0));
+    // FLASH_ATTN_EXT MMA: turbo4 / turbo3 / turbo2 padded asymmetric head dims (576->640/512, 192->256/128, 320->384/256)
+    for (ggml_type tt : { GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO2_0 }) {
+        test_cases.emplace_back(new test_flash_attn_ext(640, 512, 1, {20, 1}, 512,  1, true, false, 0, 0, GGML_PREC_F32, tt, tt, {0, 1, 2, 3}, true, true));
+        test_cases.emplace_back(new test_flash_attn_ext(640, 512, 1, {20, 1}, 512, 16, true, false, 0, 0, GGML_PREC_F32, tt, tt, {0, 1, 2, 3}, true, true));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 128, 4, { 8, 1}, 512,  1, true, false, 0, 0, GGML_PREC_F32, tt, tt));
+        test_cases.emplace_back(new test_flash_attn_ext(384, 256, 2, {32, 1}, 512,  1, true, false, 0, 0, GGML_PREC_F32, tt, tt));
+    }
 
     // FLASH_ATTN_EXT TILE: (192,128) and (256,128) at gqa_ratio=1, both v_is_view_of_k=false and true
     for (int64_t nb : {1, 16}) {
@@ -12904,10 +12934,27 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext(192, 128, 4, {1, 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16,      GGML_TYPE_F16,      {0, 1, 2, 3}, true, v_view));
             test_cases.emplace_back(new test_flash_attn_ext(192, 128, 4, {1, 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0,     GGML_TYPE_Q8_0,     {0, 1, 2, 3}, true, v_view));
             test_cases.emplace_back(new test_flash_attn_ext(192, 128, 4, {1, 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0, {0, 1, 2, 3}, true, v_view));
+            test_cases.emplace_back(new test_flash_attn_ext(192, 128, 4, {1, 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO3_0, {0, 1, 2, 3}, true, v_view));
+            test_cases.emplace_back(new test_flash_attn_ext(192, 128, 4, {1, 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO2_0, {0, 1, 2, 3}, true, v_view));
             test_cases.emplace_back(new test_flash_attn_ext(256, 128, 4, {1, 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16,      GGML_TYPE_F16,      {0, 1, 2, 3}, true, v_view));
             test_cases.emplace_back(new test_flash_attn_ext(256, 128, 4, {1, 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0,     GGML_TYPE_Q8_0,     {0, 1, 2, 3}, true, v_view));
             test_cases.emplace_back(new test_flash_attn_ext(256, 128, 4, {1, 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0, {0, 1, 2, 3}, true, v_view));
+            test_cases.emplace_back(new test_flash_attn_ext(256, 128, 4, {1, 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO3_0, {0, 1, 2, 3}, true, v_view));
+            test_cases.emplace_back(new test_flash_attn_ext(256, 128, 4, {1, 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO2_0, {0, 1, 2, 3}, true, v_view));
         }
+    }
+
+    // GGML_OP_TURBO_WHT: forward (0) and inverse (1) across group_size / head-dim combos
+    // including non-multiple-of-128 dims (64, 192) where auto group_size selects 64.
+    for (int dir : { 0, 1 }) {
+        test_cases.emplace_back(new test_turbo_wht({ 64, 4, 2, 1}, dir,  64));
+        test_cases.emplace_back(new test_turbo_wht({128, 4, 2, 1}, dir, 128));
+        test_cases.emplace_back(new test_turbo_wht({192, 4, 2, 1}, dir,  64));
+        test_cases.emplace_back(new test_turbo_wht({256, 4, 2, 1}, dir, 128));
+        test_cases.emplace_back(new test_turbo_wht({512, 4, 2, 1}, dir, 128));
+        test_cases.emplace_back(new test_turbo_wht({192, 4, 2, 1}, dir,   0)); // auto -> 64
+        test_cases.emplace_back(new test_turbo_wht({256, 4, 2, 1}, dir,   0)); // auto -> 128
+        test_cases.emplace_back(new test_turbo_wht({128, 8, 4, 1}, dir, 128)); // multi-head/batch
     }
 
     // FLASH_ATTN_EXT MMA, swizzled K/V tiles, power-of-two stride: nbatch_K2 = 32, 64, 128, 256.
