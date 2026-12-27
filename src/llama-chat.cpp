@@ -402,7 +402,8 @@ int32_t llm_chat_apply_template(
     } else if (tmpl == LLM_CHAT_TEMPLATE_ORION) {
         // OrionStarAI/Orion-14B-Chat
         std::string system_prompt = "";
-        for (auto message : chat) {
+        for (size_t i = 0; i < chat.size(); i++) {
+            auto message = chat[i];
             std::string role(message->role);
             if (role == "system") {
                 // there is no system message support, we will merge it with user prompt
@@ -414,10 +415,16 @@ int32_t llm_chat_apply_template(
                     ss << system_prompt << "\n\n";
                     system_prompt = "";
                 }
-                ss << message->content << "\n\nAssistant: </s>";
+                ss << message->content;
+                if (i + 1 < chat.size()) {
+                    ss << "\n\nAssistant: </s>";
+                }
             } else {
                 ss << message->content << "</s>";
             }
+        }
+        if (add_ass) {
+            ss << "\n\nAssistant: ";
         }
     } else if (tmpl == LLM_CHAT_TEMPLATE_OPENCHAT) {
         // openchat/openchat-3.5-0106,
@@ -711,7 +718,9 @@ int32_t llm_chat_apply_template(
 
         for (size_t i = 0; i < chat.size(); i++) {
             std::string role(chat[i]->role);
-            if (role == "user") {
+            if (role == "system") {
+                ss << chat[i]->content << "\n\n";
+            } else if (role == "user") {
                 ss << " Пользователь: " << chat[i]->content << "\n\n";
             } else if (role == "assistant") {
                 ss << " Ассистент: " << chat[i]->content << "\n\n";
@@ -818,6 +827,9 @@ int32_t llm_chat_apply_template(
                 ss << "<|startoftext|>" << message->content << "<|extra_0|>";
             }
         }
+        if (add_ass) {
+            ss << "<|startoftext|>";
+        }
     } else if (tmpl == LLM_CHAT_TEMPLATE_OPENAI_MOE) {
         // OpenAI MoE (based on Harmony chat template)
         for (auto message : chat) {
@@ -859,6 +871,9 @@ int32_t llm_chat_apply_template(
             } else if (role == "assistant") {
                 ss << chat[i]->content << "<｜hy_Assistant｜>";
             }
+        }
+        if (add_ass) {
+            ss << "<｜hy_Assistant｜>";
         }
     } else if (tmpl == LLM_CHAT_TEMPLATE_KIMI_K2) {
         // moonshotai/Kimi-K2-Instruct
