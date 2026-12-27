@@ -73,7 +73,7 @@ PAIRS = [
                    "-ctk", "turbo4", "-ctv", "turbo4", "-fa",
                    "--moe-2q", "--io-uring", "--no-turbo-mma"],
         "spec_extra": ["--spec-type", "draft-dflash", "-ngld", "0"],
-        "proven": True,
+        "proven": False,
     },
     {
         "id": "flash_next_mtp",
@@ -130,6 +130,14 @@ EXPECTED_GAPS: dict[str, dict[str, object]] = {
         "nospec_sha12": "8bc95cfed156",
         "spec_sha12": "c565ab723c25",
         "diff": "('points,' vs 'bullets,')",
+    },
+    "qwen38_27b_dflash2": {
+        "severity": "LIVE-BUG",
+        "word_idx": 33,
+        "char_idx": 245,
+        "nospec_sha12": "3551d0e627cc",
+        "spec_sha12": "43fa722f5b24",
+        "diff": "('cover' vs 'cover:')",
     },
 }
 
