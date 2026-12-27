@@ -449,6 +449,19 @@ llama_build_and_test(test-mtmd-c-api.c  LABEL behavior  LINK mtmd)
 
 llama_build_and_test(test-mtmd-impl.cpp  LABEL behavior  LINK mtmd)
 
+# Axis 8: multimodal surface instrument (weight-free preprocessing + no_alloc mmproj load + fork-isolated vision graph).
+# CI-safe: exits 77 (SKIP) when SANDWICH_MODEL_ROOT has no mmproj GGUF.
+llama_build(test-multimodal-surface.cpp LINK mtmd)
+add_test(NAME test-multimodal-surface
+    COMMAND test-multimodal-surface
+)
+set_tests_properties(test-multimodal-surface PROPERTIES
+    RUN_SERIAL TRUE
+    TIMEOUT 600
+    SKIP_RETURN_CODE 77
+    LABELS "model;behavior"
+)
+
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)
 if (TARGET cpp-httplib)
