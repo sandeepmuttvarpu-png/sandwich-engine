@@ -4315,6 +4315,28 @@ static void test_explicit_mtp_bypasses_drafter_discovery() {
         SANDWICH_TEST_CHECK(pl_dflash.projected_driver_vram_mb <= pl_dflash.safe_vram_cap_mb);
     }
 
+    // 7. Dense target with -ngld 0 reserves only compute scratch (not full drafter weights)
+    {
+        sandwich::dispatch::DispatchRequest req_dense;
+        req_dense.model.path = target_dense_path.string();
+        req_dense.n_ctx = 4096;
+        req_dense.explicit_drafter_path = draft_path.string();
+        req_dense.override_total_vram_mb = 7767;
+        req_dense.override_free_vram_mb  = 7700;
+        req_dense.override_avail_ram_mb  = 16436;
+
+        auto req_gpu = req_dense;
+        req_gpu.drafter_gpu_layers = 99;
+        const auto pl_gpu = sandwich::dispatch::plan_auto_dispatch(req_gpu);
+
+        auto req_cpu = req_dense;
+        req_cpu.drafter_gpu_layers = 0;
+        const auto pl_cpu = sandwich::dispatch::plan_auto_dispatch(req_cpu);
+
+        SANDWICH_TEST_CHECK(pl_cpu.projected_driver_vram_mb <= pl_cpu.safe_vram_cap_mb);
+        SANDWICH_TEST_CHECK(pl_cpu.gpu_layers >= pl_gpu.gpu_layers);
+    }
+
     printf("  [PASS] explicit --native-mtp / --spec-type draft-mtp bypass drafter discovery while unset still discovers\n");
     fs::remove_all(tmp_dir, ec);
 }
