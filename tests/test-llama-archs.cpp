@@ -4914,10 +4914,6 @@ static int test_template_surface(const std::string & /*arch_filter*/, const int 
         // L1 built-in gaps (18 cells)
         { "L1-builtin", "deepseek-ocr",       4, "BENIGN",      "src/llama-chat.cpp:563-567 raw pass-through (no template)" },
         { "L1-builtin", "deepseek-ocr",       6, "BENIGN",      "src/llama-chat.cpp:563-567 raw pass-through (ignores add_ass)" },
-        { "L1-builtin", "yandex",             0, "DORMANT-BUG", "src/llama-chat.cpp:708-718 silently drops system message" },
-        { "L1-builtin", "hunyuan-moe",        6, "DORMANT-BUG", "src/llama-chat.cpp:808-819 ignores add_ass; no assistant opener" },
-        { "L1-builtin", "hunyuan-vl",         6, "DORMANT-BUG", "src/llama-chat.cpp:846-861 ignores add_ass; emits user marker after user turn" },
-        { "L1-builtin", "orion",              6, "DORMANT-BUG", "src/llama-chat.cpp:401-420 ignores add_ass; always appends 'Assistant: </s>'" },
         { "L1-builtin", "hunyuan-dense",      6, "BENIGN",      "src/llama-chat.cpp:830-845 ignores add_ass (always emits assistant opener on user turn)" },
         { "L1-builtin", "llama2",             6, "BENIGN",      "src/llama-chat.cpp:300-335 ignores add_ass (always emits [/INST])" },
         { "L1-builtin", "llama2-sys",         6, "BENIGN",      "src/llama-chat.cpp:300-335 ignores add_ass (always emits [/INST])" },
@@ -4930,9 +4926,7 @@ static int test_template_surface(const std::string & /*arch_filter*/, const int 
         { "L1-builtin", "mistral-v7",         6, "BENIGN",      "src/llama-chat.cpp:258-273 ignores add_ass (always emits [/INST])" },
         { "L1-builtin", "mistral-v7-tekken",  6, "BENIGN",      "src/llama-chat.cpp:258-273 ignores add_ass (always emits [/INST])" },
         { "L1-builtin", "rwkv-world",         6, "BENIGN",      "src/llama-chat.cpp:616-630 ignores add_ass (always emits Assistant: on last user)" },
-        // L2 Jinja gaps (6 cells; rwkv-world & Solar-Open promoted after add_generation_prompt=false fix)
-        { "L2-jinja",   "CohereForAI-c4ai-command-r7b-12-2024-tool_use.jinja", 6, "DORMANT-BUG", "unconditionally appends chatbot turn opener regardless of add_generation_prompt (:156)" },
-        { "L2-jinja",   "fireworks-ai-llama-3-firefunction-v2.jinja",          6, "DORMANT-BUG", "unconditionally appends assistant header regardless of add_generation_prompt (:57)" },
+        // L2 Jinja gaps (4 BENIGN cells remaining; all DORMANT-BUG cells promoted to PASS)
         { "L2-jinja",   "Mistral-Small-3.2-24B-Instruct-2506.jinja",           6, "BENIGN",      "classic [INST]...[/INST] format omits add_generation_prompt" },
         { "L2-jinja",   "mistralai-Ministral-3-14B-Reasoning-2512.jinja",      6, "BENIGN",      "classic [INST]...[/INST] format omits add_generation_prompt" },
         { "L2-jinja",   "mistralai-Mistral-Nemo-Instruct-2407.jinja",          6, "BENIGN",      "classic [INST]...[/INST] format omits add_generation_prompt" },
