@@ -1,5 +1,8 @@
 #pragma once
 
+#include "ggml.h"
+#include "../llama-moe-cache-share.h"
+
 #include <charconv>
 #include <cstdint>
 #include <cstdlib>
@@ -39,7 +42,8 @@ inline int64_t incremental_driver_overhead_mb(int64_t full_driver_overhead_mb, i
 constexpr double   RAM_RULE_42_RATIO     = 0.70; // Hard invariant: Technique #42 (70% Max Host RAM = 16,552 MB)
 constexpr uint64_t HOST_RAM_CEILING_MB                = 16552;
 constexpr uint64_t HOST_RAM_RESERVE_MB                = 2048; // OS/desktop reserve subtracted from /proc/meminfo MemAvailable
-constexpr uint64_t HOST_RAM_MAX_LAZY_EXTRA_RESERVE_MB = 4096; // Cap extra page-cache reserve (50% of lazy table, <= 4 GiB; measured +68.7% decode & lower majflt vs 8 GiB)
+constexpr uint64_t HOST_RAM_MAX_LAZY_EXTRA_RESERVE_MB =
+    llama_moe_cache_detail::WARM_POOL_MAX_LAZY_EXTRA_RESERVE_BYTES / (1024ULL * 1024ULL); // Derived from single source of truth in llama-moe-cache-share.h (4 GiB)
 constexpr uint64_t MIN_VIABLE_WARM_POOL_MB            = 2048; // Minimum viable Tier-2 warm pool floor (when feasible)
 
 struct HostBudgetEvaluation {

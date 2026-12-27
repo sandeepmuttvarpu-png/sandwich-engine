@@ -192,32 +192,34 @@ static bool test_tier3_partition_and_assert_contracts() {
             std::fprintf(stderr, "warm_pool_compute_budget 0 GiB failed\n");
             return false;
         }
-        // 10 GiB lazy on 16.05 GiB box -> extra=5 GiB, total_reserve=7 GiB -> 9,268 MiB pool (GO + WARN)
+        // 10 GiB lazy on 16.05 GiB box -> 50% (5 GiB) clamps to 4 GiB, total_reserve=6 GiB -> 10,292 MiB pool (GO + WARN)
         const auto b10 = llama_moe_cache_detail::warm_pool_compute_budget(14ULL * GiB, box_avail, 10ULL * GiB);
-        if (!b10.feasible || !b10.thrashing_warning || b10.lazy_extra_reserve != 5ULL * GiB ||
-            b10.total_reserve != 7ULL * GiB || b10.effective_cap != box_avail - 7ULL * GiB) {
+        if (!b10.feasible || !b10.thrashing_warning || b10.lazy_extra_reserve != 4ULL * GiB ||
+            b10.total_reserve != 6ULL * GiB || b10.effective_cap != box_avail - 6ULL * GiB) {
             std::fprintf(stderr, "warm_pool_compute_budget 10 GiB failed: feas=%d warn=%d cap=%zu\n",
                     (int) b10.feasible, (int) b10.thrashing_warning, b10.effective_cap);
             return false;
         }
-        // 20.27 GiB (Q8_0 ngram) lazy on 16.05 GiB box -> extra clamps 8 GiB, total 10 GiB -> 6,196 MiB (6.05 GiB) GO + WARN!
+        // 20.27 GiB (Q8_0 ngram) lazy on 16.05 GiB box -> extra clamps 4 GiB (matching planner HOST_RAM_MAX_LAZY_EXTRA_RESERVE_MB),
+        // total 6 GiB -> 10,292 MiB (10.05 GiB) GO + WARN!
         const uint64_t q8_ngram = 21760487616ULL;
         const auto b20 = llama_moe_cache_detail::warm_pool_compute_budget(14ULL * GiB, box_avail, q8_ngram);
-        if (!b20.feasible || !b20.thrashing_warning || b20.lazy_extra_reserve != 8ULL * GiB ||
-            b20.total_reserve != 10ULL * GiB || b20.effective_cap != box_avail - 10ULL * GiB) {
-            std::fprintf(stderr, "warm_pool_compute_budget 20.27 GiB failed: feas=%d warn=%d cap=%zu\n",
-                    (int) b20.feasible, (int) b20.thrashing_warning, b20.effective_cap);
+        if (!b20.feasible || !b20.thrashing_warning || b20.lazy_extra_reserve != 4ULL * GiB ||
+            b20.total_reserve != 6ULL * GiB || b20.effective_cap != box_avail - 6ULL * GiB) {
+            std::fprintf(stderr, "warm_pool_compute_budget 20.27 GiB failed: feas=%d warn=%d extra=%zu total=%zu cap=%zu\n",
+                    (int) b20.feasible, (int) b20.thrashing_warning,
+                    b20.lazy_extra_reserve, b20.total_reserve, b20.effective_cap);
             return false;
         }
-        // 40 GiB lazy on 16.05 GiB box -> STILL GO (demand-paged mmap) with 6.05 GiB pool + WARN
+        // 40 GiB lazy on 16.05 GiB box -> STILL GO (demand-paged mmap) with 10.05 GiB pool + WARN
         const auto b40_small = llama_moe_cache_detail::warm_pool_compute_budget(14ULL * GiB, box_avail, 40ULL * GiB);
-        if (!b40_small.feasible || !b40_small.thrashing_warning || b40_small.effective_cap != box_avail - 10ULL * GiB) {
+        if (!b40_small.feasible || !b40_small.thrashing_warning || b40_small.effective_cap != box_avail - 6ULL * GiB) {
             std::fprintf(stderr, "warm_pool_compute_budget 40 GiB on 24GB box must return GO + WARN\n");
             return false;
         }
-        // 40 GiB lazy on 64 GiB workstation (56 GiB avail) -> 40 GiB fits in 40 GiB page cache -> GO, NO warning
+        // 40 GiB lazy on 64 GiB workstation (56 GiB avail) -> 40 GiB fits in 42 GiB page cache -> GO, NO warning
         const auto b40_big = llama_moe_cache_detail::warm_pool_compute_budget(14ULL * GiB, 56ULL * GiB, 40ULL * GiB);
-        if (!b40_big.feasible || b40_big.thrashing_warning || b40_big.lazy_extra_reserve != 8ULL * GiB ||
+        if (!b40_big.feasible || b40_big.thrashing_warning || b40_big.lazy_extra_reserve != 4ULL * GiB ||
             b40_big.effective_cap != 14ULL * GiB) {
             std::fprintf(stderr, "warm_pool_compute_budget 40 GiB on 64GB box failed\n");
             return false;
@@ -250,7 +252,7 @@ static bool test_tier3_partition_and_assert_contracts() {
             !b_ovr2.feasible || b_ovr2.lazy_extra_reserve != 2ULL * GiB || b_ovr2.total_reserve != 4ULL * GiB ||
             b_ovr2.effective_cap != box_avail - 4ULL * GiB ||
             b_nolazy.lazy_extra_reserve != 0 || b_nolazy.total_reserve != 2ULL * GiB ||
-            b_bad.lazy_extra_reserve != 8ULL * GiB || b_bad.total_reserve != 10ULL * GiB) {
+            b_bad.lazy_extra_reserve != 4ULL * GiB || b_bad.total_reserve != 6ULL * GiB) {
             std::fprintf(stderr, "SANDWICH_LAZY_RESERVE_MB override test failed\n");
             return false;
         }
