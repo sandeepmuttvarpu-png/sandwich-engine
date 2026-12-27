@@ -990,7 +990,13 @@ TieringPlan plan_auto_dispatch(const DispatchRequest & req) {
             const int64_t drafter_mb = (draft_desc.total_model_bytes > 0)
                 ? bytes_to_mib_ceil(draft_desc.total_model_bytes)
                 : 600;
-            const int64_t drafter_headroom_mb = drafter_mb + (is_dflash ? 650 : (is_assistant ? 350 : 450));
+            // When -ngld 0 keeps drafter weights on CPU, reserve only CUDA0 compute scratch
+            // (measured on 5L/5120 Qwen3.8-27B-DFlash2-Q8_0: -ngl 34 peaks at 7,181.24 MiB;
+            // -ngl 36 aborts in cublasCreate_v2 -> ~1,024 MiB reserve avoids OOM without
+            // reserving the full 2,030+ MiB CPU-resident drafter weights).
+            const int64_t drafter_headroom_mb = (req.drafter_gpu_layers == 0)
+                ? (is_dflash ? 1024 : (is_assistant ? 350 : 450))
+                : (drafter_mb + (is_dflash ? 650 : (is_assistant ? 350 : 450)));
 
             DriverVramBudgetParams draft_budget = base_budget;
             draft_budget.extra_reserved_mb = drafter_headroom_mb;
