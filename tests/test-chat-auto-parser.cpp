@@ -2468,7 +2468,7 @@ static void test_role_markers_all_templates(testing & t) {
 
         // Cohere R-series
         { "CohereForAI-c4ai-command-r7b-12-2024-tool_use.jinja",
-            "<|START_OF_TURN_TOKEN|><|USER_TOKEN|>", "<|START_RESPONSE|>" },
+            "<|START_OF_TURN_TOKEN|><|USER_TOKEN|>", "<|START_OF_TURN_TOKEN|><|CHATBOT_TOKEN|><|START_RESPONSE|>" },
         { "CohereForAI-c4ai-command-r-plus-tool_use.jinja",
             "<|START_OF_TURN_TOKEN|><|USER_TOKEN|>", "<|START_OF_TURN_TOKEN|><|CHATBOT_TOKEN|>" },
 
