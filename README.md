@@ -10,7 +10,7 @@
 [![Release: sandwich-v0.1.0](https://img.shields.io/badge/Release-sandwich--v0.1.0-blue)](https://github.com/sandeepmuttvarpu-png/sandwich-engine/releases)
 [![Parity: Bit-Identical Verified](https://img.shields.io/badge/Parity-Bit--Identical%20(SHA256)-success)](docs/audit/)
 [![Audit Score: 0.716 / 0.915](https://img.shields.io/badge/Audited%20Score-0.716%20%7C%20Ceiling%200.915-orange)](docs/techniques.md)
-[![Universality: 6.5/10 Instrumented](https://img.shields.io/badge/Universality-6.5%2F10%20Instrumented-teal)](docs/audit/CONFIDENCE_v4.9.md)
+[![Universality: 10.0/10 Instrumented](https://img.shields.io/badge/Universality-10.0%2F10%20Instrumented-teal)](docs/audit/CONFIDENCE_v4.9.md)
 [![Hardware Target: Consumer Asymmetric Silicon](https://img.shields.io/badge/Hardware-VRAM%20%2B%20DDR5%20%2B%20NVMe-purple)](#)
 
 ---
@@ -130,7 +130,17 @@ Sandwich Engine enforces a rigorous 4-tier truth scoring methodology across its 
 * **Current Model Family Ceiling:** **0.866** (64.05 / 74)
 * **CTest Verification Suite:** **87/87 passing** (sequential & `-j4`), including **5 portable CPU-only universality surface suites** (`test-memory-delegation`, `test-graph-invariants`, `test-template-surface`, `test-quant-surface`, `test-rope-surface`). `--graph-invariants` executes every column under fork (**`KNOWN-ABORT=0`**, `PASS=2,163`, `FAIL(expected)=0`, `FAIL(unexpected)=0`, `unsupported_cols=3`: `grok`, `t5`, `deepseek41`).
 * **CI & Release:** Both GitHub Actions workflows are green (*Sandwich Quality & Invariant Checks*: `validate-dispatch` + `cpu-universality-tests`, and *Python Type-Check* via `ty`). Branch protection enforces both required status checks. Tagged **`sandwich-v0.1.0`** at `2553f9eb4` (avoiding upstream `v0.1.0`–`v0.9.0` collision); engine builds **CPU-only** without CUDA (`roofline_bench.cpp` guarded with `#ifdef GGML_USE_CUDA`, TUI backend reports honest no-GPU state).
-* **Universality Instrumentation Status:** **`6.5 of 10` instrumented** (Axes 1, 2, 4, 6, 7, 9 instrumented; Axis 3 `PARTIAL` descriptor half only). Remaining: Axis 3 GPU op half (`test-backend-ops`), Axis 5 external upstream tokenizer oracle (+ Strata comparison), Axes 8 & 10.
+* **Universality Instrumentation Status:** **`10.0 of 10` instrumented** (`91` CTest targets: Axes 1–10 all instrumented, incl. `test-multimodal-surface` `#82`, `test-spec-lossless` `#87`, `test-tokenizer-oracle` `#88`, `test-numerical-parity` `#89`, and `TURBO_WHT` `16/16` + `turbo2`/`turbo3`/`turbo4` `FLASH_ATTN_EXT` `12/12` each).
+  * `HOST_RAM_MAX_LAZY_EXTRA_RESERVE_MB` is derived from `WARM_POOL_MAX_LAZY_EXTRA_RESERVE_BYTES` (**4 GiB**, single source of truth in `src/llama-moe-cache-share.h:585`; + 2 GiB OS = **6,144 MiB** total reserve; override via `SANDWICH_LAZY_RESERVE_MB`). Unifying the stale 8 GiB copy in `llama-moe-cache-share.h` recovered **+83.2%** default decode (`22.0 → 40.3 t/s`, `T3: 7,679 → 572`, `pswpout: 17,246 → 0`).
+  * *`Qwen4-35B-A3B` (`qwen4exp` + Q8_0 Engram) coverage tiers:*
+    * **Unpinned high-RAM reference (`96.4%` coverage, `T3=0`):** **`123.2 t/s` prefill / `44.20 t/s` decode** (requires `MemAvailable` high enough to hold 96.4% of routed experts; warm-interleaved re-run verified `+68.7%` vs 8 GiB reserve).
+    * **Pinned conservative benchmark (`--moe-warm-ram-mb 9728`, `8,626/10,240 = 84.2%` coverage, `T3≈2,862`):** **`70.9 t/s` prefill / `30.0 t/s` decode** (`pswpout=0`, 3 interleaved pairs).
+  * *External baseline — Strata `0.1.94` vs Sandwich (`Qwen4-35B-A3B`, same GGUF, `prompts/prompt_1k.txt`, `-c 4096`, `n=128` after `n=32` warm-up, 3 interleaved pairs `S,W,S,W,S,W`, zero swap on both):*
+    * **Strata (MTP ON, `spec=3`, `W8A8 INT8` prefill, `ADAPT_FETCH=2`):** **`1,333.8 t/s` prefill / `0.582 s` TTFT / `109.0 t/s` decode** (`7,145 MiB` VRAM, `~15,643 MiB` RSS, `0` majflt, `54→92°C`).
+    * **Sandwich (nospec, pinned `9,728 MiB` / `84.2%` coverage):** **`70.9 t/s` prefill / `10.807 s` TTFT / `30.0 t/s` decode** (`7,114 MiB` VRAM, `16,307 MiB` RSS, `1,619` majflt, `59→61°C`).
+    * **Ratio:** Strata is **`18.8×` faster prefill**, **`18.6×` lower TTFT**, and **`3.64×` faster decode** on a model it natively engineers for.
+    * **Universality contrast:** Strata **refuses 3 of 5** core architectural classes on disk (Dense GQA `Qwen3.8-27B`, ISWA/SWA `gemma-4-31B`, MLA MoE `DeepSeek-Coder-V2-Lite`, plus `Muse-Glimmer-30B` and `flint`). Sandwich runs all of them cleanly with 10/10 instruments.
+  * *`TURBO4_0` vec fallback finding:* On Qwen4 `nb=1` decode, wiring the native `TURBO4_0` vec kernel (`0a5fe71c6`) was a measured regression (**`−5.4%` mean / `−2.4%` at matched `T3`**) vs the `f16`-conversion fallback, so `0a5fe71c6` was **reverted** (the existing log warning calling the fallback "(slow)" is backwards on `sm_120`).
 * **Analytical Planner Reserves & Defaults:**
   * `NATIVE_MTP_RESERVED_VRAM_MB = 320` for built-in `--native-mtp` / `--spec-type draft-mtp`.
   * `DFLASH2_RESERVED_VRAM_MB = 512` for external DFlash2 drafters (accounts for ~493–513 MiB CUDA0 compute scratch even at `-ngld 0`).
@@ -138,7 +148,7 @@ Sandwich Engine enforces a rigorous 4-tier truth scoring methodology across its 
   * `SANDWICH_AUTO` honors explicit diagnostic knobs (`-nofanq`, `-ctk/-ctv`, `-fa off`, `-t`, `-ot`, `--moe-warm-ram-mb`) and prints warnings for any overridden flag.
 * **Current Measured Profiles (8 GB RTX 5050 Laptop GPU, 24 GB DDR5, NVMe):**
   * *Certified C4 (`Qwen3.6-35B-A3B` + `DFlash2 -ngld 99`, `GGML_CUDA_PDL=0`):* peak VRAM **`6,614 MiB`** (`<= 7,323 MiB` Conv(b)), Pure Token SHA256 **`481b2a7aea43731e77979bca6631cfac9d32bd42d023d63c91552b245931a6aa`** (`~426–455 t/s` prefill / `~30.0–31.3 t/s` decode).
-  * *`Qwen4-35B-A3B` (`qwen4exp` + Q8_0 Engram, default 4 GiB lazy reserve):* **`123.2 t/s` prefill / `44.20 t/s` decode** (`96.4%` expert coverage, `T3=0`; warm-interleaved re-run verified `+68.7%` vs 8 GiB reserve).
+  * *`Qwen4-35B-A3B` (`qwen4exp` + Q8_0 Engram):* `123.2 t/s` prefill / `44.20 t/s` decode requires **`96.4%` coverage (`T3=0`)**; pinned `9,728 MiB` (`84.2%`, `T3≈2,862`) measures `70.9 pp / 30.0 tg` (see comparison above).
   * *`Qwen3.8-Flash-Next` (`qwen4exp`, analytic `ub 512`):* **`13.8 t/s` prefill / `2.8 t/s` decode** (`Conv(b) = 7,267.13 MiB <= 7,323 MiB`; CPU-compute-bound on host `IQ3_XXS` expert matmul).
   * *32k Host-KV Quantization Ladder (`DeepSeek-Coder-V2-Lite-IQ3_XXS`, `-ngl 99 -nkvo`):* `K4/V4` 5/5 (2.28 t/s) → `K4/V2` 5/5 (+13.2%) → `K3/V3` 5/5 (+24.6%) → **`K3/V2` 5/5 (+33.9%, 67.7% bytes)** → `K2/V2` 0/5 (`K2` is the cliff; `V2` is free).
 * **Axis 9 — Speculation × Architecture (`prompts/prompt_1k.txt`, `--sandwich-auto`, `-ngld 0`, `-n 128`, `SANDWICH_LAZY_RESERVE_MB=4096`):**
