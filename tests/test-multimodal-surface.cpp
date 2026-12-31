@@ -279,15 +279,12 @@ static graph_probe_result probe_vision_graph_forked(const mtmd_model & model) {
     res.img_h = sz.height;
 
     auto run_probe = [&]() -> int {
-        mtmd_subctx_params sctx_params;
-        sctx_params.device = nullptr; // CPU, weight-free
-        sctx_params.threadpool = nullptr;
+        mtmd_subctx_params sctx_params{};
         sctx_params.flash_attn_type = MTMD_FLASH_ATTN_TYPE_AUTO;
         sctx_params.warmup = false;
-        sctx_params.cb_eval = nullptr;
-        sctx_params.cb_eval_user_data = nullptr;
 
-        mtmd_subcontext subctx(model, sctx_params);
+        mtmd_backends backends(nullptr, 1, 8192, nullptr, nullptr);
+        mtmd_subcontext subctx(model, backends, sctx_params);
 
         mtmd_image_f32_batch batch;
         batch.entries.push_back(make_synthetic_f32(sz.width, sz.height));

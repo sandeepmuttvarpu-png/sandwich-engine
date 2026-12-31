@@ -156,6 +156,10 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdo
     return mb;
 }
 
+uint32_t llama_kv_cache_iswa::n_layers_in_file() const {
+    return kv_base->n_layers_in_file() + kv_swa->n_layers_in_file();
+}
+
 llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     // first try simple split
     do {

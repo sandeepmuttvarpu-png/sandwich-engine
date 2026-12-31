@@ -1713,6 +1713,13 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_dsv4::memory_breakdo
     return mb;
 }
 
+uint32_t llama_kv_cache_dsv4::n_layers_in_file() const {
+    return kv_raw->n_layers_in_file() +
+           kv_csa->n_layers_in_file() +
+           kv_hca->n_layers_in_file() +
+           kv_lid->n_layers_in_file();
+}
+
 void llama_kv_cache_dsv4::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     const bool partial_only = flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
 

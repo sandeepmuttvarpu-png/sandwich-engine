@@ -105,6 +105,10 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_msa::memory_breakdow
     return mb;
 }
 
+uint32_t llama_kv_cache_msa::n_layers_in_file() const {
+    return kv_base->n_layers_in_file() + kv_idx->n_layers_in_file();
+}
+
 llama_memory_context_ptr llama_kv_cache_msa::init_batch(
             llama_batch_allocr & balloc,
             uint32_t n_ubatch,

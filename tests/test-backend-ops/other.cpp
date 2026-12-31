@@ -3950,6 +3950,34 @@ struct test_falcon : public test_llm {
 #pragma optimize("", off)
 #endif
 
+// GGML_OP_TURBO_WHT
+struct test_turbo_wht : public test_case {
+    const std::array<int64_t, 4> ne;
+    const int direction;
+    const int group_size;
+
+    std::string vars() override {
+        return VARS_TO_STR3(ne, direction, group_size);
+    }
+
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+
+    test_turbo_wht(std::array<int64_t, 4> ne = {128, 4, 2, 1}, int direction = 0, int group_size = 128)
+        : ne(ne), direction(direction), group_size(group_size) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_set_param(a);
+        ggml_set_name(a, "a");
+
+        ggml_tensor * out = ggml_turbo_wht(ctx, a, direction, group_size, nullptr);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) {
 
     // unary ops
@@ -5029,6 +5057,18 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_falcon(1));
     test_cases.emplace_back(new test_falcon(2));
 #endif
+
+    // GGML_OP_TURBO_WHT: 16 cases (fwd + inv across 64/128/192/256/512 + auto group_size + multi-head/batch)
+    for (int dir : { 0, 1 }) {
+        test_cases.emplace_back(new test_turbo_wht({ 64, 4, 2, 1}, dir,  64));
+        test_cases.emplace_back(new test_turbo_wht({128, 4, 2, 1}, dir, 128));
+        test_cases.emplace_back(new test_turbo_wht({192, 4, 2, 1}, dir,  64));
+        test_cases.emplace_back(new test_turbo_wht({256, 4, 2, 1}, dir, 128));
+        test_cases.emplace_back(new test_turbo_wht({512, 4, 2, 1}, dir, 128));
+        test_cases.emplace_back(new test_turbo_wht({192, 4, 2, 1}, dir,   0));
+        test_cases.emplace_back(new test_turbo_wht({256, 4, 2, 1}, dir,   0));
+        test_cases.emplace_back(new test_turbo_wht({128, 8, 4, 1}, dir, 128));
+    }
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)

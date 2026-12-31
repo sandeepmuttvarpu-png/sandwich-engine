@@ -55,12 +55,20 @@ static void ggml_cuda_flash_attn_ext_tile_switch_head_size(ggml_backend_cuda_con
             ggml_cuda_flash_attn_ext_tile_case<192, 128, type_K, type_V>(ctx, dst);
         } break;
         case 256: {
-            GGML_ASSERT(V->ne[0] == K->ne[0]);
-            ggml_cuda_flash_attn_ext_tile_case<256, 256, type_K, type_V>(ctx, dst);
+            if (V->ne[0] == 128) {
+                ggml_cuda_flash_attn_ext_tile_case<256, 128, type_K, type_V>(ctx, dst);
+            } else {
+                GGML_ASSERT(V->ne[0] == K->ne[0]);
+                ggml_cuda_flash_attn_ext_tile_case<256, 256, type_K, type_V>(ctx, dst);
+            }
         } break;
         case 320: {
             GGML_ASSERT(V->ne[0] == 256);
             ggml_cuda_flash_attn_ext_tile_case<320, 256, type_K, type_V>(ctx, dst);
+        } break;
+        case 384: {
+            GGML_ASSERT(V->ne[0] == 256);
+            ggml_cuda_flash_attn_ext_tile_case<384, 256, type_K, type_V>(ctx, dst);
         } break;
         case 512: {
             GGML_ASSERT(V->ne[0] == K->ne[0]);
@@ -69,6 +77,10 @@ static void ggml_cuda_flash_attn_ext_tile_switch_head_size(ggml_backend_cuda_con
         case 576: {
             GGML_ASSERT(V->ne[0] == 512);
             ggml_cuda_flash_attn_ext_tile_case<576, 512, type_K, type_V>(ctx, dst);
+        } break;
+        case 640: {
+            GGML_ASSERT(V->ne[0] == 512);
+            ggml_cuda_flash_attn_ext_tile_case<640, 512, type_K, type_V>(ctx, dst);
         } break;
         default:
             GGML_ABORT("Unsupported head size");

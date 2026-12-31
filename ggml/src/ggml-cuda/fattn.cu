@@ -940,6 +940,9 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_F8_E4M3:
+        case GGML_TYPE_TURBO4_0:
+        case GGML_TYPE_TURBO3_0:
+        case GGML_TYPE_TURBO2_0:
             return true;
         default:
             return false;
@@ -1000,25 +1003,36 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         case  96:
         case 128:
         case 112:
+            if (V->ne[0] != K->ne[0]) {
+                return BEST_FATTN_KERNEL_NONE;
+            }
+            break;
         case 256:
+            if (V->ne[0] == 128) {
+                return BEST_FATTN_KERNEL_TILE;
+            }
             if (V->ne[0] != K->ne[0]) {
                 return BEST_FATTN_KERNEL_NONE;
             }
             break;
         case 192:
-            if (V->ne[0] != 128 || !gqa_opt_applies) {
+            if (V->ne[0] != 128) {
                 return BEST_FATTN_KERNEL_NONE;
             }
-            if (gqa_ratio % 8 != 0) {
-                return BEST_FATTN_KERNEL_NONE;
+            if (!gqa_opt_applies || gqa_ratio % 8 != 0) {
+                return BEST_FATTN_KERNEL_TILE;
             }
             break;
         case 320:
+        case 384:
             if (V->ne[0] != 256 || !gqa_opt_applies) {
                 return BEST_FATTN_KERNEL_NONE;
             }
             if (gqa_ratio % 32 != 0) {
                 return BEST_FATTN_KERNEL_NONE;
+            }
+            if (K->ne[0] == 384) {
+                return BEST_FATTN_KERNEL_TILE;
             }
             break;
         case 512:
@@ -1030,11 +1044,15 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             }
             break;
         case 576:
+        case 640:
             if (V->ne[0] != 512) {
                 return BEST_FATTN_KERNEL_NONE;
             }
             if (!gqa_opt_applies) {
                 return BEST_FATTN_KERNEL_NONE;
+            }
+            if (K->ne[0] == 640) {
+                return BEST_FATTN_KERNEL_TILE;
             }
             break;
         default:
@@ -1112,7 +1130,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:
     // 192 satisfies % 64 == 0 but has no vec instance (DKQ != DV); force it onto the MMA path.
     // the vec kernel cases with an indexed bias are selected above
-    const bool can_use_vector_kernel = !bias_indexed && Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
+    const bool can_use_vector_kernel = !bias_indexed && Q->ne[0] == V->ne[0] && Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
 
     // If Turing tensor cores are available, use them:
     if (turing_mma_available(cc)) {
@@ -1287,4 +1305,19 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
 bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
     return ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
+}
+
+int64_t ggml_backend_cuda_fattn_native_count(void) {
+    return fattn_mma_native_count.load(std::memory_order_relaxed);
+}
+
+int ggml_backend_cuda_fattn_heuristic_kernel(int device, const struct ggml_tensor * dst) {
+    return (int) ggml_cuda_get_best_fattn_kernel(device, dst);
+}
+
+int ggml_backend_cuda_fattn_heuristic_ncols2(int device, const struct ggml_tensor * dst) {
+    if (device < 0 || device >= ggml_cuda_info().device_count) {
+        return 0;
+    }
+    return ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(ggml_cuda_info().devices[device].cc, dst);
 }

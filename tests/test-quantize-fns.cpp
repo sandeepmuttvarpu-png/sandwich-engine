@@ -569,6 +569,7 @@ static int test_iq_nrc_bit_exactness(bool verbose) {
     }
 
     return num_failed;
+}
 
 // Weights that are already ternary with one scale per 128 elements must survive a
 // PTQ1_0 round trip exactly. The scales are exact in fp16, so any difference is a codec bug.
