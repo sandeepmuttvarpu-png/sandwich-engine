@@ -1,6 +1,8 @@
 #pragma once
 
 #include "common.cuh"
+#include "common-context.cuh"
+#include "common-reduce.cuh"
 #include "ggml.h"
 
 bool ggml_cuda_latent_attn_is_supported(const ggml_tensor * op);

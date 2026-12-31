@@ -1,12 +1,15 @@
 *
 !*.*
 !snapshots/
+!pre-tokenizer/
 !fusion/
 !llama-context/
 !benchmarks/
 !benchmarks/**
 !diagnostics/
 !diagnostics/**
+
+!test-backend-ops/
 *.o
 ggml-common.h
 **/*.swp
