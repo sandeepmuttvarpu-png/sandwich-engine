@@ -5,21 +5,29 @@ All notable changes to Sandwich Engine will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] - Universality Surface Suites, `dynamic_yarn` Fix & CI Restoration
+## [Unreleased] - 10/10 Universality Suite, SSOT Reserve Fix & External Strata Baseline
 
 ### Fixed
+- **Single-Source-of-Truth `4 GiB` Lazy Reserve (`b6e93bd78`):** Unified the stale duplicate `WARM_POOL_MAX_LAZY_EXTRA_RESERVE_BYTES` (`8 GiB` → `4 GiB`) in `src/llama-moe-cache-share.h:585` and derived `HOST_RAM_MAX_LAZY_EXTRA_RESERVE_MB` in `src/dispatch/hardware_profiler.hpp:44-45` from it. Added discriminating budget checks in `tests/test-moe-cache-shares.cpp`. Recovered **`+83.2%`** default `Qwen4-35B-A3B` decode (`22.0 → 40.3 t/s`, `T3: 7,679 → 572`, `pswpout: 17,246 → 0`).
+- **Batch 3 Template Gaps (`dddb7fd30`, `53e234075`, `2968e5b0d`, `320704d9a`, `bc8f3e90e`):** Fixed all 6 remaining `DORMANT-BUG` chat template gaps (`orion`, `yandex`, `hunyuan-moe`, `hunyuan-vl`, `command-r7b`, `firefunction-v2`), promoted all 6 in `--template-surface` (`PASS 914 → 920`, `0 DORMANT-BUG`), and updated stale golden expectations in `test-chat-auto-parser` and `test-chat-template`.
+- **Reverted `TURBO4_0` Vec Dispatch Regression (`985985331`):** Verified via interleaved A/B (`warn=3/3` vs `0/3`, pool pinned `9.50 GiB / 8,626` slots) that wiring the native `TURBO4_0` vec kernel (`0a5fe71c6`) regressed Qwen4 `nb=1` decode by **`−5.4%` mean (`−2.4%` at matched `T3`)** vs the `f16`-conversion fallback. Reverted cleanly.
 - **Explicit `--rope-scaling` Honored (`src/llama-context.cpp:297-305`):** Gated `dynamic_yarn` (`Technique #64`) on `!rope_scaling_explicit` so an explicit `--rope-scaling none` (or `linear`/`yarn`/`longrope`) is never silently overridden to `YARN` when `n_ctx > n_ctx_train`; `UNSPECIFIED` retains dynamic YaRN behavior. Promoted all 9 affected Tier-B `--rope-surface` cells from `expected_gaps` to strict `PASS` (`stale_gaps = 0`).
 - **Portable Tests & Scripts:** Replaced hardcoded `/home/sandeep` and stale `sandwich-cpp/` paths across `tests/test-sandwich-dispatch.cpp`, 13 Python test/diagnostic/benchmark scripts, and 4 `scripts/*.py` files with `SANDWICH_MODEL_ROOT` / `SANDWICH_PROMPT_FILE` / repo-relative resolution and clear `SKIP` paths when absent.
 - **GitHub Actions CI (`.github/workflows/sandwich-quality.yml`):** Fixed `validate_ledger.py v4.9` positional invocation (previously broken with `--ledger`), added a scoped CPU-only build/test job for all 5 universality surface suites + `test-sandwich-dispatch` / `test-sandwich-dispatch-parity` / `test-moe-cache-shares` / `test-arg-parser` (after guarding `src/dispatch/roofline_bench.cpp` CUDA includes/calls behind `GGML_USE_CUDA`), and removed the broken inherited `.github/workflows/build-cann.yml` (`cache-mode: none`).
 
 ### Added
-- **5 CPU-Only Universality Surface Suites (`5.5 of 10` instrumented, `87` CTest total / `77` CPU subset):**
+- **Full `10.0 / 10` Universality Suite (`91` CTest targets):**
   - `#29 test-memory-delegation` (Axis 4: composite memory/context delegation matrix, `311` assertions)
   - `#30 test-graph-invariants` (Axis 2: fork-isolated graph construction invariants across `306` columns, `3,027` assertions)
-  - `#31 test-template-surface` (Axis 6: L1/L2 chat templates + 67-enum pre-type audit, `944` assertions)
-  - `#32 test-quant-surface` (Axis 3 CPU slice `PARTIAL`: descriptor quant classification vs synthetic graph, `1,382` assertions)
+  - `#31 test-template-surface` (Axis 6: L1/L2 chat templates + 67-enum pre-type audit, `944` assertions, `0 DORMANT-BUG`)
+  - `#32 test-quant-surface` (Axis 3 CPU slice) + `test-backend-ops` (`TURBO_WHT` `16/16`, `turbo2`/`turbo3`/`turbo4` `FLASH_ATTN_EXT` `12/12` each, `473cb4a04`)
   - `#33 test-rope-surface` (Axis 7: two-tier RoPE type × scaling audit + `op_params` decoder + `dynamic_yarn` fixture, `818` assertions)
-- **Measured Profiles:** Certified C4 peak VRAM **`6,614 MiB`** (`<= 7,323 MiB` Conv(b), SHA `481b2a7aea43731e77979bca6631cfac9d32bd42d023d63c91552b245931a6aa`); `Qwen3.8-Flash-Next` **`13.8 t/s` prefill / `2.8 t/s` decode** (`ub 512`); `Qwen4-35B-A3B` **`123.2 t/s` prefill / `44.20 t/s` decode** `(96.4% expert coverage, T3=0, default 4 GiB lazy extra reserve as of d285fc22a; override via SANDWICH_LAZY_RESERVE_MB)`. Prior `8 GiB` reserve yielded `~25 t/s`.
+  - `#82 test-multimodal-surface` (Axis 8: weight-free preprocessing + `no_alloc` `mmproj` load + fork-isolated vision graph, `6/7` local `mmproj` PASS, `inkling2v` tracked as `LIVE-BUG`, `88f1d2bf1` / `c5be25f6e`)
+  - `#87 test-spec-lossless` (Axis 9: persistent speculation × arch losslessness check under `-nofanq`)
+  - `#88 test-tokenizer-oracle` (Axis 5: `10/10` models vs upstream `9835ebd`, `100/100` PASS)
+  - `#89 test-numerical-parity` (Axis 10: `ran=6, hard_fails=0` vs upstream `9835ebd`)
+- **Documentation & External Baseline:** Added `docs/audit/PROJECT_WRITEUP.md` and `docs/audit/UPSTREAM_MERGE_ASSESSMENT.md`. Recorded clean interleaved Strata `0.1.94` vs Sandwich baseline (`Qwen4-35B-A3B`: `18.8×` pp / `18.6×` TTFT / `3.64×` tg; Strata refuses `3/5` core architectural classes on disk).
+- **Measured Profiles:** Certified C4 peak VRAM **`6,614 MiB`** (`<= 7,323 MiB` Conv(b), SHA `481b2a7aea43731e77979bca6631cfac9d32bd42d023d63c91552b245931a6aa`); `Qwen4-35B-A3B` unpinned reference **`123.2 t/s` prefill / `44.20 t/s` decode** (`96.4%` coverage, `T3=0`), pinned `9,728 MiB` **`70.9 pp / 30.0 tg`** (`84.2%` coverage, `T3≈2,862`).
 
 ## [Previous Unreleased] - UI Overhaul & Architecture Tooling
 
